@@ -1,6 +1,6 @@
 # regionmaskx
 
-**regionmaskx** is a pure-Rust drop-in replacement for `regionmask` built for `xarray`, `NumPy`, `Dask`, and unstructured climate and Earth-observation grids (Python `>= 3.10`). It removes C/C++ geospatial dependencies (`GDAL`, `GEOS`, `PROJ`, `rasterio`, `shapely`, `pooch`), ships 16 offline `RMXR` v2 built-in region packs inside a `< 3 MiB` wheel, computes exact analytical fractional overlap (`mask_3D_frac`), and executes fused Rayon-parallel regional reductions directly in Rust with the Python GIL released.
+**regionmaskx** is a pure-Rust drop-in replacement for `regionmask` built for `xarray`, `NumPy`, `Dask`, and unstructured climate and Earth-observation grids (Python `>= 3.10`). It removes C/C++ geospatial dependencies (`GDAL`, `GEOS`, `PROJ`, `rasterio`, `shapely`, `pooch`), ships 16 offline `RMXR` v2 built-in region packs inside a `< 4 MiB` wheel, computes exact analytical fractional overlap (`mask_3D_frac`), and executes fused Rayon-parallel regional reductions directly in Rust with the Python GIL released.
 
 ## User & Technical Guides
 

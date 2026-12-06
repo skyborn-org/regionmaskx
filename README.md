@@ -51,7 +51,7 @@
 <a id="highlights"></a>
 ## Highlights
 
-- **Zero C/GDAL/GEOS Runtime Dependencies**: Powered by a 4-crate pure-Rust workspace (`regionmaskx-core`, `regionmaskx-defc`, `regionmaskx-registry`, `regionmaskx-py`) inside a `< 3 MiB` wheel (`cp310–cp315`, 30 cross-platform wheels including Linux `x86_64` + `aarch64`), with `numpy` as the only required Python dependency and strict PEP 562 lazy imports (`~13.6 ms` cold import).
+- **Zero C/GDAL/GEOS Runtime Dependencies**: Powered by a 4-crate pure-Rust workspace (`regionmaskx-core`, `regionmaskx-defc`, `regionmaskx-registry`, `regionmaskx-py`) inside a `< 4 MiB` wheel (`cp310–cp315`, 30 cross-platform wheels including Linux `x86_64` + `aarch64`), with `numpy` as the only required Python dependency and strict PEP 562 lazy imports (`~13.6 ms` cold import).
 - **16-Dataset Offline `RMXR` v2 Region Registry**: Ships `giorgi`, `srex`, `prudence`, `climate_indices` (11 NOAA/WMO indices), `continents` (7), `htap` (15 Tier-1 receptor regions), IPCC `ar6` (`all`, `land`, `ocean`), and Natural Earth `110m`/`50m` (`v5_1_2` and `v5_0_0`) in a single `<= 1.5 MiB` `RMXR` v2 `zstd -19` pack with a per-dataset Table of Contents (TOC), BLAKE3 checksums, and sub-millisecond lazy decoding (`< 0.6 ms`).
 - **Low-Memory Masks, `min_frac` & Native `drop=True`**:
   - 2D masks default to `int16` (`-1` sentinel, `4×` smaller than `float64` + `NaN`), with `int32` auto-promotion, `dtype="str"` label arrays, and opt-in `dtype="float64"` parity.

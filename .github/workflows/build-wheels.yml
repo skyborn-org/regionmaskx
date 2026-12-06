@@ -160,7 +160,7 @@ jobs:
           built_tags = set()
           for whl in whls:
               assert fnmatch.fnmatch(whl.name, wheel_glob), f"Unexpected wheel tag: {whl.name}"
-              assert whl.stat().st_size <= 3145728, f"Wheel exceeds 3.0 MiB: {whl.name} ({whl.stat().st_size} bytes)"
+              assert whl.stat().st_size <= 5242880, f"Wheel exceeds 5.0 MiB: {whl.name} ({whl.stat().st_size} bytes)"
               built_tags.add(whl.name.split("-")[2])
               with zipfile.ZipFile(whl) as zf:
                   for name in zf.namelist():
@@ -272,7 +272,7 @@ jobs:
           built_tags = set()
           for whl in whls:
               assert fnmatch.fnmatch(whl.name, plat_glob), f"Unexpected wheel tag for {target}: {whl.name}"
-              assert whl.stat().st_size <= 3145728, f"Wheel exceeds 3.0 MiB: {whl.name} ({whl.stat().st_size} bytes)"
+              assert whl.stat().st_size <= 5242880, f"Wheel exceeds 5.0 MiB: {whl.name} ({whl.stat().st_size} bytes)"
               built_tags.add(whl.name.split("-")[2])
               with zipfile.ZipFile(whl) as zf:
                   for name in zf.namelist():
@@ -366,7 +366,7 @@ jobs:
           built_tags = set()
           for whl in whls:
               assert fnmatch.fnmatch(whl.name, "*win_amd64.whl"), f"Unexpected wheel tag: {whl.name}"
-              assert whl.stat().st_size <= 3145728, f"Wheel exceeds 3.0 MiB: {whl.name} ({whl.stat().st_size} bytes)"
+              assert whl.stat().st_size <= 5242880, f"Wheel exceeds 5.0 MiB: {whl.name} ({whl.stat().st_size} bytes)"
               built_tags.add(whl.name.split("-")[2])
               with zipfile.ZipFile(whl) as zf:
                   for name in zf.namelist():

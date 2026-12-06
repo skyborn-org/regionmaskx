@@ -65,7 +65,7 @@ register_xarray_accessor(force=True)   # re-registers cleanly, suppressing overw
 
 ## 2. Two-Tier Pack Architecture (`regionmaskx` + `regionmaskx-data`)
 
-To keep every platform wheel of `regionmaskx` compact (`<= 3.0 MiB`) while supporting heavy 10m global and national boundary datasets offline, packs are split into two tiers:
+To keep every platform wheel of `regionmaskx` compact (`<= 5.0 MiB`) while supporting heavy 10m global and national boundary datasets offline, packs are split into two tiers:
 
 1. **Tier 1 (Core Embedded Pack — `regionmaskx`)**:
    - Compiled into `rust/regionmaskx-registry/assets/builtin-regions.rmx.zst` (`<= 1.5 MiB`, `RMXR` v2 `zstd -19` with per-dataset TOC and BLAKE3 checksums).
@@ -184,7 +184,7 @@ For Natural Earth `10m` Tier-2 overrides, register entry points matching keys su
    - Confirm `PYTHONDONTWRITEBYTECODE=1` and zero `__pycache__`, `.pyc`, or `.pytest_cache` artifacts in the repository.
 4. **Tier-1 Asset & Wheel Size Budgets**:
    - Confirm `rust/regionmaskx-registry/assets/builtin-regions.rmx.zst` is `<= 1.5 MiB` (`1,572,864` bytes).
-   - Confirm every built wheel stays `<= 3.0 MiB` (`3,145,728` bytes) with zero `.rs`, `.pyc`, or `__pycache__` entries.
+   - Confirm every built wheel stays `<= 5.0 MiB` (`5,242,880` bytes) with zero `.rs`, `.pyc`, or `__pycache__` entries.
 
 ### PyPI Release (`v0.1.0`)
 

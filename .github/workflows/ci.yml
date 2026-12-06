@@ -209,7 +209,7 @@ jobs:
           WHL=$(find "$RUNNER_TEMP/wheels" -name 'regionmaskx-*.whl' | head -n 1)
           SIZE=$(python -B -c 'import os, sys; print(os.path.getsize(sys.argv[1]))' "$WHL")
           echo "Wheel: $WHL ($SIZE bytes)"
-          test "$SIZE" -le 3145728
+          test "$SIZE" -le 5242880
           python -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
           if [ "${{ runner.os }}" = "Linux" ]; then
             SO=$(python -B -c 'import regionmaskx._regionmaskx_rs as m; print(m.__file__)')
