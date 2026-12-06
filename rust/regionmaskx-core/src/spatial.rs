@@ -7,7 +7,7 @@ use rstar::{RTree, RTreeObject, AABB};
 
 use crate::geometry::{
     compute_bbox, infer_pole_mode, lon_wrap_shift_range, ring_crosses_antimeridian,
-    ring_unwrapped_dlon_sum, unwrap_ring_lons_with_pole, wrap_delta_lon_180,
+    ring_signed_area, ring_unwrapped_dlon_sum, unwrap_ring_lons_with_pole, wrap_delta_lon_180,
 };
 use crate::scanline::segment_intersects_aabb;
 use crate::{BBox, EdgeRule, PoleMode, RegionArena};
@@ -72,6 +72,7 @@ impl Edge2D {
 pub struct PreparedRing {
     pub is_hole: bool,
     pub pole_mode: PoleMode,
+    pub orient_sign: f64,
     pub bbox: BBox,
     /// Closed unwrapped polygon vertices for Sutherland–Hodgman clipping.
     pub clip_v_start: u32,
@@ -308,6 +309,12 @@ impl RegionSpatialIndex {
                 let c_start = clip_v_start as usize;
                 let mut ring_bbox =
                     compute_bbox(&clip_lons[c_start..], &clip_lats[c_start..]).unwrap_or(part.bbox);
+                let orient_sign =
+                    if ring_signed_area(&clip_lons[c_start..], &clip_lats[c_start..]) >= 0.0 {
+                        1.0
+                    } else {
+                        -1.0
+                    };
                 if ring_pole == PoleMode::South || ring_pole == PoleMode::Both {
                     ring_bbox.min_lat = ring_bbox.min_lat.min(-90.0);
                 }
@@ -323,6 +330,7 @@ impl RegionSpatialIndex {
                 rings.push(PreparedRing {
                     is_hole,
                     pole_mode: ring_pole,
+                    orient_sign,
                     bbox: ring_bbox,
                     clip_v_start,
                     clip_v_len,
@@ -537,20 +545,35 @@ impl RegionSpatialIndex {
         wrap_lon: bool,
         out: &mut Vec<u32>,
     ) {
+        self.query_candidates_boxes_into(&[(min_lon, max_lon)], min_lat, max_lat, wrap_lon, out);
+    }
+
+    /// Appends candidate `part_idx` values intersecting any of the `(min_lon, max_lon)` intervals
+    /// crossed with `[min_lat, max_lat]`, accounting for `360°` longitude wrap shifts and polar caps.
+    pub fn query_candidates_boxes_into(
+        &self,
+        lon_ranges: &[(f64, f64)],
+        min_lat: f64,
+        max_lat: f64,
+        wrap_lon: bool,
+        out: &mut Vec<u32>,
+    ) {
         out.clear();
         let Some(gb) = self.global_bbox else {
             return;
         };
-        if max_lat < gb.min_lat || min_lat > gb.max_lat {
+        if max_lat < gb.min_lat || min_lat > gb.max_lat || lon_ranges.is_empty() {
             return;
         }
 
-        let shifts = lon_wrap_shift_range(gb.min_lon, gb.max_lon, min_lon, max_lon, wrap_lon);
-        for k in shifts {
-            let delta = (k as f64) * 360.0;
-            let q = BBox::new(min_lon - delta, min_lat, max_lon - delta, max_lat);
-            for item in self.query_bbox(q) {
-                out.push(item.part_idx);
+        for &(min_lon, max_lon) in lon_ranges {
+            let shifts = lon_wrap_shift_range(gb.min_lon, gb.max_lon, min_lon, max_lon, wrap_lon);
+            for k in shifts {
+                let delta = (k as f64) * 360.0;
+                let q = BBox::new(min_lon - delta, min_lat, max_lon - delta, max_lat);
+                for item in self.query_bbox(q) {
+                    out.push(item.part_idx);
+                }
             }
         }
         for &p_idx in &self.polar_parts {

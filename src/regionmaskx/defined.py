@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from importlib.metadata import entry_points
 from pathlib import Path
 from typing import Any
@@ -175,12 +175,36 @@ class _AR6Namespace:
         return "<regionmaskx.defined_regions.ar6 (.all, .land, .ocean)>"
 
 
-class _NaturalEarthVersionNamespace:
-    __slots__ = ("_version", "_fallback_version")
+def _load_provider_candidates(
+    candidates: tuple[str, ...],
+) -> Regions | None:
+    """Resolve the first matching custom provider or entry point for candidate keys."""
+    _discover_entry_points()
+    for ds_id in candidates:
+        loader = _CUSTOM_PROVIDERS.get(ds_id)
+        if loader is not None:
+            cache_key = f"provider:{ds_id}"
+            if cache_key not in _CACHE:
+                _CACHE[cache_key] = loader()
+            return _CACHE[cache_key]
+    return None
 
-    def __init__(self, version: str, fallback_version: str | None = None) -> None:
+
+class _NaturalEarthVersionNamespace:
+    __slots__ = ("_version", "_fallback_versions")
+
+    def __init__(
+        self,
+        version: str,
+        fallback_version: str | Sequence[str] | None = None,
+    ) -> None:
         self._version = version
-        self._fallback_version = fallback_version
+        if fallback_version is None:
+            self._fallback_versions: tuple[str, ...] = ()
+        elif isinstance(fallback_version, str):
+            self._fallback_versions = (fallback_version,)
+        else:
+            self._fallback_versions = tuple(fallback_version)
 
     def _candidates(self, layer: str) -> tuple[str, ...]:
         out = [
@@ -188,15 +212,36 @@ class _NaturalEarthVersionNamespace:
             f"natural_earth.{self._version}.{layer}",
             f"ne_{self._version}.{layer}",
         ]
-        if self._fallback_version:
+        for fb in self._fallback_versions:
             out.extend(
                 [
-                    f"natural_earth_{self._fallback_version}.{layer}",
-                    f"natural_earth.{self._fallback_version}.{layer}",
+                    f"natural_earth_{fb}.{layer}",
+                    f"natural_earth.{fb}.{layer}",
+                    f"ne_{fb}.{layer}",
                 ]
             )
         out.append(layer)
-        return tuple(out)
+        return tuple(dict.fromkeys(out))
+
+    def _load_10m(self, layer: str, *, display_name: str) -> Regions:
+        candidates = self._candidates(layer)
+        reg = _load_provider_candidates(candidates)
+        if reg is not None:
+            return reg
+        try:
+            return _load_dataset(
+                candidates,
+                display_name=display_name,
+                overlap=False,
+            )
+        except KeyError as exc:
+            raise KeyError(
+                f"{display_name} ({candidates[0]!r}) is high-resolution 10m geometry not bundled "
+                f"in the offline core registry. Register a provider via "
+                f"`regionmaskx.register_provider({candidates[0]!r}, loader)` (or a "
+                f"`regionmaskx.data_providers` entry point), or place `{candidates[0]}.rmx.zst` "
+                f"in `REGIONMASKX_DATA_DIR`."
+            ) from exc
 
     @property
     def countries_110(self) -> Regions:
@@ -248,26 +293,23 @@ class _NaturalEarthVersionNamespace:
 
     @property
     def countries_10(self) -> Regions:
-        return _load_dataset(
-            self._candidates("countries_10"),
+        return self._load_10m(
+            "countries_10",
             display_name=f"Natural Earth {self._version} countries 10m",
-            overlap=False,
         )
 
     @property
     def land_10(self) -> Regions:
-        return _load_dataset(
-            self._candidates("land_10"),
+        return self._load_10m(
+            "land_10",
             display_name=f"Natural Earth {self._version} land 10m",
-            overlap=False,
         )
 
     @property
     def us_states_10(self) -> Regions:
-        return _load_dataset(
-            self._candidates("us_states_10"),
+        return self._load_10m(
+            "us_states_10",
             display_name=f"Natural Earth {self._version} US states 10m",
-            overlap=False,
         )
 
     def __repr__(self) -> str:
@@ -280,7 +322,12 @@ class _DefinedRegions:
     def __init__(self) -> None:
         self.ar6 = _AR6Namespace()
         self.natural_earth_v5_1_2 = _NaturalEarthVersionNamespace("v5_1_2")
-        self.natural_earth_v5_0_0 = _NaturalEarthVersionNamespace("v5_0_0", fallback_version="v5_1_2")
+        self.natural_earth_v5_0_0 = _NaturalEarthVersionNamespace(
+            "v5_0_0", fallback_version=("v5_1_2",)
+        )
+        self.natural_earth_v4_1_0 = _NaturalEarthVersionNamespace(
+            "v4_1_0", fallback_version=("v5_0_0", "v5_1_2")
+        )
         self.natural_earth = self.natural_earth_v5_1_2
 
     @property
@@ -370,7 +417,7 @@ class _DefinedRegions:
         return (
             "<regionmaskx.defined_regions: giorgi, srex, prudence, climate_indices, "
             "continents, htap, ar6, natural_earth, natural_earth_v5_1_2, "
-            f"natural_earth_v5_0_0{extra}>"
+            f"natural_earth_v5_0_0, natural_earth_v4_1_0{extra}>"
         )
 
 

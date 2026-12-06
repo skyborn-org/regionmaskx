@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""Pure Python stdlib 128 BPM procedural soundtrack generator for regionmaskx promo film.
+"""Pure Python stdlib 128 BPM bright scientific-editorial soundtrack generator.
 
-Locked identically to the 12-bar / 22.50s beat grid in `tools/promo/scene.html`:
-- BPM = 128.0, BEAT = 0.46875s, BAR = 1.875s, DURATION = 22.50s (48 beats).
-- Normalized cleanly to -1.0 dBTP peak without clipping.
+Warm marimba, plucked-synth arpeggios, soft electric-piano pads, and crisp
+tactile percussion locked to the 4-act Style C isometric storyboard:
+- BPM = 128.0, BEAT = 0.46875 s, BAR = 1.875 s, DURATION = 22.50 s (12 bars).
+- Act 1 (0.0-4.5s): Bright gallery opener
+- Act 2 (4.5-11.5s): Hero isometric 4-layer explosion & 8x8 tile sweeps
+- Act 3 (11.5-17.5s): Fused plate compression & 2,070x benchmark cards
+- Act 4 (17.5-22.5s): One-line migration & seamless loop settle
 """
 
 from __future__ import annotations
@@ -35,103 +39,54 @@ def _clamp16(x: float) -> int:
     return int(round(x * 32767.0))
 
 
-def _add_kick(left: array, right: array, t0: float, gain: float = 0.68) -> None:
+def _add_marimba(left: array, right: array, t0: float, freq: float, pan: float = 0.5, gain: float = 0.22) -> None:
+    """Warm resonant marimba / wooden bar tone with fast mallet transient."""
     s0 = int(t0 * SAMPLE_RATE)
-    dur = int(0.30 * SAMPLE_RATE)
-    s1 = min(NUM_SAMPLES, s0 + dur)
-    phase = 0.0
-    for i in range(max(0, s0), s1):
-        dt = (i - s0) / SAMPLE_RATE
-        freq = 44.0 + 114.0 * math.exp(-dt * 42.0)
-        phase += 2.0 * math.pi * freq / SAMPLE_RATE
-        env = math.exp(-dt * 9.8) * (1.0 - math.exp(-dt * 650.0))
-        click = math.exp(-dt * 185.0) * 0.26
-        sig = math.tanh((math.sin(phase) * 1.32 + click) * env) * gain
-        left[i] += sig
-        right[i] += sig
-
-
-def _add_snare(left: array, right: array, rng: random.Random, t0: float, gain: float = 0.34) -> None:
-    s0 = int(t0 * SAMPLE_RATE)
-    dur = int(0.21 * SAMPLE_RATE)
-    s1 = min(NUM_SAMPLES, s0 + dur)
-    lp = 0.0
-    hp_prev = 0.0
-    for i in range(max(0, s0), s1):
-        dt = (i - s0) / SAMPLE_RATE
-        n = rng.uniform(-1.0, 1.0)
-        lp += 0.32 * (n - lp)
-        hp = n - lp * 0.55
-        hp_diff = hp - 0.85 * hp_prev
-        hp_prev = hp
-        noise_env = math.exp(-dt * 24.0)
-        body_env = math.exp(-dt * 34.0)
-        body = math.sin(2.0 * math.pi * (198.0 - 52.0 * dt) * dt) * body_env * 0.52
-        sig = (hp_diff * noise_env * 0.72 + body) * gain
-        left[i] += sig * 0.96
-        right[i] += sig * 1.04
-
-
-def _add_hat(left: array, right: array, rng: random.Random, t0: float, accent: float = 1.0) -> None:
-    s0 = int(t0 * SAMPLE_RATE)
-    dur = int(0.062 * SAMPLE_RATE)
-    s1 = min(NUM_SAMPLES, s0 + dur)
-    prev = 0.0
-    for i in range(max(0, s0), s1):
-        dt = (i - s0) / SAMPLE_RATE
-        n = rng.uniform(-1.0, 1.0)
-        hp = n - 0.92 * prev
-        prev = n
-        ring = math.sin(2.0 * math.pi * 6540.0 * dt) * 0.17 + math.sin(2.0 * math.pi * 9480.0 * dt) * 0.13
-        env = math.exp(-dt * 74.0) * (1.0 - math.exp(-dt * 2400.0))
-        sig = (hp * 0.52 + ring) * env * 0.13 * accent
-        pan = 0.06 if (s0 & 1) else -0.06
-        left[i] += sig * (1.0 - pan)
-        right[i] += sig * (1.0 + pan)
-
-
-def _add_bass_note(
-    left: array,
-    right: array,
-    t0: float,
-    freq: float,
-    dur_s: float,
-    cutoff: float,
-    gain: float = 0.23,
-) -> None:
-    s0 = int(t0 * SAMPLE_RATE)
+    dur_s = 0.52
     s1 = min(NUM_SAMPLES, int((t0 + dur_s) * SAMPLE_RATE))
-    phase1 = 0.0
-    phase2 = 0.14
-    lp = 0.0
-    alpha = min(0.95, 2.0 * math.pi * cutoff / SAMPLE_RATE)
     for i in range(max(0, s0), s1):
         dt = (i - s0) / SAMPLE_RATE
-        phase1 = (phase1 + freq / SAMPLE_RATE) % 1.0
-        phase2 = (phase2 + (freq * 1.003) / SAMPLE_RATE) % 1.0
-        saw = (2.0 * phase1 - 1.0) * 0.54 + (2.0 * phase2 - 1.0) * 0.46
-        sub = math.sin(2.0 * math.pi * phase1) * 0.78
-        lp += alpha * (saw - lp)
-        env = (1.0 - math.exp(-dt * 320.0)) * math.exp(-dt / max(0.04, dur_s * 0.65))
-        rem = t0 + dur_s - (i / SAMPLE_RATE)
-        if rem < 0.012:
-            env *= max(0.0, rem / 0.012)
-        left[i] += (lp * 0.64 + sub * 0.56) * env * gain
-        right[i] += (lp * 0.67 + sub * 0.53) * env * gain
+        attack = 1.0 - math.exp(-dt * 950.0)
+        body = (
+            math.sin(2.0 * math.pi * freq * dt) * math.exp(-dt * 7.2) * 0.72
+            + math.sin(2.0 * math.pi * (freq * 4.0) * dt) * math.exp(-dt * 28.0) * 0.22
+            + math.sin(2.0 * math.pi * (freq * 2.0) * dt) * math.exp(-dt * 14.0) * 0.14
+        )
+        sig = body * attack * gain
+        left[i] += sig * (1.0 - pan) * 1.28
+        right[i] += sig * pan * 1.28
 
 
-def _add_pad_chord(
+def _add_pluck_synth(left: array, right: array, t0: float, freq: float, pan: float = 0.5, gain: float = 0.14) -> None:
+    """Crisp bright editorial plucked synth (glassy fifths + soft decay)."""
+    s0 = int(t0 * SAMPLE_RATE)
+    s1 = min(NUM_SAMPLES, int((t0 + 0.36) * SAMPLE_RATE))
+    for i in range(max(0, s0), s1):
+        dt = (i - s0) / SAMPLE_RATE
+        attack = 1.0 - math.exp(-dt * 650.0)
+        env = attack * math.exp(-dt * 11.5)
+        sig = (
+            math.sin(2.0 * math.pi * freq * dt) * 0.65
+            + math.sin(2.0 * math.pi * (freq * 2.0) * dt) * 0.24
+            + math.sin(2.0 * math.pi * (freq * 3.0) * dt) * 0.08
+        ) * env * gain
+        left[i] += sig * (1.0 - pan) * 1.25
+        right[i] += sig * pan * 1.25
+
+
+def _add_warm_pad(
     left: array,
     right: array,
     t0: float,
     dur_s: float,
     freqs: tuple[float, ...],
-    gain: float = 0.11,
+    gain: float = 0.12,
 ) -> None:
+    """Warm electric-piano / architectural harmonic bed."""
     s0 = int(t0 * SAMPLE_RATE)
     s1 = min(NUM_SAMPLES, int((t0 + dur_s) * SAMPLE_RATE))
-    attack = min(0.28, dur_s * 0.25)
-    release = min(0.45, dur_s * 0.35)
+    attack = min(0.32, dur_s * 0.22)
+    release = min(0.50, dur_s * 0.30)
     for i in range(max(0, s0), s1):
         dt = (i - s0) / SAMPLE_RATE
         rem = (s1 - i) / SAMPLE_RATE
@@ -143,74 +98,97 @@ def _add_pad_chord(
         val_l = 0.0
         val_r = 0.0
         for idx, f in enumerate(freqs):
-            det = 1.0 + (idx - 1.5) * 0.0019
+            det = 1.0 + (idx - 1.5) * 0.0014
             s_l = math.sin(2.0 * math.pi * f * det * dt)
             s_r = math.sin(2.0 * math.pi * f * (2.0 - det) * dt)
-            over = 0.16 * math.sin(2.0 * math.pi * (f * 2.0) * dt)
-            val_l += s_l + over
-            val_r += s_r + over
+            # Gentle Rhodes bell harmonic at onset
+            bell = 0.12 * math.exp(-dt * 3.5) * math.sin(2.0 * math.pi * (f * 2.0) * dt)
+            val_l += s_l + bell
+            val_r += s_r + bell
         n_inv = gain / len(freqs)
         left[i] += val_l * env * n_inv
         right[i] += val_r * env * n_inv
 
 
-def _add_arp_pluck(left: array, right: array, t0: float, freq: float, pan: float, gain: float = 0.09) -> None:
+def _add_warm_bass(left: array, right: array, t0: float, freq: float, dur_s: float, gain: float = 0.20) -> None:
+    """Round upright/warm-synth bass note (clean fundamental + soft 2nd harmonic)."""
     s0 = int(t0 * SAMPLE_RATE)
-    s1 = min(NUM_SAMPLES, int((t0 + 0.28) * SAMPLE_RATE))
+    s1 = min(NUM_SAMPLES, int((t0 + dur_s) * SAMPLE_RATE))
     for i in range(max(0, s0), s1):
         dt = (i - s0) / SAMPLE_RATE
-        env = (1.0 - math.exp(-dt * 420.0)) * math.exp(-dt * 15.0)
+        rem = (s1 - i) / SAMPLE_RATE
+        env = (1.0 - math.exp(-dt * 180.0)) * math.exp(-dt / max(0.08, dur_s * 0.72))
+        if rem < 0.015:
+            env *= max(0.0, rem / 0.015)
         sig = (
-            (math.sin(2.0 * math.pi * freq * dt) * 0.72 + math.sin(2.0 * math.pi * freq * 2.0 * dt) * 0.22)
-            * env
-            * gain
-        )
-        left[i] += sig * (1.0 - pan) * 1.25
-        right[i] += sig * pan * 1.25
+            math.sin(2.0 * math.pi * freq * dt) * 0.78
+            + math.sin(2.0 * math.pi * (freq * 2.0) * dt) * math.exp(-dt * 7.0) * 0.22
+        ) * env * gain
+        left[i] += sig
+        right[i] += sig
 
 
-def _add_chime(left: array, right: array, t0: float, freq: float, gain: float = 0.23) -> None:
+def _add_soft_pulse_kick(left: array, right: array, t0: float, gain: float = 0.42) -> None:
+    """Tactile, tight editorial pulse kick (never harsh)."""
     s0 = int(t0 * SAMPLE_RATE)
-    s1 = min(NUM_SAMPLES, int((t0 + 1.05) * SAMPLE_RATE))
+    s1 = min(NUM_SAMPLES, s0 + int(0.18 * SAMPLE_RATE))
+    phase = 0.0
     for i in range(max(0, s0), s1):
         dt = (i - s0) / SAMPLE_RATE
-        env = (1.0 - math.exp(-dt * 900.0)) * math.exp(-dt * 4.2)
+        freq = 54.0 + 78.0 * math.exp(-dt * 38.0)
+        phase += 2.0 * math.pi * freq / SAMPLE_RATE
+        env = math.exp(-dt * 14.0) * (1.0 - math.exp(-dt * 700.0))
+        sig = math.sin(phase) * env * gain
+        left[i] += sig
+        right[i] += sig
+
+
+def _add_woodblock_tick(left: array, right: array, t0: float, freq: float = 1180.0, pan: float = 0.5, gain: float = 0.09) -> None:
+    """Crisp precision woodblock / tick accent."""
+    s0 = int(t0 * SAMPLE_RATE)
+    s1 = min(NUM_SAMPLES, s0 + int(0.055 * SAMPLE_RATE))
+    for i in range(max(0, s0), s1):
+        dt = (i - s0) / SAMPLE_RATE
+        env = (1.0 - math.exp(-dt * 1800.0)) * math.exp(-dt * 68.0)
         sig = (
-            (
-                math.sin(2.0 * math.pi * freq * dt) * 0.65
-                + math.sin(2.0 * math.pi * freq * 2.0 * dt) * 0.25
-                + math.sin(2.0 * math.pi * freq * 3.01 * dt) * 0.10
-            )
-            * env
-            * gain
-        )
+            math.sin(2.0 * math.pi * freq * dt) * 0.72
+            + math.sin(2.0 * math.pi * (freq * 1.48) * dt) * 0.28
+        ) * env * gain
+        left[i] += sig * (1.0 - pan) * 1.2
+        right[i] += sig * pan * 1.2
+
+
+def _add_shaker(left: array, right: array, rng: random.Random, t0: float, accent: float = 1.0) -> None:
+    """Light, airy brushed shaker."""
+    s0 = int(t0 * SAMPLE_RATE)
+    s1 = min(NUM_SAMPLES, s0 + int(0.048 * SAMPLE_RATE))
+    prev = 0.0
+    for i in range(max(0, s0), s1):
+        dt = (i - s0) / SAMPLE_RATE
+        n = rng.uniform(-1.0, 1.0)
+        hp = n - 0.88 * prev
+        prev = n
+        env = math.exp(-dt * 85.0) * (1.0 - math.exp(-dt * 1500.0))
+        sig = hp * env * 0.055 * accent
+        pan = 0.62 if (s0 & 1) else 0.38
+        left[i] += sig * (1.0 - pan) * 1.2
+        right[i] += sig * pan * 1.2
+
+
+def _add_editorial_chime(left: array, right: array, t0: float, freq: float, gain: float = 0.16) -> None:
+    """Clear glass-marimba harmonic transition chime."""
+    s0 = int(t0 * SAMPLE_RATE)
+    s1 = min(NUM_SAMPLES, int((t0 + 0.95) * SAMPLE_RATE))
+    for i in range(max(0, s0), s1):
+        dt = (i - s0) / SAMPLE_RATE
+        env = (1.0 - math.exp(-dt * 850.0)) * math.exp(-dt * 4.5)
+        sig = (
+            math.sin(2.0 * math.pi * freq * dt) * 0.68
+            + math.sin(2.0 * math.pi * (freq * 2.0) * dt) * 0.24
+            + math.sin(2.0 * math.pi * (freq * 3.0) * dt) * 0.08
+        ) * env * gain
         left[i] += sig * 0.94
         right[i] += sig * 1.06
-
-
-def _add_riser(
-    left: array,
-    right: array,
-    rng: random.Random,
-    t_end: float,
-    dur_s: float = 0.70,
-    gain: float = 0.18,
-) -> None:
-    t0 = max(0.0, t_end - dur_s)
-    s0 = int(t0 * SAMPLE_RATE)
-    s1 = min(NUM_SAMPLES, int(t_end * SAMPLE_RATE))
-    lp = 0.0
-    total = max(1, s1 - s0)
-    for i in range(s0, s1):
-        u = (i - s0) / total
-        alpha = 0.02 + 0.55 * (u * u)
-        n = rng.uniform(-1.0, 1.0)
-        lp += alpha * (n - lp)
-        env = (u * u * u) * gain
-        if i > s1 - 240:
-            env *= (s1 - i) / 240.0
-        left[i] += lp * env
-        right[i] += lp * env
 
 
 def render_soundtrack(out_path: Path) -> None:
@@ -219,91 +197,104 @@ def render_soundtrack(out_path: Path) -> None:
     right = array("f", [0.0]) * NUM_SAMPLES
     rng = random.Random(20261206)
 
-    # 12-bar progression in E minor (Em9 -> Cmaj7 -> D6 -> Bm7 -> Em9 -> Cmaj7 -> D -> Em9)
+    # Uplifting D Major / Lydian progression:
+    # Dmaj9 -> Gmaj7 -> Bm7 -> A6sus4 -> Gmaj9 -> A6 -> Dmaj9 -> Gmaj9 -> A -> Dmaj9
+    # Roots (Hz) per bar (12 bars total):
     bar_roots = [
-        82.41,  # Bar 0 (E2) intro scanline ignition
-        82.41,  # Bar 1 (E2) REGIONMASKX drop
-        65.41,  # Bar 2 (C2) identity specs
-        73.42,  # Bar 3 (D2) Act 2 scanline & Sutherland-Hodgman
-        82.41,  # Bar 4 (E2) fractional clip & HEALPix quadtree
-        61.74,  # Bar 5 (B1) 12.58M cells in 507 ms
-        65.41,  # Bar 6 (C2) Act 3 40-core server benchmarks
-        73.42,  # Bar 7 (D2) bar comparisons
-        82.41,  # Bar 8 (E2) 2,070x climax impact
-        98.00,  # Bar 9 (G2) climax slabs -> Act 4 transition
-        65.41,  # Bar 10 (C2) One-line migration & CTA
-        82.41,  # Bar 11 (E2) bookend settle
+        73.42,  # Bar 0: D2  (Act 1 Gallery Opener)
+        73.42,  # Bar 1: D2  (Act 1 Stack Hint)
+        98.00,  # Bar 2: G2  (Transition into Act 2 Explosion at 4.50s)
+        98.00,  # Bar 3: G2  (Act 2 Curvilinear Tripolar morph)
+        123.47, # Bar 4: B2  (Act 2 HEALPix + 8x8 tile sweep)
+        110.00, # Bar 5: A2  (Act 2 ReductionPlan streaming)
+        98.00,  # Bar 6: G2  (Act 3 Fused plate compression at 11.50s)
+        110.00, # Bar 7: A2  (Act 3 Benchmark bars)
+        146.83, # Bar 8: D3  (Act 3 2,070x & 27.2x climax)
+        98.00,  # Bar 9: G2  (Act 4 Migration card at 17.50s)
+        110.00, # Bar 10: A2 (Act 4 CTA cards)
+        73.42,  # Bar 11: D2 (Act 4 Seamless loop bookend settle)
     ]
+
     chords = {
-        0: (164.81, 246.94, 293.66, 369.99),  # Em9
-        2: (130.81, 196.00, 246.94, 329.63),  # Cmaj7
-        3: (146.83, 220.00, 246.94, 369.99),  # D6
-        4: (164.81, 246.94, 329.63, 392.00),  # Em7
-        5: (123.47, 185.00, 220.00, 293.66),  # Bm7
-        6: (130.81, 196.00, 246.94, 329.63),  # Cmaj7
-        7: (146.83, 220.00, 293.66, 369.99),  # Dmaj7
-        8: (164.81, 246.94, 329.63, 493.88),  # E power climax
-        10: (130.81, 196.00, 246.94, 329.63),  # Cmaj7
-        11: (164.81, 246.94, 293.66, 369.99),  # Em9 resolution
+        0: (293.66, 369.99, 440.00, 554.37),  # Dmaj7/9
+        2: (246.94, 293.66, 369.99, 493.88),  # Gmaj7
+        4: (246.94, 329.63, 369.99, 440.00),  # Bm7/11
+        5: (220.00, 329.63, 369.99, 493.88),  # A6sus2
+        6: (246.94, 293.66, 369.99, 440.00),  # Gmaj9
+        7: (220.00, 277.18, 329.63, 440.00),  # A major
+        8: (293.66, 369.99, 440.00, 587.33),  # D major bright lift
+        9: (246.94, 293.66, 369.99, 493.88),  # Gmaj7
+        10: (220.00, 277.18, 329.63, 493.88), # A9sus4
+        11: (293.66, 369.99, 440.00, 554.37), # Dmaj7/9 loop resolution
     }
 
     for bar_idx, freqs in chords.items():
-        dur = 2.0 * BAR if bar_idx in (0, 8) else BAR
-        _add_pad_chord(left, right, bar_idx * BAR, dur, freqs, gain=0.11 if bar_idx < 8 else 0.13)
+        dur = 2.0 * BAR if bar_idx in (0, 2) else BAR
+        gain = 0.11 if bar_idx < 6 else (0.14 if bar_idx in (8, 9) else 0.11)
+        _add_warm_pad(left, right, bar_idx * BAR, dur, freqs, gain=gain)
 
-    # Kicks, snares, hats, bassline, and arpeggiator synced strictly to 48 beats
-    arp_scale = (329.63, 392.00, 493.88, 587.33, 659.25)
+    # D Major pentatonic / Lydian marimba & pluck patterns
+    marimba_notes = [587.33, 659.25, 739.99, 880.00, 987.77, 1174.66]  # D5, E5, F#5, A5, B5, D6
+    arp_pattern = [0, 2, 3, 5, 4, 3, 2, 1]
+
     for beat_idx in range(48):
         bar = beat_idx // 4
         b_in_bar = beat_idx % 4
         t = beat_idx * BEAT
 
-        if bar == 0:
-            if beat_idx in (0, 2):
-                _add_kick(left, right, t, gain=0.50)
-        elif beat_idx not in (31, 46, 47):
-            _add_kick(left, right, t, gain=0.74 if bar >= 8 else 0.66)
+        # Soft editorial pulse kick (Acts 1b-3 and early Act 4, eases off at loop boundary)
+        if 2 <= beat_idx <= 43:
+            if b_in_bar in (0, 2) or (bar >= 3 and b_in_bar in (1, 3) and beat_idx not in (31,)):
+                k_gain = 0.44 if bar in (6, 7, 8) else 0.34
+                _add_soft_pulse_kick(left, right, t, gain=k_gain)
 
-        if bar >= 1 and b_in_bar in (1, 3) and beat_idx < 45:
-            _add_snare(left, right, rng, t, gain=0.36 if bar >= 8 else 0.30)
-
-        if 1 <= bar <= 10:
+        # Tactile woodblock & light shaker groove
+        if 2 <= beat_idx <= 45:
             for sub in range(4):
                 st = t + sub * (BEAT * 0.25)
-                acc = 1.0 if sub == 2 else (0.65 if sub == 0 else 0.35)
-                if bar >= 3 or sub in (0, 2):
-                    _add_hat(left, right, rng, st, accent=acc)
-                if bar in (3, 4, 5, 9, 10) and sub in (0, 2):
-                    arp_f = arp_scale[(beat_idx * 2 + sub) % len(arp_scale)]
-                    pan = 0.5 + 0.28 * math.sin(beat_idx * 0.8 + sub)
-                    _add_arp_pluck(left, right, st, arp_f, pan, gain=0.075)
+                if sub in (0, 2):
+                    _add_shaker(left, right, rng, st, accent=0.9 if sub == 0 else 0.55)
+                elif bar >= 3 and sub == 3:
+                    _add_shaker(left, right, rng, st, accent=0.35)
 
+                # Precision woodblock tick on offbeats during Act 2 & Act 3
+                if 2 <= bar <= 9 and sub == 2 and (b_in_bar in (1, 3)):
+                    _add_woodblock_tick(left, right, st, freq=1240.0 if b_in_bar == 1 else 1480.0, pan=0.65 if b_in_bar == 1 else 0.35, gain=0.07)
+
+                # Marimba melodic ostinato (eighth-note subdivisions)
+                if sub in (0, 2) and beat_idx <= 45:
+                    step = (beat_idx * 2 + (sub // 2)) % len(arp_pattern)
+                    note_idx = arp_pattern[step]
+                    freq = marimba_notes[note_idx]
+                    pan = 0.5 + 0.24 * math.sin(beat_idx * 0.7 + sub)
+                    m_gain = 0.16 if bar < 3 else (0.19 if bar < 9 else 0.15)
+                    _add_marimba(left, right, st, freq, pan=pan, gain=m_gain)
+
+                # Bright plucked synth sparkle during Act 2 explosion and Act 3 benchmarks
+                if 3 <= bar <= 9 and sub in (1, 3) and (beat_idx % 2 == 0 or bar in (4, 5, 8)):
+                    p_freq = marimba_notes[(step + 2) % len(marimba_notes)]
+                    _add_pluck_synth(left, right, st, p_freq, pan=0.5 - 0.26 * math.sin(beat_idx), gain=0.095)
+
+        # Warm upright bass on strong rhythmic divisions
         root = bar_roots[bar]
-        cutoff = 430.0 + 90.0 * bar if bar < 10 else 620.0
-        if bar >= 1 and beat_idx not in (46, 47):
-            for half in range(2):
-                bt = t + half * (BEAT * 0.5)
-                note_f = root if half == 0 else (root * 2.0 if (beat_idx % 2 == 1) else root * 1.5)
-                _add_bass_note(
-                    left, right, bt, note_f, BEAT * 0.44, cutoff=cutoff, gain=0.22 if bar >= 3 else 0.16
-                )
+        if 1 <= bar <= 10 and beat_idx <= 43:
+            _add_warm_bass(left, right, t, root, BEAT * 0.85, gain=0.21 if bar >= 3 else 0.16)
+            if bar >= 3 and b_in_bar in (1, 3):
+                _add_warm_bass(left, right, t + BEAT * 0.5, root * 1.5, BEAT * 0.42, gain=0.14)
 
-    # Beat-locked transitions
-    _add_chime(left, right, 0.0, 659.25, gain=0.21)  # Ignition E5
-    _add_chime(left, right, 1.0 * BAR, 987.77, gain=0.25)  # REGIONMASKX drop B5
-    _add_riser(left, right, rng, 3.0 * BAR, dur_s=0.68)  # Into Act 2 Spatial Engine
-    _add_chime(left, right, 3.0 * BAR, 783.99, gain=0.22)  # Act 2 scanline chime
-    _add_chime(left, right, 4.5 * BAR, 880.00, gain=0.20)  # HEALPix quadtree shift
-    _add_riser(left, right, rng, 6.0 * BAR, dur_s=0.70)  # Into Act 3 Benchmarks
-    _add_chime(left, right, 6.0 * BAR, 783.99, gain=0.22)  # Benchmark start
-    _add_riser(left, right, rng, 8.0 * BAR, dur_s=0.72)  # Into 2,070x Climax
-    _add_chime(left, right, 8.0 * BAR, 1318.51, gain=0.27)  # 2,070x climax E6
-    _add_chime(left, right, 9.5 * BAR, 987.77, gain=0.23)  # Act 4 Migration & CTA
-    _add_chime(left, right, 11.0 * BAR, 659.25, gain=0.22)  # Bookend settle E5
+    # Exact act-boundary chimes aligned to the 4-act visual transitions
+    _add_editorial_chime(left, right, 0.00, 1174.66, gain=0.14)   # Act 1 Gallery opener (D6)
+    _add_editorial_chime(left, right, 4.50, 987.77, gain=0.18)    # Act 2 Hero 4-layer explosion (B5)
+    _add_editorial_chime(left, right, 6.80, 1174.66, gain=0.15)   # Act 2 Curvilinear Tripolar morph (D6)
+    _add_editorial_chime(left, right, 9.00, 1318.51, gain=0.16)   # Act 2 HEALPix + 8x8 tile sweep (E6)
+    _add_editorial_chime(left, right, 11.50, 1479.98, gain=0.20)  # Act 3 Fused plate compression (F#6)
+    _add_editorial_chime(left, right, 14.06, 1760.00, gain=0.18)  # Act 3 2,070x benchmark highlight (A6)
+    _add_editorial_chime(left, right, 17.50, 1174.66, gain=0.17)  # Act 4 One-line migration card (D6)
+    _add_editorial_chime(left, right, 20.625, 880.00, gain=0.15)  # Act 4 Seamless loop bookend (A5)
 
-    # Loop-clean fade-in (15 ms) and fade-out (90 ms), plus -1.0 dBTP mastering ceiling
-    fade_in = int(0.015 * SAMPLE_RATE)
-    fade_out = int(0.090 * SAMPLE_RATE)
+    # Loop-clean fade-in (20 ms) and fade-out (120 ms), normalized cleanly to -1.0 dBTP
+    fade_in = int(0.020 * SAMPLE_RATE)
+    fade_out = int(0.120 * SAMPLE_RATE)
     peak = 1e-9
     for i in range(NUM_SAMPLES):
         if i < fade_in:
@@ -314,8 +305,8 @@ def render_soundtrack(out_path: Path) -> None:
             g = (NUM_SAMPLES - 1 - i) / fade_out
             left[i] *= g
             right[i] *= g
-        left[i] = math.tanh(left[i] * 0.92)
-        right[i] = math.tanh(right[i] * 0.92)
+        left[i] = math.tanh(left[i] * 0.88)
+        right[i] = math.tanh(right[i] * 0.88)
         peak = max(peak, abs(left[i]), abs(right[i]))
 
     norm = 0.89 / peak
@@ -332,7 +323,7 @@ def render_soundtrack(out_path: Path) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Generate 128 BPM soundtrack WAV for regionmaskx promo film."
+        description="Generate bright 128 BPM soundtrack WAV for regionmaskx Style C promo film."
     )
     parser.add_argument("--out", required=True, help="Output WAV path")
     args = parser.parse_args()

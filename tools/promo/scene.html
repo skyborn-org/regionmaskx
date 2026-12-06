@@ -3,22 +3,22 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>regionmaskx — Promo Film Canvas</title>
+  <title>regionmaskx — Style C Isometric Promo Canvas</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..900&family=Geist+Mono:wght@400..700&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,500..900&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     html, body {
       width: 100%;
       height: 100%;
-      background: #050608;
+      background: #F7F6F2;
       overflow: hidden;
       display: flex;
       align-items: center;
       justify-content: center;
       font-family: 'Geist Mono', ui-monospace, Menlo, monospace;
-      color: #f2f1ee;
+      color: #0F172A;
     }
     #stage {
       width: 100vw;
@@ -26,7 +26,7 @@
       max-width: 177.78vh;
       max-height: 56.25vw;
       display: block;
-      background: #080b10;
+      background: #F7F6F2;
     }
     #hud {
       position: fixed;
@@ -37,30 +37,33 @@
       gap: 12px;
       align-items: center;
       padding: 8px 14px;
-      background: rgba(8, 11, 16, 0.88);
-      border: 1px solid rgba(45, 212, 191, 0.35);
+      background: rgba(250, 249, 247, 0.94);
+      border: 1px solid rgba(3, 107, 160, 0.35);
+      box-shadow: 0 6px 20px rgba(15, 23, 42, 0.08);
       font-size: 12px;
       z-index: 10;
     }
     #hud button {
-      background: #101622;
-      color: #f2f1ee;
-      border: 1px solid rgba(242, 241, 238, 0.25);
-      padding: 4px 10px;
+      background: #036BA0;
+      color: #FFFFFF;
+      border: none;
+      padding: 4px 12px;
       cursor: pointer;
       font: inherit;
+      font-weight: 600;
     }
-    #hud button:hover { border-color: #2dd4bf; color: #2dd4bf; }
-    #hud input[type="range"] { width: 260px; accent-color: #2dd4bf; }
+    #hud button:hover { background: #052142; }
+    #hud input[type="range"] { width: 280px; accent-color: #036BA0; }
     body.is-render #hud { display: none !important; }
   </style>
+  <script src="world_geom.js"></script>
 </head>
 <body>
   <canvas id="stage" width="1920" height="1080"></canvas>
   <div id="hud">
     <button id="play-btn">PLAY</button>
     <input id="scrub" type="range" min="0" max="22.50" step="0.01" value="0" />
-    <span id="time-readout">0.00s / 22.50s · BAR 0</span>
+    <span id="time-readout">0.00s / 22.50s · ACT 1</span>
   </div>
 
   <script>
@@ -79,29 +82,40 @@
 
     window.RMX_TIMELINE = { bpm: BPM, beat: BEAT, bar: BAR, duration: DURATION };
 
+    // Bright Architectural Gallery Palette (ZERO teal, ZERO green)
     const PAL = {
-      ink: '#080B10',
-      panel: '#101622',
-      panelDark: '#0C111B',
-      panelBorder: 'rgba(148, 163, 184, 0.24)',
-      graphite: '#525B6B',
-      ash: '#94A3B8',
-      faintLight: 'rgba(242, 241, 238, 0.14)',
-      bone: '#F2F1EE',
-      boneCard: '#FAF9F7',
-      boneInk: '#101014',
-      boneMuted: 'rgba(16, 16, 20, 0.62)',
-      boneLine: 'rgba(16, 16, 20, 0.18)',
-      emerald: '#10B981',
-      emeraldDark: '#059669',
-      teal: '#2DD4BF',
-      cyan: '#38BDF8',
-      cobalt: '#2563EB',
-      red: '#E11D48',
-      white: '#FFFFFF',
+      canvas: '#F7F6F2',
+      plate: '#FAF9F7',
+      plateWhite: '#FFFFFF',
+      plateSunken: '#EFECE6',
+      slabEdge: '#DFDCD3',
+      slabEdgeDark: '#C8C3B8',
+      hairline: 'rgba(15, 23, 42, 0.08)',
+      border: 'rgba(15, 23, 42, 0.15)',
+      borderStrong: 'rgba(15, 23, 42, 0.30)',
+      ink: '#0F172A',
+      inkSoft: '#334155',
+      muted: '#475569',
+      faint: '#64748B',
+      cobalt: '#036BA0',
+      navy: '#052142',
+      cerulean: '#2190C4',
+      sky: '#62CAFA',
+      skyWash: 'rgba(98, 202, 250, 0.22)',
+      cobaltWash: 'rgba(3, 107, 160, 0.14)',
+      amber: '#F4A82C',
+      amberDark: '#D97706',
+      amberWash: 'rgba(244, 168, 44, 0.28)',
+      copper: '#DC5D18',
+      copperWash: 'rgba(220, 93, 24, 0.24)',
+      landFill: '#E5E1D6',
+      landStroke: '#64748B',
+      borderStroke: 'rgba(100, 116, 139, 0.32)',
+      barMuted: '#CBD5E1',
     };
 
-    const DISPLAY_FONT = "'Archivo', 'Helvetica Neue', 'SF Pro Display', Arial, sans-serif";
+    const DISPLAY_FONT = "'Archivo', 'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif";
+    const SANS_FONT = "'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif";
     const MONO_FONT = "'Geist Mono', 'SF Mono', Menlo, Monaco, Consolas, monospace";
 
     const stage = document.getElementById('stage');
@@ -112,7 +126,27 @@
     workCanvas.height = H;
     const workCtx = workCanvas.getContext('2d', { alpha: false });
 
-    // Deterministic cinema film grain tile (256x256)
+    // Load finalized Logo 2 SVG cleanly before capture
+    const logoImg = new Image();
+    let logoLoaded = false;
+    const logoReady = new Promise((resolve) => {
+      logoImg.onload = async () => {
+        try {
+          if (logoImg.decode) await logoImg.decode();
+        } catch (_) {}
+        logoLoaded = true;
+        resolve();
+      };
+      logoImg.onerror = () => resolve();
+      logoImg.src = '../../docs/assets/regionmaskx-logo.svg';
+    });
+
+    window.__PROMO_READY__ = Promise.all([
+      Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 3000))]),
+      Promise.race([logoReady, new Promise((r) => setTimeout(r, 3000))]),
+    ]);
+
+    // Subtle paper texture tile (deterministic)
     const grainCanvas = document.createElement('canvas');
     grainCanvas.width = 256;
     grainCanvas.height = 256;
@@ -131,26 +165,20 @@
       gctx.putImageData(img, 0, 0);
     })();
 
-    // Deterministic utilities & strong cinema eases
+    // Deterministic math & easing utilities
     const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
     const lerp = (a, b, t) => a + (b - a) * t;
     const mapRange = (v, a, b) => clamp((v - a) / (b - a), 0, 1);
-    const outExpo = (x) => (x >= 1 ? 1 : 1 - Math.pow(2, -10 * clamp(x, 0, 1)));
+    const outExpo = (x) => (x >= 1 ? 1 : 1 - Math.pow(2, -9 * clamp(x, 0, 1)));
+    const outCubic = (x) => 1 - Math.pow(1 - clamp(x, 0, 1), 3);
     const inOutQuart = (x) => {
       const t = clamp(x, 0, 1);
       return t < 0.5 ? 8 * t * t * t * t : 1 - Math.pow(-2 * t + 2, 4) / 2;
     };
-    const outBack = (x) => {
-      const c1 = 1.70158;
-      const c3 = c1 + 1;
-      const t = clamp(x, 0, 1) - 1;
-      return 1 + c3 * t * t * t + c1 * t * t;
+    const inOutCubic = (x) => {
+      const t = clamp(x, 0, 1);
+      return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
     };
-
-    function kickPulse(t, decay = 7.5) {
-      const b = (t % BEAT);
-      return Math.exp(-b * decay);
-    }
 
     function strokeLine(ctx, x1, y1, x2, y2, color, lw = 1) {
       ctx.strokeStyle = color;
@@ -161,1034 +189,1597 @@
       ctx.stroke();
     }
 
-    function drawCropMarks(ctx, marginX, marginY, len = 38, color = 'rgba(45, 212, 191, 0.72)', lw = 2.2) {
-      const x0 = marginX;
-      const y0 = marginY;
-      const x1 = W - marginX;
-      const y1 = H - marginY;
-      ctx.strokeStyle = color;
-      ctx.lineWidth = lw;
-      const corners = [
-        [x0, y0, 1, 1],
-        [x1, y0, -1, 1],
-        [x0, y1, 1, -1],
-        [x1, y1, -1, -1],
-      ];
-      for (const [cx, cy, dx, dy] of corners) {
-        ctx.beginPath();
-        ctx.moveTo(cx, cy + dy * len);
-        ctx.lineTo(cx, cy);
-        ctx.lineTo(cx + dx * len, cy);
-        ctx.stroke();
-      }
-    }
-
-    function drawSpark(ctx, x, y, trailPts, color = PAL.teal) {
+    function drawLogo(ctx, cx, cy, size, alpha = 1) {
+      if (alpha <= 0.005) return;
       ctx.save();
-      if (trailPts && trailPts.length >= 2) {
-        ctx.strokeStyle = color;
-        ctx.lineWidth = 3;
-        ctx.shadowColor = color;
-        ctx.shadowBlur = 16;
+      ctx.globalAlpha = alpha;
+      if (logoLoaded && logoImg.complete && logoImg.naturalWidth > 0) {
+        ctx.drawImage(logoImg, cx - size / 2, cy - size / 2, size, size);
+      } else {
+        // Fallback faceted circle if SVG hasn't loaded yet
+        ctx.fillStyle = PAL.cobalt;
         ctx.beginPath();
-        ctx.moveTo(trailPts[0][0], trailPts[0][1]);
-        for (let i = 1; i < trailPts.length; i++) {
-          ctx.lineTo(trailPts[i][0], trailPts[i][1]);
-        }
-        ctx.stroke();
+        ctx.arc(cx, cy, size * 0.44, 0, Math.PI * 2);
+        ctx.fill();
       }
-      ctx.shadowColor = color;
-      ctx.shadowBlur = 24;
-      ctx.fillStyle = '#FFFFFF';
-      ctx.beginPath();
-      ctx.arc(x, y, 5.5, 0, Math.PI * 2);
-      ctx.fill();
       ctx.restore();
     }
 
-    function drawEyebrow(ctx, leftText, rightText, dark = true) {
-      const y = 74;
-      const mx = 96;
-      const lineCol = dark ? 'rgba(242, 241, 238, 0.22)' : 'rgba(16, 16, 20, 0.20)';
-      const txtCol = dark ? '#94A3B8' : 'rgba(16, 16, 20, 0.62)';
-      strokeLine(ctx, mx, y + 18, W - mx, y + 18, lineCol, 1.5);
-      ctx.font = `600 15px ${MONO_FONT}`;
-      ctx.fillStyle = txtCol;
+    function drawWordmark(ctx, cx, cy, fontSize = 84, align = 'center', alpha = 1) {
+      if (alpha <= 0.005) return;
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.font = `800 ${fontSize}px ${DISPLAY_FONT}`;
+      ctx.textBaseline = 'middle';
+      const prefix = 'regionmask';
+      const suffix = 'x';
+      const wPre = ctx.measureText(prefix).width;
+      const wSuf = ctx.measureText(suffix).width;
+      const totalW = wPre + wSuf;
+      let startX = cx;
+      if (align === 'center') startX = cx - totalW / 2;
+      else if (align === 'right') startX = cx - totalW;
+
       ctx.textAlign = 'left';
+      ctx.fillStyle = PAL.ink;
+      ctx.fillText(prefix, startX, cy);
+      ctx.fillStyle = PAL.cobalt;
+      ctx.fillText(suffix, startX + wPre + 1, cy);
+      ctx.restore();
+    }
+
+    function drawGalleryBackground(ctx, showFrame = true) {
+      ctx.fillStyle = PAL.canvas;
+      ctx.fillRect(0, 0, W, H);
+
+      // Architectural drafting grid (96px pitch)
+      ctx.strokeStyle = 'rgba(15, 23, 42, 0.038)';
+      ctx.lineWidth = 1;
+      for (let x = 96; x < W; x += 96) {
+        strokeLine(ctx, x, 0, x, H, ctx.strokeStyle, 1);
+      }
+      for (let y = 96; y < H; y += 96) {
+        strokeLine(ctx, 0, y, W, y, ctx.strokeStyle, 1);
+      }
+
+      if (showFrame) {
+        ctx.strokeStyle = 'rgba(15, 23, 42, 0.11)';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(72, 48, W - 144, H - 96);
+
+        // Precision corner registration marks
+        const corners = [
+          [72, 48, 1, 1],
+          [W - 72, 48, -1, 1],
+          [72, H - 48, 1, -1],
+          [W - 72, H - 48, -1, -1],
+        ];
+        ctx.strokeStyle = PAL.cobalt;
+        ctx.lineWidth = 2;
+        for (const [cx, cy, dx, dy] of corners) {
+          ctx.beginPath();
+          ctx.moveTo(cx, cy + dy * 18);
+          ctx.lineTo(cx, cy);
+          ctx.lineTo(cx + dx * 18, cy);
+          ctx.stroke();
+        }
+      }
+    }
+
+    function drawGalleryEyebrow(ctx, leftText, rightText, alpha = 1) {
+      if (alpha <= 0.01) return;
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      const y = 78;
+      strokeLine(ctx, 96, y + 14, W - 96, y + 14, 'rgba(15, 23, 42, 0.14)', 1.25);
+      ctx.font = `600 13.5px ${MONO_FONT}`;
       ctx.textBaseline = 'alphabetic';
-      ctx.fillText(leftText, mx, y);
+      ctx.textAlign = 'left';
+      ctx.fillStyle = PAL.cobalt;
+      ctx.fillText(leftText, 96, y);
       ctx.textAlign = 'right';
-      ctx.fillText(rightText, W - mx, y);
-    }
-
-    // regionmaskx Geometric Emblem: Squircle + Latitude Scanlines + Clipped Polygon Wedge
-    function drawEmblem(ctx, cx, cy, scale, rotPhase, glowBoost = 0) {
-      ctx.save();
-      ctx.translate(cx, cy);
-      ctx.scale(scale, scale);
-
-      const r = 180;
-      const rad = 42;
-      ctx.save();
-      ctx.beginPath();
-      ctx.roundRect(-r, -r, r * 2, r * 2, rad);
-      const bgGrad = ctx.createLinearGradient(-r, -r, r, r);
-      bgGrad.addColorStop(0, '#0F4C81');
-      bgGrad.addColorStop(0.5, '#09344E');
-      bgGrad.addColorStop(1, '#051B2E');
-      ctx.fillStyle = bgGrad;
-      ctx.fill();
-      ctx.clip();
-
-      const glow = ctx.createRadialGradient(0, -10, 12, 0, 0, 195);
-      glow.addColorStop(0, `rgba(45, 212, 191, ${0.34 + glowBoost * 0.22})`);
-      glow.addColorStop(0.6, 'rgba(56, 189, 248, 0.12)');
-      glow.addColorStop(1, 'rgba(5, 27, 46, 0)');
-      ctx.fillStyle = glow;
-      ctx.fillRect(-r, -r, r * 2, r * 2);
-
-      // Subtle latitude & meridian grid inside globe circle
-      const globeR = 118;
-      ctx.save();
-      ctx.beginPath();
-      ctx.arc(0, 0, globeR, 0, Math.PI * 2);
-      ctx.strokeStyle = 'rgba(186, 230, 253, 0.42)';
-      ctx.lineWidth = 3;
-      ctx.stroke();
-      ctx.clip();
-
-      // Latitude bands (horizontal scanlines)
-      for (let ly = -84; ly <= 84; ly += 28) {
-        const isActiveBand = Math.abs(ly) <= 28;
-        strokeLine(
-          ctx,
-          -globeR,
-          ly,
-          globeR,
-          ly,
-          isActiveBand ? 'rgba(45, 212, 191, 0.45)' : 'rgba(148, 163, 184, 0.22)',
-          isActiveBand ? 2.4 : 1.4
-        );
-      }
-      // Elliptical meridians
-      for (const rxScale of [-0.58, 0, 0.58]) {
-        ctx.beginPath();
-        ctx.ellipse(0, 0, Math.max(2, Math.abs(rxScale) * globeR), globeR, 0, 0, Math.PI * 2);
-        ctx.strokeStyle = 'rgba(148, 163, 184, 0.24)';
-        ctx.lineWidth = 1.6;
-        ctx.stroke();
-      }
-
-      // Clipped emerald/teal landmass polygon inside globe
-      ctx.save();
-      ctx.shadowColor = 'rgba(45, 212, 191, 0.65)';
-      ctx.shadowBlur = 18 + glowBoost * 20;
-      const polyGrad = ctx.createLinearGradient(-80, -70, 80, 75);
-      polyGrad.addColorStop(0, '#34D399');
-      polyGrad.addColorStop(0.55, '#2DD4BF');
-      polyGrad.addColorStop(1, '#38BDF8');
-      ctx.fillStyle = polyGrad;
-      ctx.beginPath();
-      ctx.moveTo(-78, -32);
-      ctx.lineTo(-22, -74);
-      ctx.lineTo(44, -56);
-      ctx.lineTo(84, -8);
-      ctx.lineTo(52, 54);
-      ctx.lineTo(-10, 76);
-      ctx.lineTo(-64, 34);
-      ctx.closePath();
-      ctx.fill();
-      ctx.strokeStyle = '#FFFFFF';
-      ctx.lineWidth = 3.2;
-      ctx.stroke();
-      ctx.restore();
-
-      // Animated active scanline bar inside emblem
-      const scanY = Math.sin(rotPhase * 1.4) * 64;
-      strokeLine(ctx, -globeR, scanY, globeR, scanY, '#FFFFFF', 2.6);
-      ctx.restore();
-
-      // Outer rotating dashed coordinate ring
-      ctx.save();
-      ctx.rotate(rotPhase * 0.6);
-      ctx.strokeStyle = 'rgba(45, 212, 191, 0.35)';
-      ctx.lineWidth = 2.4;
-      ctx.setLineDash([120, 48, 120, 48]);
-      ctx.beginPath();
-      ctx.arc(0, 0, 146, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.setLineDash([]);
-      ctx.restore();
-
-      ctx.restore();
-
-      // Crisp inner rim
-      ctx.strokeStyle = 'rgba(186, 230, 253, 0.40)';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.roundRect(-r + 1, -r + 1, r * 2 - 2, r * 2 - 2, rad - 1);
-      ctx.stroke();
+      ctx.fillStyle = PAL.faint;
+      ctx.fillText(rightText, W - 96, y);
       ctx.restore();
     }
 
-    // Simplified clean world continent polygons in lon [-180..180], lat [-60..78]
-    const CONTINENTS = [
-      // North America
-      [[-168, 66], [-140, 70], [-95, 72], [-78, 62], [-56, 50], [-82, 26], [-96, 18], [-82, 9], [-92, 14], [-108, 22], [-125, 48], [-152, 60]],
-      // South America
-      [[-80, 10], [-62, 10], [-36, -6], [-40, -22], [-54, -36], [-68, -54], [-75, -44], [-72, -18], [-81, -4]],
-      // Eurasia + Africa
-      [[-10, 36], [-8, 52], [10, 62], [32, 70], [74, 72], [136, 70], [174, 66], [144, 46], [122, 32], [106, 12], [96, 18], [78, 8], [62, 24], [44, 14], [50, 10], [40, -12], [28, -34], [16, -34], [8, 4], [-16, 14]],
-      // Australia
-      [[114, -22], [132, -12], [146, -18], [152, -32], [138, -38], [116, -34]],
-    ];
+    // -----------------------------------------------------------------------
+    // Real Natural Earth Geometry & Precomputed 8x8 Tile Clip Table
+    // -----------------------------------------------------------------------
+    const GEOM = window.WORLD_GEOM || { bounds: [-180, -58, 180, 82], land: [], borders: [], regions: [] };
+    const LON_MIN = -180;
+    const LON_MAX = 180;
+    const LAT_MIN = -58;
+    const LAT_MAX = 82;
 
-    function pointInPoly(px, py, poly) {
+    function lonLatToUV(lon, lat) {
+      const u = ((lon - LON_MIN) / (LON_MAX - LON_MIN)) * 2 - 1;
+      // v = -1 at North (LAT_MAX), +1 at South (LAT_MIN)
+      const v = ((LAT_MAX - lat) / (LAT_MAX - LAT_MIN)) * 2 - 1;
+      return [u, v];
+    }
+
+    function uvToLonLat(u, v) {
+      const lon = LON_MIN + ((u + 1) * 0.5) * (LON_MAX - LON_MIN);
+      const lat = LAT_MAX - ((v + 1) * 0.5) * (LAT_MAX - LAT_MIN);
+      return [lon, lat];
+    }
+
+    function pointInRing(px, py, ring) {
       let inside = false;
-      for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
-        const xi = poly[i][0], yi = poly[i][1];
-        const xj = poly[j][0], yj = poly[j][1];
+      for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+        const xi = ring[i][0], yi = ring[i][1];
+        const xj = ring[j][0], yj = ring[j][1];
         const intersect = ((yi > py) !== (yj > py)) &&
-          (px < ((xj - xi) * (py - yi)) / ((yj - yi) || 1e-9) + xi);
+          (px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-12) + xi);
         if (intersect) inside = !inside;
       }
       return inside;
     }
 
-    // Sutherland-Hodgman polygon clipper against an axis-aligned rectangle [xmin, xmax, ymin, ymax]
-    function clipPolyRect(poly, xmin, xmax, ymin, ymax) {
-      const clipEdge = (pts, isInside, intersect) => {
-        if (pts.length === 0) return [];
-        const out = [];
-        let prev = pts[pts.length - 1];
-        let prevIn = isInside(prev);
-        for (const curr of pts) {
-          const currIn = isInside(curr);
-          if (currIn) {
-            if (!prevIn) out.push(intersect(prev, curr));
-            out.push(curr);
-          } else if (prevIn) {
-            out.push(intersect(prev, curr));
-          }
-          prev = curr;
-          prevIn = currIn;
+    function hitRegion(lon, lat) {
+      for (let r = 0; r < GEOM.regions.length; r++) {
+        const reg = GEOM.regions[r];
+        for (const ring of reg.rings) {
+          if (pointInRing(lon, lat, ring)) return reg.id;
         }
-        return out;
-      };
-      let pts = poly;
-      pts = clipEdge(pts, (p) => p[0] >= xmin, (a, b) => [xmin, a[1] + (b[1] - a[1]) * ((xmin - a[0]) / (b[0] - a[0]))]);
-      pts = clipEdge(pts, (p) => p[0] <= xmax, (a, b) => [xmax, a[1] + (b[1] - a[1]) * ((xmax - a[0]) / (b[0] - a[0]))]);
-      pts = clipEdge(pts, (p) => p[1] >= ymin, (a, b) => [a[0] + (b[0] - a[0]) * ((ymin - a[1]) / (b[1] - a[1])), ymin]);
-      pts = clipEdge(pts, (p) => p[1] <= ymax, (a, b) => [a[0] + (b[0] - a[0]) * ((ymax - a[1]) / (b[1] - a[1])), ymax]);
-      return pts;
+      }
+      return null;
     }
 
-    function polyArea(pts) {
-      if (pts.length < 3) return 0;
-      let s = 0;
-      for (let i = 0; i < pts.length; i++) {
-        const [x1, y1] = pts[i];
-        const [x2, y2] = pts[(i + 1) % pts.length];
-        s += x1 * y2 - x2 * y1;
-      }
-      return Math.abs(s) * 0.5;
-    }
+    // 64 x 32 cells = 8 x 4 grid of 8x8 Rust tiles
+    const GRID_NX = 64;
+    const GRID_NY = 32;
+    const TILE_SIZE = 8;
+    const TILE_COLS = GRID_NX / TILE_SIZE; // 8
+    const TILE_ROWS = GRID_NY / TILE_SIZE; // 4
 
-    // -----------------------------------------------------------------------
-    // ACT 1: 0.00 - 5.625 s (Bars 0-3, Obsidian) — Identity & Spec Cards
-    // -----------------------------------------------------------------------
-    function renderAct1(ctx, t) {
-      ctx.fillStyle = PAL.ink;
-      ctx.fillRect(0, 0, W, H);
+    // Precompute exact cell overlap classification against Natural Earth regions
+    const CELL_CLASS = []; // [j][i] -> { state: 0|1|2 (0=ocean, 1=frac boundary, 2=full interior), regionId, frac }
+    const ACTIVE_TILES = []; // tiles containing >= 1 region cell, ordered visually for sweep
 
-      ctx.strokeStyle = 'rgba(242, 241, 238, 0.042)';
-      ctx.lineWidth = 1;
-      for (let x = 240; x < W; x += 240) strokeLine(ctx, x, 0, x, H, ctx.strokeStyle, 1);
-      for (let y = 180; y < H; y += 180) strokeLine(ctx, 0, y, W, y, ctx.strokeStyle, 1);
+    (() => {
+      const tileMap = new Map();
+      for (let j = 0; j < GRID_NY; j++) {
+        const row = [];
+        const v0 = -1 + (j / GRID_NY) * 2;
+        const v1 = -1 + ((j + 1) / GRID_NY) * 2;
+        const vc = (v0 + v1) * 0.5;
+        for (let i = 0; i < GRID_NX; i++) {
+          const u0 = -1 + (i / GRID_NX) * 2;
+          const u1 = -1 + ((i + 1) / GRID_NX) * 2;
+          const uc = (u0 + u1) * 0.5;
 
-      const pDrop = outExpo(mapRange(t, BAR, BAR + 0.40));
-      const beatPulse = kickPulse(t, 7.5);
-
-      const flyOut = inOutQuart(mapRange(t, BAR - 0.04, BAR + 0.34));
-      const cmX = lerp(96, -120, flyOut);
-      const cmY = lerp(72, -120, flyOut);
-      if (cmX > -110) {
-        drawCropMarks(ctx, cmX, cmY, 44, 'rgba(45, 212, 191, 0.72)', 2.2);
-      }
-
-      // Opening ignition spark sweeping into center
-      const pSpark = inOutQuart(mapRange(t, 0.02, 1.15));
-      if (t < BAR + 0.2) {
-        const sx = lerp(180, W / 2, pSpark);
-        const sy = lerp(880, H / 2 - (t < BAR ? 40 : 140 * pDrop), pSpark);
-        const trail = [];
-        for (let k = 0; k <= 12; k++) {
-          const u = Math.max(0, pSpark - k * 0.035);
-          trail.push([
-            lerp(180, W / 2, u),
-            lerp(880, H / 2 - 40, u) - Math.sin(u * Math.PI) * 140,
-          ]);
-        }
-        drawSpark(ctx, sx, sy, trail, PAL.teal);
-      }
-
-      // Emblem
-      const emblemScale = lerp(0.18, 0.78, outBack(mapRange(t, 0.35, 1.45))) * lerp(1.0, 0.54, pDrop);
-      const emblemY = lerp(H / 2 - 40, 240, pDrop);
-      drawEmblem(ctx, W / 2, emblemY, emblemScale, t * 0.65, beatPulse * 0.45);
-
-      if (t < BAR + 0.15) {
-        ctx.save();
-        ctx.globalAlpha = 1 - pDrop;
-        ctx.font = `600 18px ${MONO_FONT}`;
-        ctx.fillStyle = PAL.ash;
-        ctx.textAlign = 'center';
-        ctx.fillText('PURE-RUST SPATIAL MASKING & ZONAL STATISTICS', W / 2, H / 2 + 190);
-        ctx.fillText('ZERO GDAL · ZERO GEOS · ZERO PROJ · ZERO POOCH', W / 2, H / 2 + 224);
-        ctx.restore();
-      }
-
-      if (t >= BAR - 0.03) {
-        drawEyebrow(ctx, 'REGIONMASKX · ACT 01 / IDENTITY', 'PURE RUST · DROP-IN REPLACEMENT FOR REGIONMASK', true);
-        const slam = outExpo(mapRange(t, BAR, BAR + 0.30));
-        const sc = lerp(1.16, 1.0, slam) + beatPulse * 0.014;
-        ctx.save();
-        ctx.translate(W / 2, 470);
-        ctx.scale(sc, sc);
-        ctx.font = `900 144px ${DISPLAY_FONT}`;
-        const wMain = ctx.measureText('REGIONMASK').width;
-        const wX = ctx.measureText('X').width;
-        const totalW = wMain + wX;
-        ctx.textAlign = 'left';
-        ctx.fillStyle = PAL.white;
-        ctx.fillText('REGIONMASK', -totalW / 2, 0);
-        ctx.fillStyle = PAL.teal;
-        ctx.shadowColor = 'rgba(45, 212, 191, 0.55)';
-        ctx.shadowBlur = 30;
-        ctx.fillText('X', -totalW / 2 + wMain - 2, 0);
-        ctx.restore();
-
-        const subA = outExpo(mapRange(t, BAR + 0.14, BAR + 0.50));
-        ctx.save();
-        ctx.globalAlpha = subA;
-        ctx.textAlign = 'center';
-        ctx.font = `700 32px ${DISPLAY_FONT}`;
-        ctx.fillStyle = PAL.bone;
-        ctx.fillText('Pure-Rust Drop-in Replacement for regionmask.', W / 2, 566);
-
-        const specs = [
-          ['ZERO GDAL / GEOS', 'PURE RUST · NUMPY ONLY', PAL.white],
-          ['< 3 MiB WHEEL', '2.2 MiB SELF-CONTAINED', PAL.teal],
-          ['16 DATASETS', 'OFFLINE RMXR v2 PACK', PAL.white],
-          ['< 0.4 ms', 'LAZY TOC SUB-MS DECODE', PAL.cyan],
-        ];
-        const cardW = 411;
-        const gap = 28;
-        const startX = W / 2 - (cardW * 4 + gap * 3) / 2;
-        for (let i = 0; i < 4; i++) {
-          const cx = startX + i * (cardW + gap);
-          const enter = outExpo(mapRange(t, BAR + 0.20 + i * 0.12, BAR + 0.54 + i * 0.12));
-          const cy = 656 + (1 - enter) * 28;
-          ctx.fillStyle = PAL.panel;
-          ctx.fillRect(cx, cy, cardW, 152);
-          ctx.strokeStyle = i === 1 ? PAL.teal : PAL.panelBorder;
-          ctx.lineWidth = i === 1 ? 2 : 1.3;
-          ctx.strokeRect(cx, cy, cardW, 152);
-
-          ctx.textAlign = 'left';
-          ctx.font = `800 32px ${DISPLAY_FONT}`;
-          ctx.fillStyle = specs[i][2];
-          ctx.fillText(specs[i][0], cx + 26, cy + 68);
-
-          ctx.font = `600 15px ${MONO_FONT}`;
-          ctx.fillStyle = PAL.ash;
-          ctx.fillText(specs[i][1], cx + 26, cy + 108);
-        }
-
-        const footerA = outExpo(mapRange(t, BAR + 0.85, BAR + 1.35));
-        ctx.globalAlpha = subA * footerA;
-        ctx.textAlign = 'center';
-        ctx.font = `500 17px ${MONO_FONT}`;
-        ctx.fillStyle = PAL.ash;
-        ctx.fillText(
-          'AR6 (ALL/LAND/OCEAN) · GIORGI · SREX · PRUDENCE · NATURAL EARTH 110m/50m · CLIMATE INDICES · CONTINENTS · HTAP',
-          W / 2,
-          904
-        );
-        ctx.restore();
-      }
-    }
-
-    // -----------------------------------------------------------------------
-    // ACT 2: 5.625 - 11.25 s (Bars 3-6) — Spatial Engine Visualized
-    // -----------------------------------------------------------------------
-    function renderAct2(ctx, t) {
-      const localT = t - 3 * BAR;
-      if (localT < 1.5 * BAR) {
-        // Sub-scene 2A (5.625 - 8.4375s, Obsidian): Latitude Scanline Sweep + Sutherland-Hodgman Clipping
-        ctx.fillStyle = PAL.ink;
-        ctx.fillRect(0, 0, W, H);
-        drawEyebrow(ctx, 'ACT 02 / SPATIAL ENGINE', 'SCANLINE AET · SUTHERLAND–HODGMAN FRACTIONAL CLIP', true);
-
-        const enter = outExpo(mapRange(localT, 0, 0.35));
-        ctx.textAlign = 'left';
-        ctx.font = `900 54px ${DISPLAY_FONT}`;
-        const h1 = 'EXACT POLYGON CLIPPING. ';
-        const w1 = ctx.measureText(h1).width;
-        ctx.fillStyle = PAL.white;
-        ctx.fillText(h1, 96, 174 + (1 - enter) * 18);
-        ctx.fillStyle = PAL.teal;
-        ctx.fillText('ZERO PYTHON LOOPS.', 96 + w1, 174 + (1 - enter) * 18);
-
-        // Left Panel: Latitude Scanline Sweep across Continent Polygons
-        const mx = 96, my = 220, mw = 860, mh = 720;
-        ctx.fillStyle = PAL.panelDark;
-        ctx.fillRect(mx, my, mw, mh);
-        ctx.strokeStyle = PAL.panelBorder;
-        ctx.lineWidth = 1.5;
-        ctx.strokeRect(mx, my, mw, mh);
-
-        const mapX = mx + 36, mapY = my + 56, mapW = mw - 72, mapH = mh - 140;
-        ctx.fillStyle = '#070A10';
-        ctx.fillRect(mapX, mapY, mapW, mapH);
-
-        const cols = 36, rows = 18;
-        const cw = mapW / cols, ch = mapH / rows;
-        const sweepRowFloat = clamp(mapRange(localT, 0.18, 2.25) * (rows + 1), 0, rows);
-
-        // Rasterized grid cells lit up behind the latitude scanline
-        for (let r = 0; r < rows; r++) {
-          const lat = 75 - ((r + 0.5) / rows) * 135;
-          const isRevealed = r <= sweepRowFloat;
-          for (let c = 0; c < cols; c++) {
-            const lon = -180 + ((c + 0.5) / cols) * 360;
-            let hitIdx = -1;
-            for (let p = 0; p < CONTINENTS.length; p++) {
-              if (pointInPoly(lon, lat, CONTINENTS[p])) {
-                hitIdx = p;
-                break;
-              }
-            }
-            const cx = mapX + c * cw;
-            const cy = mapY + r * ch;
-            if (isRevealed && hitIdx >= 0) {
-              const colors = ['rgba(16, 185, 129, 0.62)', 'rgba(45, 212, 191, 0.62)', 'rgba(56, 189, 248, 0.55)', 'rgba(52, 211, 153, 0.62)'];
-              ctx.fillStyle = colors[hitIdx % colors.length];
-              ctx.fillRect(cx + 1, cy + 1, cw - 2, ch - 2);
-            } else {
-              ctx.fillStyle = 'rgba(148, 163, 184, 0.04)';
-              ctx.fillRect(cx + 1, cy + 1, cw - 2, ch - 2);
+          const samples = [
+            uvToLonLat(uc, vc),
+            uvToLonLat(lerp(u0, u1, 0.18), lerp(v0, v1, 0.18)),
+            uvToLonLat(lerp(u0, u1, 0.82), lerp(v0, v1, 0.18)),
+            uvToLonLat(lerp(u0, u1, 0.82), lerp(v0, v1, 0.82)),
+            uvToLonLat(lerp(u0, u1, 0.18), lerp(v0, v1, 0.82)),
+          ];
+          let hits = 0;
+          let regId = null;
+          for (const [lon, lat] of samples) {
+            const rid = hitRegion(lon, lat);
+            if (rid) {
+              hits++;
+              if (!regId) regId = rid;
             }
           }
-        }
+          const state = hits === 0 ? 0 : hits === 5 ? 2 : 1;
+          const frac = hits / 5;
+          row.push({ state, regionId: regId, frac });
 
-        // Continent outlines projected onto map box
-        const toMap = (lon, lat) => [
-          mapX + ((lon + 180) / 360) * mapW,
-          mapY + ((75 - lat) / 135) * mapH,
-        ];
-        ctx.strokeStyle = 'rgba(242, 241, 238, 0.68)';
-        ctx.lineWidth = 1.8;
-        for (const poly of CONTINENTS) {
+          if (state > 0) {
+            const tx = Math.floor(i / TILE_SIZE);
+            const ty = Math.floor(j / TILE_SIZE);
+            const key = `${tx},${ty}`;
+            if (!tileMap.has(key)) {
+              tileMap.set(key, { tx, ty, count: 0, regionId: regId });
+            }
+            tileMap.get(key).count++;
+          }
+        }
+        CELL_CLASS.push(row);
+      }
+      // Order tiles West-to-East, North-to-South for crisp parallel Rayon sweep
+      const sorted = Array.from(tileMap.values()).sort((a, b) => (a.tx - b.tx) || (a.ty - b.ty));
+      ACTIVE_TILES.push(...sorted);
+    })();
+
+    // -----------------------------------------------------------------------
+    // Isometric Basis & Slab Helpers
+    // -----------------------------------------------------------------------
+    const ISO_CX = 1095;
+    const ISO_CY = 602;
+    // Basis vectors: East (u) goes right-down, South (v) goes left-down
+    const AX_X = 296, AX_Y = 92;
+    const AY_X = -212, AY_Y = 100;
+
+    function isoProject(u, v, z, cx = ISO_CX, cy = ISO_CY) {
+      return [
+        cx + u * AX_X + v * AY_X,
+        cy + u * AX_Y + v * AY_Y - z,
+      ];
+    }
+
+    function drawIsoSlab(ctx, z, thickness, fillTop, strokeTop, alpha = 1, cx = ISO_CX, cy = ISO_CY) {
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      const pNW = isoProject(-1, -1, z, cx, cy);
+      const pNE = isoProject(1, -1, z, cx, cy);
+      const pSE = isoProject(1, 1, z, cx, cy);
+      const pSW = isoProject(-1, 1, z, cx, cy);
+
+      // Soft architectural drop shadow on floor below bottom slab
+      if (thickness > 0) {
+        // Front-left edge (SW -> SE)
+        ctx.fillStyle = PAL.slabEdge;
+        ctx.beginPath();
+        ctx.moveTo(pSW[0], pSW[1]);
+        ctx.lineTo(pSE[0], pSE[1]);
+        ctx.lineTo(pSE[0], pSE[1] + thickness);
+        ctx.lineTo(pSW[0], pSW[1] + thickness);
+        ctx.closePath();
+        ctx.fill();
+        ctx.strokeStyle = PAL.border;
+        ctx.lineWidth = 1;
+        ctx.stroke();
+
+        // Front-right edge (SE -> NE)
+        ctx.fillStyle = PAL.slabEdgeDark;
+        ctx.beginPath();
+        ctx.moveTo(pSE[0], pSE[1]);
+        ctx.lineTo(pNE[0], pNE[1]);
+        ctx.lineTo(pNE[0], pNE[1] + thickness);
+        ctx.lineTo(pSE[0], pSE[1] + thickness);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      }
+
+      // Top face
+      ctx.fillStyle = fillTop;
+      ctx.beginPath();
+      ctx.moveTo(pNW[0], pNW[1]);
+      ctx.lineTo(pNE[0], pNE[1]);
+      ctx.lineTo(pSE[0], pSE[1]);
+      ctx.lineTo(pSW[0], pSW[1]);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = strokeTop;
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function drawIsoRing(ctx, ring, z, cx = ISO_CX, cy = ISO_CY) {
+      if (ring.length < 3) return;
+      for (let k = 0; k < ring.length; k++) {
+        const [u, v] = lonLatToUV(ring[k][0], ring[k][1]);
+        const [px, py] = isoProject(u, v, z, cx, cy);
+        if (k === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+    }
+
+    // Morphable mesh coordinate transform for Layer 2:
+    // mode = 'latlon' | 'tripolar' | 'healpix'
+    function morphUV(u, v, triMorph) {
+      if (triMorph <= 0.001) return [u, v];
+      // Authentic-looking curvilinear tripolar ocean grid warp:
+      // Pulls Northern Hemisphere meridians toward two NH poles (North America u=-0.55, Eurasia u=+0.48)
+      const nhWeight = Math.pow(clamp((-v + 0.15) / 1.15, 0, 1), 1.55);
+      const pole1 = Math.exp(-Math.pow((u + 0.55) * 2.4, 2));
+      const pole2 = Math.exp(-Math.pow((u - 0.48) * 2.4, 2));
+      const du = triMorph * nhWeight * (0.19 * Math.sin(u * Math.PI * 2.0) - 0.14 * (u + 0.55) * pole1 - 0.14 * (u - 0.48) * pole2);
+      const dv = triMorph * nhWeight * (0.24 * (pole1 + pole2) - 0.08 * Math.cos(u * Math.PI * 2.0));
+      return [clamp(u + du, -0.985, 0.985), clamp(v + dv, -0.985, 0.985)];
+    }
+
+    // Layer 1: Real Natural Earth coastlines & vector regions
+    function drawLayer1Content(ctx, z, activeRegionSet, alpha = 1, cx = ISO_CX, cy = ISO_CY) {
+      if (alpha <= 0.01) return;
+      ctx.save();
+      ctx.globalAlpha = alpha;
+
+      // Subtle lat/lon graticule on Layer 1
+      ctx.strokeStyle = 'rgba(15, 23, 42, 0.06)';
+      ctx.lineWidth = 0.85;
+      for (let lon = -150; lon <= 150; lon += 30) {
+        const [u] = lonLatToUV(lon, 0);
+        const [x0, y0] = isoProject(u, -1, z, cx, cy);
+        const [x1, y1] = isoProject(u, 1, z, cx, cy);
+        strokeLine(ctx, x0, y0, x1, y1, ctx.strokeStyle, 0.85);
+      }
+      for (let lat = -40; lat <= 60; lat += 20) {
+        const [, v] = lonLatToUV(0, lat);
+        const [x0, y0] = isoProject(-1, v, z, cx, cy);
+        const [x1, y1] = isoProject(1, v, z, cx, cy);
+        strokeLine(ctx, x0, y0, x1, y1, ctx.strokeStyle, 0.85);
+      }
+
+      // Real Natural Earth continents (crisp visibility through upper glass layers)
+      ctx.fillStyle = '#DDD7C8';
+      ctx.strokeStyle = '#475569';
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      for (const ring of GEOM.land) {
+        drawIsoRing(ctx, ring, z, cx, cy);
+      }
+      ctx.fill();
+      ctx.stroke();
+
+      // Subtle country borders
+      ctx.strokeStyle = 'rgba(71, 85, 105, 0.34)';
+      ctx.lineWidth = 0.7;
+      ctx.beginPath();
+      for (const ring of GEOM.borders) {
+        drawIsoRing(ctx, ring, z, cx, cy);
+      }
+      ctx.stroke();
+
+      // Vector macro-regions (cobalt base, glowing when active)
+      for (const reg of GEOM.regions) {
+        const isHot = activeRegionSet && activeRegionSet.has(reg.id);
+        ctx.fillStyle = isHot ? 'rgba(3, 107, 160, 0.34)' : 'rgba(3, 107, 160, 0.14)';
+        ctx.strokeStyle = isHot ? PAL.cobalt : 'rgba(3, 107, 160, 0.52)';
+        ctx.lineWidth = isHot ? 2.0 : 1.05;
+        ctx.beginPath();
+        for (const ring of reg.rings) {
+          drawIsoRing(ctx, ring, z, cx, cy);
+        }
+        ctx.fill();
+        ctx.stroke();
+
+        if (isHot && reg.centroid) {
+          const [cu, cv] = lonLatToUV(reg.centroid[0], reg.centroid[1]);
+          const [lx, ly] = isoProject(cu, cv, z, cx, cy);
+          ctx.font = `700 11.5px ${MONO_FONT}`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillStyle = PAL.navy;
+          ctx.fillText(reg.id, lx, ly);
+        }
+      }
+
+      ctx.restore();
+    }
+
+    // Layer 2: Morphing Mesh Grid Slab (Lat-Lon -> Curvilinear Tripolar)
+    function drawLayer2Content(ctx, z, triMorph, alpha = 1, cx = ISO_CX, cy = ISO_CY) {
+      if (alpha <= 0.01) return;
+      ctx.save();
+      ctx.globalAlpha = alpha;
+
+      const nu = 28;
+      const nv = 16;
+      ctx.strokeStyle = triMorph > 0.1 ? 'rgba(33, 144, 196, 0.52)' : 'rgba(3, 107, 160, 0.34)';
+      ctx.lineWidth = 1.0;
+
+      // Meridional lines
+      for (let i = 0; i <= nu; i++) {
+        const u = -1 + (i / nu) * 2;
+        ctx.beginPath();
+        for (let j = 0; j <= nv * 2; j++) {
+          const v = -1 + (j / (nv * 2)) * 2;
+          const [mu, mv] = morphUV(u, v, triMorph);
+          const [px, py] = isoProject(mu, mv, z, cx, cy);
+          if (j === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.stroke();
+      }
+      // Zonal lines
+      for (let j = 0; j <= nv; j++) {
+        const v = -1 + (j / nv) * 2;
+        ctx.beginPath();
+        for (let i = 0; i <= nu * 2; i++) {
+          const u = -1 + (i / (nu * 2)) * 2;
+          const [mu, mv] = morphUV(u, v, triMorph);
+          const [px, py] = isoProject(mu, mv, z, cx, cy);
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.stroke();
+      }
+
+      // Highlight the two Northern Hemisphere tripoles when triMorph > 0.25
+      if (triMorph > 0.25) {
+        const poles = [[-0.55, -0.58], [0.48, -0.58]];
+        ctx.globalAlpha = alpha * mapRange(triMorph, 0.25, 0.8);
+        for (const [pu, pv] of poles) {
+          const [mu, mv] = morphUV(pu, pv, triMorph);
+          const [px, py] = isoProject(mu, mv, z, cx, cy);
+          ctx.fillStyle = PAL.amber;
           ctx.beginPath();
-          poly.forEach(([lon, lat], idx) => {
-            const [px, py] = toMap(lon, lat);
-            if (idx === 0) ctx.moveTo(px, py);
-            else ctx.lineTo(px, py);
-          });
+          ctx.arc(px, py, 4.5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = PAL.cobalt;
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          ctx.arc(px, py, 10, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+      }
+
+      ctx.restore();
+    }
+
+    // Layer 3: Parallel Rust 8x8 Tile Sweep + Sutherland-Hodgman Fractional Clip + Vertical Alignment Rays
+    function drawLayer3AndRays(ctx, z1, z2, z3, sweepProgress, triMorph, alpha = 1, cx = ISO_CX, cy = ISO_CY) {
+      if (alpha <= 0.01) return;
+      ctx.save();
+      ctx.globalAlpha = alpha;
+
+      const totalTiles = ACTIVE_TILES.length;
+      const headFloat = clamp(sweepProgress, 0, 1) * (totalTiles + 3);
+      const du = 2 / GRID_NX;
+      const dv = 2 / GRID_NY;
+
+      const hotTiles = [];
+      for (let tIdx = 0; tIdx < totalTiles; tIdx++) {
+        const tile = ACTIVE_TILES[tIdx];
+        const age = headFloat - tIdx;
+        if (age <= 0) continue;
+
+        const isActive = age < 3.6;
+        const fadeIn = clamp(age * 1.4, 0, 1);
+        if (isActive && hotTiles.length < 3) hotTiles.push(tile);
+
+        // Draw cells in this 8x8 tile that hit a region
+        const i0 = tile.tx * TILE_SIZE;
+        const j0 = tile.ty * TILE_SIZE;
+        for (let j = j0; j < j0 + TILE_SIZE; j++) {
+          for (let i = i0; i < i0 + TILE_SIZE; i++) {
+            const cell = CELL_CLASS[j][i];
+            if (cell.state === 0) continue;
+
+            const u0 = -1 + i * du;
+            const v0 = -1 + j * dv;
+            const p0 = isoProject(u0, v0, z3, cx, cy);
+            const p1 = isoProject(u0 + du, v0, z3, cx, cy);
+            const p2 = isoProject(u0 + du, v0 + dv, z3, cx, cy);
+            const p3 = isoProject(u0, v0 + dv, z3, cx, cy);
+
+            ctx.beginPath();
+            ctx.moveTo(p0[0], p0[1]);
+            ctx.lineTo(p1[0], p1[1]);
+            ctx.lineTo(p2[0], p2[1]);
+            ctx.lineTo(p3[0], p3[1]);
+            ctx.closePath();
+
+            if (cell.state === 1) {
+              // Partial boundary fractional weight -> warm Amber-Gold #F4A82C
+              ctx.fillStyle = isActive
+                ? `rgba(244, 168, 44, ${0.86 * fadeIn})`
+                : `rgba(244, 168, 44, ${0.46 * fadeIn})`;
+              ctx.fill();
+              ctx.strokeStyle = PAL.amberDark;
+              ctx.lineWidth = isActive ? 1.0 : 0.55;
+              ctx.stroke();
+            } else {
+              // Full interior weight -> Terracotta Copper #DC5D18
+              ctx.fillStyle = isActive
+                ? `rgba(220, 93, 24, ${0.78 * fadeIn})`
+                : `rgba(220, 93, 24, ${0.34 * fadeIn})`;
+              ctx.fill();
+              ctx.strokeStyle = 'rgba(220, 93, 24, 0.72)';
+              ctx.lineWidth = 0.5;
+              ctx.stroke();
+            }
+          }
+        }
+
+        // Draw crisp 8x8 tile boundary box for active parallel Rayon workers
+        if (isActive) {
+          const tu0 = -1 + tile.tx * TILE_SIZE * du;
+          const tv0 = -1 + tile.ty * TILE_SIZE * dv;
+          const tu1 = tu0 + TILE_SIZE * du;
+          const tv1 = tv0 + TILE_SIZE * dv;
+          const b0 = isoProject(tu0, tv0, z3, cx, cy);
+          const b1 = isoProject(tu1, tv0, z3, cx, cy);
+          const b2 = isoProject(tu1, tv1, z3, cx, cy);
+          const b3 = isoProject(tu0, tv1, z3, cx, cy);
+          ctx.strokeStyle = PAL.cobalt;
+          ctx.lineWidth = 1.9;
+          ctx.beginPath();
+          ctx.moveTo(b0[0], b0[1]);
+          ctx.lineTo(b1[0], b1[1]);
+          ctx.lineTo(b2[0], b2[1]);
+          ctx.lineTo(b3[0], b3[1]);
           ctx.closePath();
           ctx.stroke();
         }
+      }
 
-        // Active glowing latitude scanline
-        const scanY = mapY + Math.min(1, sweepRowFloat / rows) * mapH;
-        ctx.save();
-        ctx.strokeStyle = PAL.teal;
-        ctx.lineWidth = 3;
-        ctx.shadowColor = PAL.teal;
-        ctx.shadowBlur = 16;
-        ctx.beginPath();
-        ctx.moveTo(mapX, scanY);
-        ctx.lineTo(mapX + mapW, scanY);
-        ctx.stroke();
-        ctx.restore();
-        drawSpark(ctx, mapX + mapW - 8, scanY, [[mapX, scanY], [mapX + mapW - 8, scanY]], PAL.teal);
-
-        ctx.font = `600 15px ${MONO_FONT}`;
-        ctx.fillStyle = PAL.teal;
-        ctx.fillText('LATITUDE SCANLINE AET SWEEP (RAYON PARALLEL)', mapX, my + 34);
-        ctx.fillStyle = PAL.ash;
-        ctx.fillText('DEFAULT int16 (-1 SENTINEL) · 4× SMALLER THAN float64 + NaN', mapX, my + mh - 32);
-
-        // Right Top Panel: Analytical Sutherland-Hodgman Cell-Polygon Fractional Clipping
-        const rx = 992, ry = 220, rw = 832, rh = 434;
-        ctx.fillStyle = PAL.panel;
-        ctx.fillRect(rx, ry, rw, rh);
-        ctx.strokeStyle = PAL.teal;
-        ctx.lineWidth = 1.8;
-        ctx.strokeRect(rx, ry, rw, rh);
-
-        ctx.font = `600 15px ${MONO_FONT}`;
-        ctx.fillStyle = PAL.cyan;
-        ctx.fillText('ANALYTICAL SUTHERLAND–HODGMAN CLIPPING', rx + 32, ry + 38);
-
-        // Zoomed grid cell square
-        const cellX = rx + 42, cellY = ry + 78, cellS = 300;
-        const slideShift = Math.sin(localT * 1.8) * 26;
-        const polyWorld = [
-          [cellX - 60, cellY + 95 + slideShift],
-          [cellX + 185 + slideShift * 0.5, cellY - 40],
-          [cellX + 350, cellY + 135],
-          [cellX + 235, cellY + 345],
-          [cellX + 55, cellY + 260 + slideShift * 0.3],
+      // Vertical alignment rays piercing down from leading active 8x8 tile through Layer 2 -> Layer 1
+      if (hotTiles.length > 0 && Math.abs(z3 - z1) > 20) {
+        const lead = hotTiles[0];
+        const tu0 = -1 + lead.tx * TILE_SIZE * du;
+        const tv0 = -1 + lead.ty * TILE_SIZE * dv;
+        const tu1 = tu0 + TILE_SIZE * du;
+        const tv1 = tv0 + TILE_SIZE * dv;
+        const corners = [
+          [tu0, tv0],
+          [tu1, tv0],
+          [tu1, tv1],
+          [tu0, tv1],
         ];
-        const clipped = clipPolyRect(polyWorld, cellX, cellX + cellS, cellY, cellY + cellS);
-        const fracVal = clamp(polyArea(clipped) / (cellS * cellS), 0, 1);
 
-        // Full polygon context (ghosted)
-        ctx.save();
-        ctx.beginPath();
-        polyWorld.forEach(([px, py], i) => (i === 0 ? ctx.moveTo(px, py) : ctx.lineTo(px, py)));
-        ctx.closePath();
-        ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
-        ctx.setLineDash([6, 6]);
-        ctx.lineWidth = 2;
-        ctx.stroke();
-        ctx.setLineDash([]);
-        ctx.restore();
+        for (let k = 0; k < corners.length; k++) {
+          const [cu, cv] = corners[k];
+          const topPt = isoProject(cu, cv, z3, cx, cy);
+          const [mu, mv] = morphUV(cu, cv, triMorph);
+          const midPt = isoProject(mu, mv, z2, cx, cy);
+          const botPt = isoProject(cu, cv, z1, cx, cy);
 
-        // Grid cell frame
-        ctx.fillStyle = 'rgba(8, 11, 16, 0.85)';
-        ctx.fillRect(cellX, cellY, cellS, cellS);
-        ctx.strokeStyle = 'rgba(242, 241, 238, 0.55)';
-        ctx.lineWidth = 2;
-        ctx.strokeRect(cellX, cellY, cellS, cellS);
-
-        // Clipped intersection polygon
-        if (clipped.length >= 3) {
           ctx.save();
+          ctx.setLineDash([4, 4]);
+          ctx.strokeStyle = k % 2 === 0 ? 'rgba(220, 93, 24, 0.78)' : 'rgba(3, 107, 160, 0.72)';
+          ctx.lineWidth = 1.35;
           ctx.beginPath();
-          clipped.forEach(([px, py], i) => (i === 0 ? ctx.moveTo(px, py) : ctx.lineTo(px, py)));
-          ctx.closePath();
-          ctx.fillStyle = 'rgba(45, 212, 191, 0.36)';
-          ctx.fill();
-          ctx.strokeStyle = PAL.teal;
-          ctx.lineWidth = 3.5;
-          ctx.shadowColor = PAL.teal;
-          ctx.shadowBlur = 14;
+          ctx.moveTo(topPt[0], topPt[1]);
+          ctx.lineTo(midPt[0], midPt[1]);
+          ctx.lineTo(botPt[0], botPt[1]);
           ctx.stroke();
           ctx.restore();
 
-          for (const [vx, vy] of clipped) {
-            ctx.fillStyle = PAL.white;
+          // Registration rings on Layer 2 & Layer 1
+          for (const [pt, col] of [[midPt, PAL.cobalt], [botPt, PAL.amberDark]]) {
+            ctx.fillStyle = col;
             ctx.beginPath();
-            ctx.arc(vx, vy, 5, 0, Math.PI * 2);
+            ctx.arc(pt[0], pt[1], 3.2, 0, Math.PI * 2);
             ctx.fill();
           }
         }
 
-        // Analytical readout right of cell
-        const tx = cellX + cellS + 42;
-        ctx.font = `800 28px ${DISPLAY_FONT}`;
-        ctx.fillStyle = PAL.white;
-        ctx.fillText('SPHERICAL & PLANAR', tx, ry + 116);
-        ctx.font = `500 17px ${MONO_FONT}`;
-        ctx.fillStyle = PAL.ash;
-        ctx.fillText('y = sin(lat) EXACT AREA', tx, ry + 150);
-
-        ctx.fillStyle = '#070A10';
-        ctx.fillRect(tx, ry + 180, 416, 112);
-        ctx.strokeStyle = PAL.panelBorder;
-        ctx.strokeRect(tx, ry + 180, 416, 112);
-
-        ctx.font = `700 40px ${MONO_FONT}`;
-        ctx.fillStyle = PAL.teal;
-        ctx.fillText(`f = ${fracVal.toFixed(6)}`, tx + 22, ry + 240);
-        ctx.font = `500 15px ${MONO_FONT}`;
-        ctx.fillStyle = PAL.ash;
-        ctx.fillText('CONSERVATION ERROR < 1e-14 (f64)', tx + 22, ry + 274);
-
-        ctx.font = `600 16px ${MONO_FONT}`;
-        ctx.fillStyle = PAL.cyan;
-        ctx.fillText('NO 10×10 SUPERSAMPLING GRID', tx, ry + 340);
-        ctx.fillStyle = PAL.ash;
-        ctx.fillText('CURVILINEAR QUAD CELLS SUPPORTED', tx, ry + 368);
-
-        // Right Bottom Metric Slab: 245x faster · 23x less RAM
-        const by = 682, bh = 258;
-        ctx.fillStyle = PAL.panel;
-        ctx.fillRect(rx, by, rw, bh);
-        ctx.strokeStyle = PAL.cyan;
-        ctx.lineWidth = 2;
-        ctx.strokeRect(rx, by, rw, bh);
-
-        ctx.font = `900 48px ${DISPLAY_FONT}`;
-        ctx.fillStyle = PAL.teal;
-        ctx.fillText('245× FASTER · 23× LESS RAM', rx + 34, by + 98);
-
-        ctx.font = `600 20px ${MONO_FONT}`;
-        ctx.fillStyle = PAL.white;
-        ctx.fillText('mask_3D_frac: 0.146 s / 576 MiB vs 35.77 s / 13.3 GiB', rx + 34, by + 158);
-        ctx.font = `500 16px ${MONO_FONT}`;
-        ctx.fillStyle = PAL.ash;
-        ctx.fillText('0.25° GLOBAL AR6.ALL · ANALYTICAL CLIP vs 10×10 FRAC_APPROX', rx + 34, by + 202);
-      } else {
-        // Sub-scene 2B (8.4375 - 11.25s, Bone Paper): Native HEALPix Nested Quadtree Pruning
-        const qt = localT - 1.5 * BAR;
-        ctx.fillStyle = PAL.bone;
-        ctx.fillRect(0, 0, W, H);
-        drawEyebrow(ctx, 'ACT 02 / NATIVE HEALPIX ENGINE', 'GORSKI ET AL. (2005) · NESTED QUADTREE PRUNING', false);
-
-        const enter = outExpo(mapRange(qt, 0, 0.35));
-        ctx.textAlign = 'left';
-        ctx.font = `900 54px ${DISPLAY_FONT}`;
-        const h1 = 'NATIVE HEALPIX QUADTREE. ';
-        const w1 = ctx.measureText(h1).width;
-        ctx.fillStyle = PAL.boneInk;
-        ctx.fillText(h1, 96, 174 + (1 - enter) * 18);
-        ctx.fillStyle = PAL.emeraldDark;
-        ctx.fillText('ZERO LON/LAT ALLOC.', 96 + w1, 174 + (1 - enter) * 18);
-
-        // Left Panel: Hierarchical Quadtree Subdivision Diagram
-        const qx = 96, qy = 220, qw = 740, qh = 720;
-        ctx.fillStyle = PAL.boneCard;
-        ctx.fillRect(qx, qy, qw, qh);
-        ctx.strokeStyle = 'rgba(16, 16, 20, 0.32)';
-        ctx.lineWidth = 2;
-        ctx.strokeRect(qx, qy, qw, qh);
-
-        ctx.font = `600 15px ${MONO_FONT}`;
-        ctx.fillStyle = PAL.boneMuted;
-        ctx.fillText('HIERARCHICAL NESTED QUADTREE PRUNING (nside = 1024)', qx + 32, qy + 38);
-
-        // Draw 540x540 quadtree grid centered in panel
-        const boxX = qx + 100, boxY = qy + 72, boxS = 540;
-        const maxDepthReveal = 1 + Math.floor(clamp(mapRange(qt, 0.05, 1.75) * 4, 0, 3.99));
-
-        // Target circular/elliptical region in normalized [0..1]^2 quadtree space
-        const insideRegion = (u, v) => {
-          const dx = (u - 0.56) / 0.30;
-          const dy = (v - 0.48) / 0.27;
-          return dx * dx + dy * dy <= 1.0;
-        };
-
-        const drawQuadNode = (x, y, s, u0, v0, span, depth) => {
-          // Sample 5 points (4 corners + center) to classify outside / inside / boundary
-          const pts = [
-            [u0, v0],
-            [u0 + span, v0],
-            [u0, v0 + span],
-            [u0 + span, v0 + span],
-            [u0 + span * 0.5, v0 + span * 0.5],
-          ];
-          let inCnt = 0;
-          for (const [pu, pv] of pts) {
-            if (insideRegion(pu, pv)) inCnt++;
-          }
-          if (inCnt === 0 && depth >= 1) {
-            // Subtree Skip O(1)
-            ctx.fillStyle = 'rgba(148, 163, 184, 0.14)';
-            ctx.fillRect(x + 1, y + 1, s - 2, s - 2);
-            ctx.strokeStyle = 'rgba(16, 16, 20, 0.18)';
-            ctx.lineWidth = 1;
-            ctx.strokeRect(x + 1, y + 1, s - 2, s - 2);
-            if (s > 110) {
-              ctx.font = `600 13px ${MONO_FONT}`;
-              ctx.fillStyle = PAL.boneMuted;
-              ctx.fillText('SKIP O(1)', x + 12, y + 26);
-            }
-            return;
-          }
-          if (inCnt === 5 && depth >= 2) {
-            // Subtree Fast-Fill O(1)
-            ctx.fillStyle = 'rgba(16, 185, 129, 0.30)';
-            ctx.fillRect(x + 1, y + 1, s - 2, s - 2);
-            ctx.strokeStyle = PAL.emeraldDark;
-            ctx.lineWidth = 2;
-            ctx.strokeRect(x + 1, y + 1, s - 2, s - 2);
-            if (s > 60) {
-              ctx.font = `700 12px ${MONO_FONT}`;
-              ctx.fillStyle = PAL.emeraldDark;
-              ctx.fillText('FILL', x + 8, y + 20);
-            }
-            return;
-          }
-          if (depth < maxDepthReveal) {
-            const hs = s / 2;
-            const hspan = span / 2;
-            drawQuadNode(x, y, hs, u0, v0, hspan, depth + 1);
-            drawQuadNode(x + hs, y, hs, u0 + hspan, v0, hspan, depth + 1);
-            drawQuadNode(x, y + hs, hs, u0, v0 + hspan, hspan, depth + 1);
-            drawQuadNode(x + hs, y + hs, hs, u0 + hspan, v0 + hspan, hspan, depth + 1);
-          } else {
-            ctx.fillStyle = inCnt >= 3 ? 'rgba(45, 212, 191, 0.42)' : 'rgba(37, 99, 235, 0.12)';
-            ctx.fillRect(x + 1, y + 1, s - 2, s - 2);
-            ctx.strokeStyle = PAL.cobalt;
-            ctx.lineWidth = 1.2;
-            ctx.strokeRect(x + 1, y + 1, s - 2, s - 2);
-          }
-        };
-
-        drawQuadNode(boxX, boxY, boxS, 0, 0, 1, 0);
-
-        // Draw target polygon contour on top
-        ctx.save();
+        // Footprint outline projected onto Layer 1
+        ctx.strokeStyle = PAL.amberDark;
+        ctx.lineWidth = 1.5;
         ctx.beginPath();
-        ctx.ellipse(boxX + 0.56 * boxS, boxY + 0.48 * boxS, 0.30 * boxS, 0.27 * boxS, 0, 0, Math.PI * 2);
-        ctx.strokeStyle = PAL.boneInk;
-        ctx.lineWidth = 3;
+        corners.forEach(([cu, cv], idx) => {
+          const pt = isoProject(cu, cv, z1, cx, cy);
+          if (idx === 0) ctx.moveTo(pt[0], pt[1]);
+          else ctx.lineTo(pt[0], pt[1]);
+        });
+        ctx.closePath();
         ctx.stroke();
-        ctx.restore();
-
-        // Legend at bottom of quadtree card
-        const ly = qy + qh - 46;
-        ctx.font = `600 15px ${MONO_FONT}`;
-        ctx.fillStyle = PAL.emeraldDark;
-        ctx.fillRect(qx + 36, ly - 14, 16, 16);
-        ctx.fillStyle = PAL.boneInk;
-        ctx.fillText('O(1) INTERIOR FAST-FILL', qx + 62, ly);
-
-        ctx.fillStyle = 'rgba(148, 163, 184, 0.45)';
-        ctx.fillRect(qx + 306, ly - 14, 16, 16);
-        ctx.fillStyle = PAL.boneInk;
-        ctx.fillText('O(1) SUBTREE SKIP', qx + 332, ly);
-
-        ctx.strokeStyle = PAL.cobalt;
-        ctx.lineWidth = 2;
-        ctx.strokeRect(qx + 528, ly - 14, 16, 16);
-        ctx.fillStyle = PAL.boneInk;
-        ctx.fillText('LEAF SPLIT', qx + 554, ly);
-
-        // Right Column: 3 Crisp Metric Cards
-        const rx = 876, rw = 948;
-        const cards = [
-          ['12.58M CELLS IN 507 ms', 'zoom=10 (nside = 1024) FULL-SKY mask_healpix(nest=True)', PAL.emeraldDark, 220],
-          ['0 LON / LAT ALLOC', 'AVOIDS ~200 MiB TEMP FLOAT64 ARRAYS · ZERO HEALPY', PAL.cobalt, 468],
-          ['XDGGS · ICON · MPAS · UGRID', 'CF CRS AUTO-DETECTION · CURVILINEAR 8×8 TILE FAST-FILL', PAL.boneInk, 716],
-        ];
-        cards.forEach(([title, sub, col, cy], idx) => {
-          const p = outExpo(mapRange(qt, 0.08 + idx * 0.14, 0.45 + idx * 0.14));
-          const cardY = cy + (1 - p) * 24;
-          ctx.fillStyle = PAL.boneCard;
-          ctx.fillRect(rx, cardY, rw, 224);
-          ctx.strokeStyle = idx === 0 ? PAL.emeraldDark : 'rgba(16, 16, 20, 0.28)';
-          ctx.lineWidth = idx === 0 ? 2.5 : 1.5;
-          ctx.strokeRect(rx, cardY, rw, 224);
-
-          ctx.font = `900 54px ${DISPLAY_FONT}`;
-          ctx.fillStyle = col;
-          ctx.fillText(title, rx + 36, cardY + 104);
-
-          ctx.font = `600 18px ${MONO_FONT}`;
-          ctx.fillStyle = PAL.boneMuted;
-          ctx.fillText(sub, rx + 36, cardY + 158);
-        });
       }
+
+      ctx.restore();
     }
 
-    // -----------------------------------------------------------------------
-    // ACT 3: 11.25 - 17.8125 s (Bars 6-9.5) — Verified 40-Core Linux Server Benchmarks
-    // -----------------------------------------------------------------------
-    function renderAct3(ctx, t) {
-      const localT = t - 6 * BAR;
-      if (localT < 2.0 * BAR) {
-        // Sub-scene 3A (11.25 - 15.00s, Bone Paper): 5 Animated Benchmark Comparison Bars
-        ctx.fillStyle = PAL.bone;
-        ctx.fillRect(0, 0, W, H);
-        drawEyebrow(ctx, 'ACT 03 / VERIFIED 40-CORE LINUX SERVER BENCHMARKS', 'MEDIAN OF 3 ISOLATED RUNS · vs regionmask 0.13.0', false);
+    // Layer 4: Transparent Nested HEALPix Gorski Quadtree Wireframe (zero occlusion of Layers 1-3)
+    function drawLayer4Content(ctx, z, hpProg, alpha = 1, cx = ISO_CX, cy = ISO_CY) {
+      if (alpha <= 0.01) return;
+      ctx.save();
+      ctx.globalAlpha = alpha;
 
-        ctx.textAlign = 'left';
-        ctx.font = `900 60px ${DISPLAY_FONT}`;
-        ctx.fillStyle = PAL.boneInk;
-        ctx.fillText('VERIFIED SERVER BENCHMARKS.', 96, 178);
+      const baseCols = 8;
+      const baseRows = 4;
+      const lvl1Mix = inOutCubic(mapRange(hpProg, 0.08, 0.52));
+      const lvl2Mix = inOutCubic(mapRange(hpProg, 0.45, 0.92));
 
-        ctx.textAlign = 'right';
-        ctx.font = `700 20px ${MONO_FONT}`;
-        ctx.fillStyle = PAL.emeraldDark;
-        ctx.fillText('SPEEDUP vs regionmask 0.13.0 ↑', W - 96, 174);
-        ctx.textAlign = 'left';
-
-        const rows = [
-          ['CESM2LE AR6 mean', '600×192×288 · 58 regions · 22.9s → 11.1ms · 17.2 GiB → 630 MiB', 2070, '2,070×', true],
-          ['CESM2LE regional_std', '600×192×288 · Fused single-pass Rayon variance', 1990, '1,990×', true],
-          ['CESM2LE regional_quantile', '600×192×288 · Zero .where() tensor copy', 269, '269×', false],
-          ['MODIS strided (t, lon, lat)', '3×3600×1800 · Zero-copy strided gather · 5.1× RAM', 163, '163×', false],
-          ['0.1° countries_50 (242)', '1801×3600 · 1.15s → 20.4ms · 0 cell diffs', 56, '56×', false],
+      const drawDiamond = (u0, v0, du, dv, fill, stroke, lw = 1.0) => {
+        const uc = u0 + du * 0.5;
+        const vc = v0 + dv * 0.5;
+        const pts = [
+          isoProject(uc, v0, z, cx, cy),
+          isoProject(u0 + du, vc, z, cx, cy),
+          isoProject(uc, v0 + dv, z, cx, cy),
+          isoProject(u0, vc, z, cx, cy),
         ];
-
-        const trackX = 724, trackW = 790, rowH = 122, gap = 16, startY = 232;
-        const maxLog = Math.log10(2500);
-
-        rows.forEach(([title, sub, val, labelStr, hero], idx) => {
-          const y = startY + idx * (rowH + gap);
-          const anim = outExpo(mapRange(localT, 0.08 + idx * 0.16, 0.95 + idx * 0.16));
-
-          // Row plate
-          ctx.fillStyle = PAL.boneCard;
-          ctx.fillRect(96, y, W - 192, rowH);
-          ctx.strokeStyle = hero ? 'rgba(5, 150, 105, 0.45)' : 'rgba(16, 16, 20, 0.18)';
-          ctx.lineWidth = hero ? 2 : 1.2;
-          ctx.strokeRect(96, y, W - 192, rowH);
-
-          // Left label (bounded strictly left of trackX)
-          ctx.font = `800 25px ${DISPLAY_FONT}`;
-          ctx.fillStyle = PAL.boneInk;
-          ctx.fillText(title, 126, y + 50);
-          ctx.font = `500 13.5px ${MONO_FONT}`;
-          ctx.fillStyle = PAL.boneMuted;
-          ctx.fillText(sub, 126, y + 84, trackX - 150);
-
-          // Bar track
-          const barY = y + 34, barH = 54;
-          ctx.fillStyle = '#E6E4DF';
-          ctx.fillRect(trackX, barY, trackW, barH);
-
-          const norm = Math.log10(Math.max(2, val)) / maxLog;
-          const bw = Math.max(18, trackW * norm * anim);
-          const barGrad = ctx.createLinearGradient(trackX, barY, trackX + bw, barY);
-          if (hero) {
-            barGrad.addColorStop(0, '#059669');
-            barGrad.addColorStop(1, '#2DD4BF');
-          } else {
-            barGrad.addColorStop(0, '#1D4ED8');
-            barGrad.addColorStop(1, '#38BDF8');
-          }
-          ctx.fillStyle = barGrad;
-          ctx.fillRect(trackX, barY, bw, barH);
-
-          // Right Speedup number
-          const shownVal = Math.max(1, Math.round(val * anim));
-          const shownTxt = anim > 0.98 ? labelStr : `${shownVal.toLocaleString('en-US')}×`;
-          ctx.textAlign = 'right';
-          ctx.font = `900 48px ${DISPLAY_FONT}`;
-          ctx.fillStyle = hero ? PAL.emeraldDark : PAL.cobalt;
-          ctx.fillText(shownTxt, W - 128, y + 76);
-          ctx.textAlign = 'left';
-        });
-
-        ctx.font = `500 15px ${MONO_FONT}`;
-        ctx.fillStyle = PAL.boneMuted;
-        ctx.fillText('BAR LENGTH SHOWN ON LOG10 SPEEDUP SCALE · ALL NUMBERS VERIFIED IN ISOLATED SUBPROCESSES', 96, 956);
-      } else {
-        // Sub-scene 3B (15.00 - 17.8125s, Obsidian): Colossal 2,070x Climax
-        const ct = localT - 2.0 * BAR;
-        const pulse = kickPulse(t, 6.5);
-        ctx.fillStyle = PAL.ink;
-        ctx.fillRect(0, 0, W, H);
-        drawEyebrow(ctx, 'VERIFIED 40-CORE LINUX SERVER', 'CESM2LE AR6 (58 REGIONS) · NUMERICAL PARITY VERIFIED', true);
-
-        const sc = lerp(1.20, 1.0, outExpo(mapRange(ct, 0, 0.25))) + pulse * 0.024;
-        ctx.save();
-        ctx.translate(W / 2, 315);
-        ctx.scale(sc, sc);
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.font = `900 296px ${DISPLAY_FONT}`;
-        ctx.fillStyle = PAL.teal;
-        ctx.shadowColor = 'rgba(45, 212, 191, 0.55)';
-        ctx.shadowBlur = 44;
-        ctx.fillText('2,070×', 0, 0);
-        ctx.restore();
-
-        ctx.textAlign = 'center';
-        ctx.font = `700 32px ${DISPLAY_FONT}`;
-        ctx.fillStyle = PAL.white;
-        ctx.fillText('CESM2LE AR6 REGIONAL MEAN  (22.9 s → 11.1 ms)', W / 2, 504);
-
-        const slabs = [
-          ['27.2×', 'LOWER PEAK RSS (17.2 GiB → 630 MiB)', PAL.white],
-          ['1,990×', 'FUSED REGIONAL_STD (SINGLE PASS)', PAL.teal],
-          ['269×', 'REGIONAL_QUANTILE · 163× MODIS STRIDED', PAL.cyan],
-          ['13.6 ms', 'IMPORT TIME · < 3 MiB WHEEL', PAL.white],
-        ];
-        const sw = 411, gap = 28;
-        const sx0 = W / 2 - (sw * 4 + gap * 3) / 2;
-        for (let i = 0; i < 4; i++) {
-          const trigger = i * BEAT * 0.42;
-          if (ct < trigger) continue;
-          const p = outBack(mapRange(ct, trigger, trigger + 0.20));
-          const sx = sx0 + i * (sw + gap);
-          const sy = 594 + (1 - p) * 36;
-          ctx.fillStyle = PAL.panel;
-          ctx.fillRect(sx, sy, sw, 268);
-          ctx.strokeStyle = i === 1 ? PAL.teal : PAL.panelBorder;
-          ctx.lineWidth = i === 1 ? 2.5 : 1.5;
-          ctx.strokeRect(sx, sy, sw, 268);
-
-          ctx.textAlign = 'left';
-          ctx.font = `900 64px ${DISPLAY_FONT}`;
-          ctx.fillStyle = slabs[i][2];
-          ctx.fillText(slabs[i][0], sx + 28, sy + 116);
-
-          ctx.font = `600 15px ${MONO_FONT}`;
-          ctx.fillStyle = PAL.ash;
-          ctx.fillText(slabs[i][1], sx + 28, sy + 184);
-        }
-      }
-    }
-
-    // -----------------------------------------------------------------------
-    // ACT 4: 17.8125 - 22.50 s (Bars 9.5-12, Obsidian) — One-Line Migration & Loop Bookend
-    // -----------------------------------------------------------------------
-    function renderAct4(ctx, t) {
-      const localT = t - 9.5 * BAR;
-      if (localT < 1.5 * BAR) {
-        // Sub-scene 4A (17.8125 - 20.625s): One-Line Migration & CTA Cards
-        ctx.fillStyle = PAL.ink;
-        ctx.fillRect(0, 0, W, H);
-        drawEyebrow(ctx, 'ACT 04 / ONE-LINE MIGRATION', 'DROP-IN XARRAY & DASK · APACHE-2.0 · SKYBORN-ORG', true);
-
-        const enter = outExpo(mapRange(localT, 0, 0.35));
-        ctx.textAlign = 'left';
-        ctx.font = `900 64px ${DISPLAY_FONT}`;
-        ctx.fillStyle = PAL.white;
-        ctx.fillText('ONE LINE TO MIGRATE.', 96, 192 + (1 - enter) * 18);
-
-        // Code block card
-        const cx = 96, cy = 244, cw = W - 192, ch = 368;
-        ctx.fillStyle = PAL.panelDark;
-        ctx.fillRect(cx, cy, cw, ch);
-        ctx.strokeStyle = PAL.panelBorder;
-        ctx.lineWidth = 2;
-        ctx.strokeRect(cx, cy, cw, ch);
-
-        // Window dots
-        for (let d = 0; d < 3; d++) {
-          ctx.fillStyle = ['#E11D48', '#FBBF24', '#10B981'][d];
-          ctx.beginPath();
-          ctx.arc(cx + 34 + d * 24, cy + 32, 7, 0, Math.PI * 2);
+        ctx.beginPath();
+        ctx.moveTo(pts[0][0], pts[0][1]);
+        ctx.lineTo(pts[1][0], pts[1][1]);
+        ctx.lineTo(pts[2][0], pts[2][1]);
+        ctx.lineTo(pts[3][0], pts[3][1]);
+        ctx.closePath();
+        if (fill) {
+          ctx.fillStyle = fill;
           ctx.fill();
         }
-        ctx.font = `600 15px ${MONO_FONT}`;
-        ctx.fillStyle = PAL.ash;
-        ctx.fillText('migration.py', cx + 124, cy + 38);
+        ctx.strokeStyle = stroke;
+        ctx.lineWidth = lw;
+        ctx.stroke();
+      };
 
-        // Highlighted drop-in line
-        const hlA = outExpo(mapRange(localT, 0.12, 0.45));
-        ctx.fillStyle = `rgba(16, 185, 129, ${0.15 * hlA})`;
-        ctx.fillRect(cx + 28, cy + 120, cw - 56, 62);
-        ctx.strokeStyle = `rgba(45, 212, 191, ${0.72 * hlA})`;
-        ctx.lineWidth = 1.8;
-        ctx.strokeRect(cx + 28, cy + 120, cw - 56, 62);
+      const diamondHitStats = (u0, v0, du, dv) => {
+        const uc = u0 + du * 0.5;
+        const vc = v0 + dv * 0.5;
+        const samples = [
+          [uc, vc],
+          [lerp(u0, uc, 0.5), lerp(v0, vc, 0.5)],
+          [lerp(u0 + du, uc, 0.5), lerp(v0, vc, 0.5)],
+          [lerp(u0 + du, uc, 0.5), lerp(v0 + dv, vc, 0.5)],
+          [lerp(u0, uc, 0.5), lerp(v0 + dv, vc, 0.5)],
+        ];
+        let hits = 0;
+        for (const [su, sv] of samples) {
+          const [lon, lat] = uvToLonLat(su, sv);
+          if (hitRegion(lon, lat) !== null) hits++;
+        }
+        return hits;
+      };
 
-        ctx.font = `500 24px ${MONO_FONT}`;
-        ctx.fillStyle = PAL.graphite;
-        ctx.fillText('# Before: import regionmask   (requires GDAL/GEOS + pooch + .where() copies)', cx + 48, cy + 96);
+      for (let r = 0; r < baseRows; r++) {
+        for (let c = 0; c < baseCols; c++) {
+          const u0 = -1 + (c / baseCols) * 2;
+          const v0 = -1 + (r / baseRows) * 2;
+          const du = 2 / baseCols;
+          const dv = 2 / baseRows;
+          const coarseHits = diamondHitStats(u0, v0, du, dv);
+          const nearRegion = coarseHits > 0;
 
-        ctx.font = `700 28px ${MONO_FONT}`;
-        ctx.fillStyle = PAL.teal;
-        ctx.fillText('import regionmaskx as rmx', cx + 48, cy + 160);
+          // Coarse Level-0 diamond wireframe (ocean stays 100% open & transparent)
+          drawDiamond(
+            u0,
+            v0,
+            du,
+            dv,
+            nearRegion ? 'rgba(98, 202, 250, 0.08)' : null,
+            nearRegion ? 'rgba(3, 107, 160, 0.62)' : 'rgba(3, 107, 160, 0.26)',
+            nearRegion ? 1.25 : 0.9
+          );
 
-        ctx.textAlign = 'right';
-        ctx.font = `700 17px ${MONO_FONT}`;
-        ctx.fillStyle = PAL.emerald;
-        ctx.fillText('DROP-IN REPLACEMENT · < 14 ms IMPORT', cx + cw - 48, cy + 157);
-        ctx.textAlign = 'left';
+          // Level-1 2x2 Quadtree Subdivision over region-intersecting base diamonds
+          if (nearRegion && lvl1Mix > 0.01) {
+            const tileReveal = clamp((lvl1Mix * baseCols - c * 0.65) * 1.4, 0, 1);
+            if (tileReveal > 0.01) {
+              ctx.save();
+              ctx.globalAlpha = alpha * tileReveal;
+              for (let sr = 0; sr < 2; sr++) {
+                for (let sc = 0; sc < 2; sc++) {
+                  const su = u0 + sc * (du * 0.5);
+                  const sv = v0 + sr * (dv * 0.5);
+                  const sdu = du * 0.5;
+                  const sdv = dv * 0.5;
+                  const cHits = diamondHitStats(su, sv, sdu, sdv);
+                  const isInside = cHits === 5;
+                  const isBoundary = cHits > 0 && cHits < 5;
 
-        const l3 = outExpo(mapRange(localT, 0.35, 0.72));
+                  drawDiamond(
+                    su,
+                    sv,
+                    sdu,
+                    sdv,
+                    isInside
+                      ? 'rgba(3, 107, 160, 0.11)'
+                      : isBoundary
+                      ? 'rgba(98, 202, 250, 0.11)'
+                      : null,
+                    cHits > 0 ? PAL.cobalt : 'rgba(33, 144, 196, 0.34)',
+                    cHits > 0 ? 1.2 : 0.75
+                  );
+
+                  // Level-2 2x2 Leaf Refinement on boundary children (O(1) subtree skip on empty/interior!)
+                  if (isBoundary && lvl2Mix > 0.01) {
+                    const leafReveal = clamp((lvl2Mix * (baseCols + 1) - c * 0.75) * 1.6, 0, 1);
+                    if (leafReveal > 0.01) {
+                      ctx.save();
+                      ctx.globalAlpha = alpha * leafReveal;
+                      for (let lr = 0; lr < 2; lr++) {
+                        for (let lc = 0; lc < 2; lc++) {
+                          const lu = su + lc * (sdu * 0.5);
+                          const lv = sv + lr * (sdv * 0.5);
+                          const ldu = sdu * 0.5;
+                          const ldv = sdv * 0.5;
+                          const [llon, llat] = uvToLonLat(lu + ldu * 0.5, lv + ldv * 0.5);
+                          const leafHot = hitRegion(llon, llat) !== null;
+                          drawDiamond(
+                            lu,
+                            lv,
+                            ldu,
+                            ldv,
+                            leafHot ? 'rgba(98, 202, 250, 0.16)' : null,
+                            leafHot ? PAL.cerulean : 'rgba(33, 144, 196, 0.32)',
+                            leafHot ? 0.95 : 0.65
+                          );
+                          if (leafHot && leafReveal > 0.3 && leafReveal < 0.96) {
+                            const [cxPt, cyPt] = isoProject(lu + ldu * 0.5, lv + ldv * 0.5, z, cx, cy);
+                            ctx.fillStyle = PAL.amber;
+                            ctx.beginPath();
+                            ctx.arc(cxPt, cyPt, 2.2, 0, Math.PI * 2);
+                            ctx.fill();
+                          }
+                        }
+                      }
+                      ctx.restore();
+                    }
+                  }
+                }
+              }
+              ctx.restore();
+            }
+          }
+        }
+      }
+
+      ctx.restore();
+    }
+
+    // Architectural Guide Rails connecting the 4 corners across Layer 1..4
+    function drawGuideRails(ctx, z1, z4, alpha = 1, cx = ISO_CX, cy = ISO_CY) {
+      if (alpha <= 0.01) return;
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      const corners = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
+      for (const [u, v] of corners) {
+        const pTop = isoProject(u, v, z4 + 14, cx, cy);
+        const pBot = isoProject(u, v, z1 - 14, cx, cy);
         ctx.save();
-        ctx.globalAlpha = l3;
-        ctx.font = `500 25px ${MONO_FONT}`;
-        ctx.fillStyle = PAL.white;
-        ctx.fillText('plan = rmx.defined_regions.ar6.all.compile_reducer(ds, weights="cos_lat")', cx + 48, cy + 244);
-        ctx.fillStyle = PAL.cyan;
-        ctx.fillText('ts_mean, ts_std = plan.mean(ds["tas"]), plan.std(ds["tas"], ddof=1)', cx + 48, cy + 304);
+        ctx.setLineDash([5, 5]);
+        strokeLine(ctx, pTop[0], pTop[1], pBot[0], pBot[1], 'rgba(3, 107, 160, 0.34)', 1.2);
+        ctx.restore();
+      }
+      ctx.restore();
+    }
+
+    function drawCornerNodes(ctx, z, color, alpha = 1, cx = ISO_CX, cy = ISO_CY) {
+      if (alpha <= 0.01) return;
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      const corners = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
+      for (const [u, v] of corners) {
+        const [px, py] = isoProject(u, v, z, cx, cy);
+        ctx.fillStyle = PAL.plateWhite;
+        ctx.beginPath();
+        ctx.arc(px, py, 3.6, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // Draw complete 4-layer isometric stack + optional leader cards
+    function drawExplodedStack(ctx, opts) {
+      const {
+        zLayers,
+        cx = ISO_CX,
+        cy = ISO_CY,
+        triMorph = 0,
+        hpProg = 0,
+        sweepProg = 0,
+        activeRegions = new Set(),
+        showRails = 1,
+        alpha = 1,
+      } = opts;
+
+      const [z1, z2, z3, z4] = zLayers;
+
+      if (showRails > 0.01) {
+        drawGuideRails(ctx, z1, z4, showRails * alpha, cx, cy);
+      }
+
+      // Layer 1 (Bottom): Real Natural Earth vector regions
+      drawIsoSlab(ctx, z1, 12, PAL.plate, PAL.borderStrong, alpha, cx, cy);
+      drawLayer1Content(ctx, z1, activeRegions, alpha, cx, cy);
+      drawCornerNodes(ctx, z1, PAL.muted, showRails * alpha, cx, cy);
+
+      // Layer 2: Crystal-clear architectural glass for morphing Lat-Lon / Tripolar mesh grid
+      drawIsoSlab(ctx, z2, 5, 'rgba(255, 255, 255, 0.20)', PAL.cobalt, alpha * 0.96, cx, cy);
+      drawLayer2Content(ctx, z2, triMorph, alpha, cx, cy);
+      drawCornerNodes(ctx, z2, PAL.cobalt, showRails * alpha, cx, cy);
+
+      // Layer 3: Crystal-clear warm glass for parallel 8x8 tile sweep & rays down to L2/L1
+      drawIsoSlab(ctx, z3, 5, 'rgba(250, 249, 247, 0.14)', PAL.amberDark, alpha * 0.96, cx, cy);
+      drawLayer3AndRays(ctx, z1, z2, z3, sweepProg, triMorph, alpha, cx, cy);
+      drawCornerNodes(ctx, z3, PAL.amberDark, showRails * alpha, cx, cy);
+
+      // Layer 4 (Top): Ultra-clear architectural glass for Nested HEALPix Quadtree wireframe
+      drawIsoSlab(ctx, z4, 5, 'rgba(255, 255, 255, 0.08)', PAL.cobalt, alpha * 0.96, cx, cy);
+      drawLayer4Content(ctx, z4, hpProg, alpha, cx, cy);
+      drawCornerNodes(ctx, z4, PAL.cobalt, showRails * alpha, cx, cy);
+    }
+
+    // -----------------------------------------------------------------------
+    // ACT 1 (0.00 - 4.50 s): Gallery Opener -> Compact 4-Layer Stack Entry
+    // -----------------------------------------------------------------------
+    function renderAct1(ctx, t) {
+      const enterText = outExpo(mapRange(t, 0.25, 1.35));
+      const chipsEnter = outExpo(mapRange(t, 0.85, 1.95));
+      const morphToStack = inOutQuart(mapRange(t, 2.55, 4.45));
+
+      const frameAlpha = clamp(mapRange(t, 0.15, 0.85), 0, 1);
+      drawGalleryBackground(ctx, true);
+      if (frameAlpha > 0.05) {
+        drawGalleryEyebrow(ctx, 'ACT 01 / ARCHITECTURAL GALLERY', 'PURE-RUST SPATIAL ENGINE · ZERO GDAL/GEOS', frameAlpha);
+      }
+
+      // Hero Logo 2 + wordmark morphs cleanly from centered Frame 0 to top-left header
+      const logoSize = lerp(212, 68, morphToStack);
+      const logoX = lerp(W / 2, 130, morphToStack);
+      const logoY = lerp(H / 2 - 72, 152, morphToStack);
+      drawLogo(ctx, logoX, logoY, logoSize, 1);
+
+      const wmSize = lerp(88, 44, morphToStack);
+      const wmY = lerp(H / 2 + 108, 152, morphToStack);
+      ctx.save();
+      ctx.font = `800 ${wmSize}px ${DISPLAY_FONT}`;
+      const centeredStartX = W / 2 - ctx.measureText('regionmaskx').width / 2;
+      ctx.restore();
+      const wmStartX = lerp(centeredStartX, 184, morphToStack);
+      drawWordmark(ctx, wmStartX, wmY, wmSize, 'left', 1);
+
+      // Subtitle & spec chips fade smoothly as stack rises
+      const openerFade = enterText * (1 - mapRange(t, 2.55, 3.45));
+      if (openerFade > 0.01) {
+        ctx.save();
+        ctx.globalAlpha = openerFade;
+        ctx.textAlign = 'center';
+        ctx.font = `600 28px ${SANS_FONT}`;
+        ctx.fillStyle = PAL.inkSoft;
+        ctx.fillText(
+          'Pure-Rust Spatial Masking & Fused Zonal Stats  ·  Zero GDAL/GEOS',
+          W / 2,
+          H / 2 + 190 + (1 - enterText) * 18
+        );
+
+        const chips = [
+          '< 3 MiB PURE-RUST WHEEL',
+          '13.6 MS COLD IMPORT',
+          '16 OFFLINE RMXR V2 PACKS',
+          'GIL-FREE RAYON PARALLEL',
+        ];
+        ctx.globalAlpha = openerFade * chipsEnter;
+        const cw = 326, cgap = 20;
+        const cx0 = W / 2 - (cw * 4 + cgap * 3) / 2;
+        const cy = H / 2 + 258 + (1 - chipsEnter) * 16;
+        for (let i = 0; i < 4; i++) {
+          const x = cx0 + i * (cw + cgap);
+          ctx.fillStyle = PAL.plateWhite;
+          ctx.fillRect(x, cy, cw, 52);
+          ctx.strokeStyle = i === 0 ? PAL.cobalt : PAL.border;
+          ctx.lineWidth = i === 0 ? 1.8 : 1.2;
+          ctx.strokeRect(x, cy, cw, 52);
+
+          ctx.font = `700 14.5px ${MONO_FONT}`;
+          ctx.fillStyle = i === 0 ? PAL.cobalt : PAL.inkSoft;
+          ctx.textBaseline = 'middle';
+          ctx.fillText(chips[i], x + cw / 2, cy + 26);
+        }
+        ctx.restore();
+      }
+
+      // Compact 4-layer isometric stack rises smoothly during 2.80 - 4.50 s
+      if (t > 2.75) {
+        const stackEnter = outExpo(mapRange(t, 2.75, 4.40));
+        const stackY = lerp(ISO_CY + 140, ISO_CY, stackEnter);
+        const zCompact = [-36, -12, 12, 36];
+
+        // Left intro callout fades in alongside compact stack
+        ctx.save();
+        ctx.globalAlpha = stackEnter;
+        ctx.textAlign = 'left';
+        ctx.font = `800 44px ${DISPLAY_FONT}`;
+        ctx.fillStyle = PAL.ink;
+        ctx.fillText('FOUR-LAYER', 96, 290);
+        ctx.fillStyle = PAL.cobalt;
+        ctx.fillText('SPATIAL ENGINE.', 96, 342);
+
+        ctx.font = `500 19px ${SANS_FONT}`;
+        ctx.fillStyle = PAL.muted;
+        ctx.fillText('Vector regions, tripolar grids, 8×8', 96, 396);
+        ctx.fillText('fractional clip, and nested HEALPix.', 96, 424);
         ctx.restore();
 
-        // Bottom 3 Call-to-Action Cards
-        const cta = [
-          ['$ pip install regionmaskx', 'PURE-RUST WHEEL · PYTHON 3.10–3.15', true],
-          ['regionmaskx.readthedocs.io', 'GUIDES · API · BENCHMARKS', false],
-          ['github.com/skyborn-org/regionmaskx', 'APACHE-2.0 · OPEN SOURCE', false],
-        ];
-        const bw = 556, bgap = 30;
-        for (let i = 0; i < 3; i++) {
-          const bx = 96 + i * (bw + bgap);
-          const p = outExpo(mapRange(localT, 0.30 + i * 0.14, 0.70 + i * 0.14));
-          const by = 668 + (1 - p) * 26;
-          ctx.fillStyle = PAL.panel;
-          ctx.fillRect(bx, by, bw, 232);
-          ctx.strokeStyle = cta[i][2] ? PAL.teal : PAL.panelBorder;
-          ctx.lineWidth = cta[i][2] ? 2.5 : 1.5;
-          ctx.strokeRect(bx, by, bw, 232);
+        drawExplodedStack(ctx, {
+          zLayers: zCompact,
+          cx: ISO_CX,
+          cy: stackY,
+          triMorph: 0,
+          hpProg: 0.25,
+          sweepProg: 0,
+          activeRegions: new Set(['EAS', 'NAM']),
+          showRails: stackEnter * 0.7,
+          alpha: stackEnter,
+        });
+      }
+    }
 
-          ctx.font = `800 ${i === 2 ? 23 : 27}px ${MONO_FONT}`;
-          ctx.fillStyle = cta[i][2] ? PAL.teal : PAL.white;
-          ctx.fillText(cta[i][0], bx + 28, by + 104);
+    // -----------------------------------------------------------------------
+    // ACT 2 (4.50 - 11.50 s): Hero Isometric 4-Layer Explosion
+    // -----------------------------------------------------------------------
+    function renderAct2(ctx, t) {
+      drawGalleryBackground(ctx, true);
+      drawGalleryEyebrow(ctx, 'ACT 02 / ISOMETRIC EXPLODED ARCHITECTURE', 'SUTHERLAND–HODGMAN · CURVILINEAR · HEALPIX · RAYON', 1);
 
-          ctx.font = `600 16px ${MONO_FONT}`;
-          ctx.fillStyle = PAL.ash;
-          ctx.fillText(cta[i][1], bx + 28, by + 158);
+      // Smoothly explode from compact stack [-36, -12, 12, 36] -> [-180, -55, +75, +215]
+      const exp = outExpo(mapRange(t, 4.50, 5.45));
+      const zLayers = [
+        lerp(-36, -180, exp),
+        lerp(-12, -55, exp),
+        lerp(12, 75, exp),
+        lerp(36, 215, exp),
+      ];
+
+      // Layer 2 Mesh morph timeline: Regular Lat-Lon (4.50-6.50) -> Curvilinear Tripolar (6.50-11.50)
+      const triMorph = inOutCubic(mapRange(t, 6.45, 7.50));
+
+      let meshBadge = 'REGULAR LAT–LON GRID';
+      let meshSub = 'Uniform rectilinear coordinates';
+      let meshAccent = PAL.cobalt;
+      if (triMorph > 0.35) {
+        meshBadge = 'CURVILINEAR TRIPOLAR GRID';
+        meshSub = '8×8 curvilinear quad fast-fill';
+        meshAccent = PAL.cerulean;
+      }
+
+      // Layer 3 8x8 tile sweep & Layer 4 HEALPix quadtree refinement
+      const sweepProg = mapRange(t, 4.75, 11.15);
+      const hpProg = mapRange(t, 4.90, 10.60);
+      const streamProg = mapRange(t, 4.95, 11.20);
+
+      // Highlight regions that have been reached by the sweep
+      const activeRegions = new Set();
+      const headFloat = sweepProg * (ACTIVE_TILES.length + 3);
+      for (let idx = 0; idx < ACTIVE_TILES.length; idx++) {
+        if (idx <= headFloat && ACTIVE_TILES[idx].regionId) {
+          activeRegions.add(ACTIVE_TILES[idx].regionId);
         }
-      } else {
-        // Sub-scene 4B (20.625 - 22.50s): Seamless Loop Bookend back to Frame 0
-        const bt = localT - 1.5 * BAR;
-        const p = outExpo(mapRange(bt, 0.0, 0.95));
-        const settle = inOutQuart(mapRange(bt, 1.15, 1.5 * BAR));
+      }
+      if (activeRegions.size === 0) activeRegions.add('NAM');
 
+      // Top-left compact title lockup
+      drawLogo(ctx, 130, 152, 62, 1);
+      drawWordmark(ctx, 178, 152, 40, 'left', 1);
+
+      // Left Sidebar: 4 Exploded Layer Cards aligned with the 4 zLayers
+      const cards = [
+        {
+          idx: '04',
+          title: 'NESTED HEALPIX QUADTREE',
+          desc: '12.58M cells · 0 lon/lat alloc',
+          accent: PAL.cobalt,
+          z: zLayers[3],
+          cardY: 220,
+        },
+        {
+          idx: '03',
+          title: '8×8 RUST TILE CLIP',
+          desc: 'Sutherland–Hodgman mask_3D_frac',
+          accent: PAL.amberDark,
+          z: zLayers[2],
+          cardY: 404,
+        },
+        {
+          idx: '02',
+          title: meshBadge,
+          desc: meshSub,
+          accent: meshAccent,
+          z: zLayers[1],
+          cardY: 588,
+        },
+        {
+          idx: '01',
+          title: 'VECTOR REGIONS (NE 110M)',
+          desc: '16 offline RMXR v2 packs · < 0.6 ms',
+          accent: PAL.inkSoft,
+          z: zLayers[0],
+          cardY: 772,
+        },
+      ];
+
+      // Draw exploded 4-layer stack first so leader lines sit cleanly on top
+      drawExplodedStack(ctx, {
+        zLayers,
+        cx: ISO_CX,
+        cy: ISO_CY,
+        triMorph,
+        hpProg,
+        sweepProg,
+        activeRegions,
+        showRails: exp,
+        alpha: 1,
+      });
+
+      // Draw Layer Cards + Crisp Architectural Leader Lines to each slab
+      const cardX = 96;
+      const cardW = 424;
+      const cardH = 112;
+      for (let i = 0; i < cards.length; i++) {
+        const c = cards[i];
+        const cardEnter = outExpo(mapRange(t, 4.55 + (3 - i) * 0.08, 5.15 + (3 - i) * 0.08));
+        const yOff = (1 - cardEnter) * 16;
+        const cyTop = c.cardY + yOff;
+
+        // Leader line from card right-center to slab's left edge
+        const anchorPt = isoProject(-1.0, 0.25, c.z, ISO_CX, ISO_CY);
+        const startX = cardX + cardW;
+        const startY = cyTop + cardH / 2;
+        const elbowX = startX + 36;
+
+        ctx.save();
+        ctx.globalAlpha = exp * cardEnter;
+        ctx.strokeStyle = c.accent;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(startX, startY);
+        ctx.lineTo(elbowX, startY);
+        ctx.lineTo(anchorPt[0], anchorPt[1]);
+        ctx.stroke();
+
+        ctx.fillStyle = c.accent;
+        ctx.beginPath();
+        ctx.arc(anchorPt[0], anchorPt[1], 4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+
+        // Card container
+        ctx.save();
+        ctx.globalAlpha = cardEnter;
+        ctx.fillStyle = PAL.plateWhite;
+        ctx.fillRect(cardX, cyTop, cardW, cardH);
+        ctx.strokeStyle = PAL.border;
+        ctx.lineWidth = 1.4;
+        ctx.strokeRect(cardX, cyTop, cardW, cardH);
+
+        // Left color accent bar
+        ctx.fillStyle = c.accent;
+        ctx.fillRect(cardX, cyTop, 6, cardH);
+
+        // Layer index badge
+        ctx.font = `700 12px ${MONO_FONT}`;
+        ctx.fillStyle = c.accent;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'alphabetic';
+        ctx.fillText(`LAYER ${c.idx}`, cardX + 22, cyTop + 28);
+
+        ctx.font = `800 19px ${DISPLAY_FONT}`;
         ctx.fillStyle = PAL.ink;
-        ctx.fillRect(0, 0, W, H);
-        ctx.strokeStyle = 'rgba(242, 241, 238, 0.042)';
+        ctx.fillText(c.title, cardX + 22, cyTop + 58);
+
+        ctx.font = `500 13.5px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.muted;
+        ctx.fillText(c.desc, cardX + 22, cyTop + 88);
+        ctx.restore();
+      }
+
+      // Floating Orthographic ReductionPlan Telemetry Card (top-right, clear of Layer 4 diamond)
+      const panelEnter = outExpo(mapRange(t, 5.05, 5.75));
+      if (panelEnter > 0.01) {
+        const px = 1506;
+        const py = 104 + (1 - panelEnter) * 14;
+        const pw = 338;
+        const ph = 236;
+
+        ctx.save();
+        ctx.globalAlpha = panelEnter;
+        ctx.shadowColor = 'rgba(15, 23, 42, 0.08)';
+        ctx.shadowBlur = 18;
+        ctx.shadowOffsetY = 8;
+        ctx.fillStyle = PAL.plateWhite;
+        ctx.fillRect(px, py, pw, ph);
+        ctx.shadowColor = 'transparent';
+
+        ctx.strokeStyle = PAL.cobalt;
+        ctx.lineWidth = 1.6;
+        ctx.strokeRect(px, py, pw, ph);
+
+        // Header bar
+        ctx.fillStyle = PAL.cobaltWash;
+        ctx.fillRect(px, py, pw, 34);
+        strokeLine(ctx, px, py + 34, px + pw, py + 34, PAL.cobalt, 1);
+
+        ctx.font = `700 12px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.cobalt;
+        ctx.textAlign = 'left';
+        ctx.fillText('ReductionPlan · LIVE STATS', px + 14, py + 22);
+
+        // Animated regional readout rows
+        const easVal = (284.1 + streamProg * 3.3).toFixed(1);
+        const sasVal = (296.4 + streamProg * 1.7).toFixed(1);
+        const rows = [
+          ['EAS mean', `${easVal} K`, PAL.cobalt, 0.2],
+          ['SAS mean', `${sasVal} K`, PAL.amberDark, 1.4],
+          ['EUR std', `± ${(2.41 + streamProg * 0.18).toFixed(2)} K`, PAL.cerulean, 2.6],
+        ];
+        for (let r = 0; r < rows.length; r++) {
+          const ry = py + 58 + r * 26;
+          ctx.fillStyle = rows[r][2];
+          ctx.fillRect(px + 14, ry - 9, 8, 8);
+          ctx.font = `600 13.5px ${MONO_FONT}`;
+          ctx.fillStyle = PAL.inkSoft;
+          ctx.textAlign = 'left';
+          ctx.fillText(rows[r][0], px + 30, ry - 1);
+          ctx.textAlign = 'right';
+          ctx.fillStyle = PAL.ink;
+          ctx.fillText(rows[r][1], px + pw - 16, ry - 1);
+        }
+
+        // Compact 3-curve regional time-series sparkline inside the card
+        const sx0 = px + 14;
+        const sy0 = py + 136;
+        const sw = pw - 28;
+        const sh = 46;
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(sx0, sy0, sw, sh);
+        ctx.strokeStyle = PAL.border;
         ctx.lineWidth = 1;
-        for (let x = 240; x < W; x += 240) strokeLine(ctx, x, 0, x, H, ctx.strokeStyle, 1);
-        for (let y = 180; y < H; y += 180) strokeLine(ctx, 0, y, W, y, ctx.strokeStyle, 1);
+        ctx.strokeRect(sx0, sy0, sw, sh);
 
-        const cmX = lerp(-120, 96, p);
-        const cmY = lerp(-120, 72, p);
-        drawCropMarks(ctx, cmX, cmY, 44, 'rgba(45, 212, 191, 0.72)', 2.2);
+        const maxPts = 36;
+        const vPts = Math.max(2, Math.floor(lerp(0.35, 1.0, streamProg) * maxPts));
+        for (let r = 0; r < rows.length; r++) {
+          ctx.strokeStyle = rows[r][2];
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          for (let s = 0; s < vPts; s++) {
+            const frac = s / (maxPts - 1);
+            const x = sx0 + 4 + frac * (sw - 8);
+            const wave = Math.sin(frac * 14 + rows[r][3]) * 0.5 + Math.cos(frac * 6.5 - rows[r][3]) * 0.5;
+            const y = sy0 + 8 + r * 12 - wave * 5;
+            if (s === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+          }
+          ctx.stroke();
+        }
 
-        const emblemScale = lerp(0.84, 0.78, settle);
-        const emblemY = lerp(340, H / 2 - 40, settle);
-        drawEmblem(ctx, W / 2, emblemY, emblemScale, lerp(0.55, 0, settle), 0.35 * (1 - settle));
+        // Stat chips footer
+        ctx.fillStyle = PAL.plateSunken;
+        ctx.fillRect(px + 12, py + ph - 36, pw - 24, 26);
+        ctx.font = `600 11px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.muted;
+        ctx.textAlign = 'center';
+        ctx.fillText('mean · std · quantile · GIL-free Rayon', px + pw / 2, py + ph - 19);
+        ctx.restore();
+      }
+    }
 
-        const uiAlpha = p * (1 - settle);
-        if (uiAlpha > 0.01) {
+    // -----------------------------------------------------------------------
+    // ACT 3 (11.50 - 17.50 s): Unified Fused Plate -> Benchmark Cards
+    // -----------------------------------------------------------------------
+    function renderAct3(ctx, t) {
+      drawGalleryBackground(ctx, true);
+
+      if (t < 13.10) {
+        // Phase 3A (11.50 - 13.10 s): Smoothly compress the 4 exploded layers into 1 unified fused plate
+        drawGalleryEyebrow(ctx, 'ACT 03 / SINGLE-PASS FUSION', 'ONE FUSED PASS · ZERO 3D INTERMEDIATE ALLOCATION', 1);
+
+        const comp = inOutQuart(mapRange(t, 11.55, 12.35));
+        const zLayers = [
+          lerp(-180, 0, comp),
+          lerp(-55, 3, comp),
+          lerp(75, 6, comp),
+          lerp(215, 9, comp),
+        ];
+
+        const centerSlide = inOutCubic(mapRange(t, 11.80, 12.60));
+        const stackCx = lerp(ISO_CX, 1170, centerSlide);
+        const fadeOut3A = 1 - mapRange(t, 12.75, 13.10);
+
+        ctx.save();
+        ctx.globalAlpha = fadeOut3A;
+        drawExplodedStack(ctx, {
+          zLayers,
+          cx: stackCx,
+          cy: ISO_CY + 20,
+          triMorph: 0.75 * (1 - comp * 0.4),
+          hpProg: 1.0,
+          sweepProg: 1.0,
+          activeRegions: new Set(['EAS', 'SAS', 'ARB', 'EUR', 'NAM', 'SAM', 'AUS']),
+          showRails: 1 - comp,
+          alpha: 1,
+        });
+
+        // Impact fusion perimeter pulse when comp reaches 1.0
+        if (comp > 0.72) {
+          const pulse = mapRange(t, 12.15, 12.85);
+          const expand = 1 + pulse * 0.14;
+          const pNW = isoProject(-expand, -expand, 10, stackCx, ISO_CY + 20);
+          const pNE = isoProject(expand, -expand, 10, stackCx, ISO_CY + 20);
+          const pSE = isoProject(expand, expand, 10, stackCx, ISO_CY + 20);
+          const pSW = isoProject(-expand, expand, 10, stackCx, ISO_CY + 20);
           ctx.save();
-          ctx.globalAlpha = uiAlpha;
-          ctx.textAlign = 'center';
-
-          ctx.fillStyle = PAL.panel;
-          ctx.fillRect(W / 2 - 310, 588, 620, 88);
-          ctx.strokeStyle = PAL.teal;
-          ctx.lineWidth = 2;
-          ctx.strokeRect(W / 2 - 310, 588, 620, 88);
-
-          ctx.font = `700 32px ${MONO_FONT}`;
-          ctx.fillStyle = PAL.white;
-          ctx.fillText('$ pip install regionmaskx', W / 2, 643);
-
-          ctx.font = `600 20px ${MONO_FONT}`;
-          ctx.fillStyle = PAL.ash;
-          ctx.fillText('regionmaskx.readthedocs.io  ·  github.com/skyborn-org/regionmaskx', W / 2, 740);
+          ctx.globalAlpha = (1 - pulse) * 0.85 * fadeOut3A;
+          ctx.strokeStyle = PAL.amber;
+          ctx.lineWidth = 3.2;
+          ctx.beginPath();
+          ctx.moveTo(pNW[0], pNW[1]);
+          ctx.lineTo(pNE[0], pNE[1]);
+          ctx.lineTo(pSE[0], pSE[1]);
+          ctx.lineTo(pSW[0], pSW[1]);
+          ctx.closePath();
+          ctx.stroke();
           ctx.restore();
         }
 
-        if (settle > 0.05) {
-          drawSpark(ctx, lerp(W / 2, 180, settle), lerp(H / 2 - 40, 880, settle), null, PAL.teal);
+        // Left editorial fusion headline
+        const txtEnter = outExpo(mapRange(t, 11.75, 12.40));
+        ctx.textAlign = 'left';
+        ctx.font = `900 58px ${DISPLAY_FONT}`;
+        ctx.fillStyle = PAL.ink;
+        ctx.fillText('ONE FUSED', 96, 360 + (1 - txtEnter) * 18);
+        ctx.fillStyle = PAL.cobalt;
+        ctx.fillText('REDUCTION PASS.', 96, 424 + (1 - txtEnter) * 18);
+
+        ctx.font = `500 22px ${SANS_FONT}`;
+        ctx.fillStyle = PAL.muted;
+        ctx.fillText('Zero 3D float64 mask allocation.', 96, 492);
+        ctx.fillText('Weights & statistics fused in Rust.', 96, 526);
+
+        // Highlight pill
+        ctx.fillStyle = PAL.plateWhite;
+        ctx.fillRect(96, 568, 430, 58);
+        ctx.strokeStyle = PAL.amberDark;
+        ctx.lineWidth = 1.8;
+        ctx.strokeRect(96, 568, 430, 58);
+        ctx.font = `700 16px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.amberDark;
+        ctx.fillText('16.8 GiB  →  630 MiB PEAK RSS', 120, 603);
+        ctx.restore();
+      } else {
+        // Phase 3B (13.10 - 17.50 s): Clean Editorial Benchmark Cards & Bars
+        const bt = t - 13.10;
+        const enter = outExpo(mapRange(bt, 0.0, 0.55));
+        const exitFade = 1 - mapRange(t, 17.15, 17.50);
+
+        ctx.save();
+        ctx.globalAlpha = exitFade;
+        drawGalleryEyebrow(ctx, 'ACT 03 / MULTI-CORE LINUX BENCHMARKS', 'VS REGIONMASK 0.13.0 · MEDIAN OF 3 ISOLATED SUBPROCESSES', 1);
+
+        // Header
+        ctx.textAlign = 'left';
+        ctx.font = `900 52px ${DISPLAY_FONT}`;
+        const headlineY = 166 + (1 - enter) * 14;
+        const h1Text = '2,070× FASTER.';
+        ctx.fillStyle = PAL.ink;
+        ctx.fillText(h1Text, 96, headlineY);
+        const h2X = 96 + ctx.measureText(h1Text).width + 28;
+        ctx.fillStyle = PAL.cobalt;
+        ctx.fillText('27.2× LESS RAM.', h2X, headlineY);
+
+        ctx.font = `500 18px ${SANS_FONT}`;
+        ctx.fillStyle = PAL.muted;
+        ctx.fillText('Verified against regionmask 0.13.0 (xarray 2026.2.0, numpy 2.4.2) · RMXR v2 offline datasets', 96, 206);
+
+        // Top Row: 4 Editorial Hero Benchmark Cards
+        const kpis = [
+          { num: '2,070×', title: 'Ensemble AR6 mean (58)', sub: '22.9 s  →  11.1 ms', color: PAL.cobalt },
+          { num: '27.2×', title: 'Less Peak Subprocess RSS', sub: '16.8 GiB  →  630 MiB', color: PAL.amberDark },
+          { num: '245×', title: '0.25° AR6 mask_3D_frac', sub: '35.8 s  →  0.15 s', color: PAL.cerulean },
+          { num: '507 ms', title: '12.58M HEALPix cells', sub: 'zoom=10 · 0 lon/lat alloc', color: PAL.copper },
+        ];
+        const kw = 414, kgap = 24;
+        for (let i = 0; i < 4; i++) {
+          const kEnter = outExpo(mapRange(bt, i * 0.10, i * 0.10 + 0.45));
+          const kx = 96 + i * (kw + kgap);
+          const ky = 244 + (1 - kEnter) * 20;
+          const kh = 196;
+
+          ctx.save();
+          ctx.globalAlpha = kEnter * exitFade;
+          ctx.fillStyle = PAL.plateWhite;
+          ctx.fillRect(kx, ky, kw, kh);
+          ctx.strokeStyle = i < 2 ? kpis[i].color : PAL.border;
+          ctx.lineWidth = i < 2 ? 2.0 : 1.4;
+          ctx.strokeRect(kx, ky, kw, kh);
+
+          // Top hairline bar
+          ctx.fillStyle = kpis[i].color;
+          ctx.fillRect(kx, ky, kw, 5);
+
+          ctx.textAlign = 'left';
+          ctx.font = `900 58px ${DISPLAY_FONT}`;
+          ctx.fillStyle = kpis[i].color;
+          ctx.fillText(kpis[i].num, kx + 26, ky + 88);
+
+          ctx.font = `700 17px ${SANS_FONT}`;
+          ctx.fillStyle = PAL.ink;
+          ctx.fillText(kpis[i].title, kx + 26, ky + 134);
+
+          ctx.font = `600 14.5px ${MONO_FONT}`;
+          ctx.fillStyle = PAL.faint;
+          ctx.fillText(kpis[i].sub, kx + 26, ky + 166);
+          ctx.restore();
+        }
+
+        // Bottom Row: Two Side-by-Side Comparison Plates
+        const plateY = 472;
+        const plateH = 508;
+        const leftW = 860;
+        const rightW = 840;
+        const rightX = 96 + leftW + 28;
+
+        // Left Plate: Speedup vs regionmask 0.13.0 (log10 bars)
+        ctx.fillStyle = PAL.plateWhite;
+        ctx.fillRect(96, plateY, leftW, plateH);
+        ctx.strokeStyle = PAL.border;
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(96, plateY, leftW, plateH);
+
+        ctx.font = `700 18px ${DISPLAY_FONT}`;
+        ctx.fillStyle = PAL.ink;
+        ctx.textAlign = 'left';
+        ctx.fillText('Speedup vs regionmask 0.13.0 (log scale)', 128, plateY + 42);
+
+        const speedRows = [
+          { label: 'Ensemble AR6 mean (58)', times: '11.1 ms vs 22.9 s', val: 2070, txt: '2,070×', col: PAL.cobalt },
+          { label: 'Ensemble AR6 std (ddof=1)', times: '23.6 ms vs 47.0 s', val: 1990, txt: '1,990×', col: PAL.cobalt },
+          { label: 'Ensemble AR6 quantile (q=0.9)', times: '84.1 ms vs 22.6 s', val: 269, txt: '269×', col: PAL.cerulean },
+          { label: '0.25° AR6 analytical frac', times: '0.15 s vs 35.8 s', val: 245, txt: '245×', col: PAL.cerulean },
+          { label: '0.1° transposed (lon, lat)', times: '29.0 ms vs 4.71 s', val: 163, txt: '163×', col: PAL.cerulean },
+          { label: '0.1° countries_50 (242) 2D', times: '20.4 ms vs 1.15 s', val: 56, txt: '56×', col: PAL.amberDark },
+        ];
+
+        const bx0 = 128;
+        const maxBarW = 660;
+        for (let r = 0; r < speedRows.length; r++) {
+          const row = speedRows[r];
+          const pBar = outExpo(mapRange(bt, 0.25 + r * 0.12, 0.95 + r * 0.12));
+          const ry = plateY + 86 + r * 68;
+
+          ctx.font = `600 15px ${SANS_FONT}`;
+          ctx.fillStyle = PAL.ink;
+          ctx.textAlign = 'left';
+          ctx.fillText(row.label, bx0, ry);
+
+          ctx.font = `500 13.5px ${MONO_FONT}`;
+          ctx.fillStyle = PAL.faint;
+          ctx.textAlign = 'right';
+          ctx.fillText(row.times, 96 + leftW - 32, ry);
+
+          const logFrac = Math.log10(row.val) / Math.log10(3000);
+          const bw = Math.max(8, logFrac * maxBarW * pBar);
+          ctx.fillStyle = row.col;
+          ctx.fillRect(bx0, ry + 11, bw, 16);
+
+          ctx.font = `700 15px ${MONO_FONT}`;
+          ctx.fillStyle = row.col;
+          ctx.textAlign = 'left';
+          ctx.fillText(row.txt, bx0 + bw + 12, ry + 24);
+        }
+
+        // Right Plate: Peak Subprocess RSS Comparison
+        ctx.fillStyle = PAL.plateWhite;
+        ctx.fillRect(rightX, plateY, rightW, plateH);
+        ctx.strokeStyle = PAL.border;
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(rightX, plateY, rightW, plateH);
+
+        ctx.font = `700 18px ${DISPLAY_FONT}`;
+        ctx.fillStyle = PAL.ink;
+        ctx.textAlign = 'left';
+        ctx.fillText('Peak Subprocess RSS Memory', rightX + 32, plateY + 42);
+
+        // Legend
+        ctx.fillStyle = PAL.cobalt;
+        ctx.fillRect(rightX + 545, plateY + 29, 12, 12);
+        ctx.font = `600 13px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.inkSoft;
+        ctx.fillText('regionmaskx', rightX + 565, plateY + 40);
+
+        ctx.fillStyle = PAL.barMuted;
+        ctx.fillRect(rightX + 685, plateY + 29, 12, 12);
+        ctx.fillText('regionmask', rightX + 705, plateY + 40);
+
+        const rssRows = [
+          { label: 'Ensemble AR6 mean', rmxGib: 0.615, rmxTxt: '630 MiB', refGib: 16.8, refTxt: '16.8 GiB', badge: '27.2× less' },
+          { label: '0.25° AR6 analytical frac', rmxGib: 0.562, rmxTxt: '576 MiB', refGib: 13.0, refTxt: '13.0 GiB', badge: '23.0× less' },
+          { label: '0.1° transposed', rmxGib: 0.451, rmxTxt: '462 MiB', refGib: 2.31, refTxt: '2.31 GiB', badge: '5.1× less' },
+        ];
+
+        const rx0 = rightX + 32;
+        const rMaxW = 630;
+        for (let r = 0; r < rssRows.length; r++) {
+          const row = rssRows[r];
+          const pBar = outExpo(mapRange(bt, 0.45 + r * 0.16, 1.15 + r * 0.16));
+          const ry = plateY + 96 + r * 124;
+
+          ctx.font = `700 16px ${SANS_FONT}`;
+          ctx.fillStyle = PAL.ink;
+          ctx.textAlign = 'left';
+          ctx.fillText(row.label, rx0, ry);
+
+          ctx.font = `700 15px ${MONO_FONT}`;
+          ctx.fillStyle = PAL.amberDark;
+          ctx.textAlign = 'right';
+          ctx.fillText(row.badge, rightX + rightW - 32, ry);
+
+          // regionmaskx bar
+          const w1 = Math.max(18, (row.rmxGib / 18.0) * rMaxW * pBar);
+          ctx.fillStyle = PAL.cobalt;
+          ctx.fillRect(rx0, ry + 16, w1, 16);
+          ctx.font = `700 14px ${MONO_FONT}`;
+          ctx.fillStyle = PAL.cobalt;
+          ctx.textAlign = 'left';
+          ctx.fillText(row.rmxTxt, rx0 + w1 + 12, ry + 29);
+
+          // regionmask 0.13.0 bar
+          const w2 = (row.refGib / 18.0) * rMaxW * pBar;
+          ctx.fillStyle = PAL.barMuted;
+          ctx.fillRect(rx0, ry + 42, w2, 16);
+          ctx.font = `600 14px ${MONO_FONT}`;
+          ctx.fillStyle = PAL.faint;
+          ctx.fillText(row.refTxt, rx0 + w2 + 12, ry + 55);
+        }
+
+        // Native HEALPix summary strip inside bottom right plate
+        ctx.fillStyle = PAL.plateSunken;
+        ctx.fillRect(rx0, plateY + plateH - 76, rightW - 64, 48);
+        ctx.strokeStyle = PAL.border;
+        ctx.lineWidth = 1;
+        ctx.strokeRect(rx0, plateY + plateH - 76, rightW - 64, 48);
+        ctx.font = `700 14px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.cobalt;
+        ctx.textAlign = 'left';
+        ctx.fillText('NATIVE HEALPIX QUADTREE:', rx0 + 18, plateY + plateH - 47);
+        ctx.fillStyle = PAL.ink;
+        ctx.fillText('12.58M cells in 507 ms  ·  0 lon/lat alloc', rx0 + 258, plateY + plateH - 47);
+
+        ctx.restore();
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // ACT 4 (17.50 - 22.50 s): One-Line Migration & Seamless Loop Bookend
+    // -----------------------------------------------------------------------
+    function renderAct4(ctx, t) {
+      drawGalleryBackground(ctx, true);
+
+      if (t < 20.65) {
+        // Phase 4A (17.50 - 20.65 s): Clean One-Line Migration Card & CTA
+        const lt = t - 17.50;
+        const enter = outExpo(mapRange(lt, 0.0, 0.45));
+        const exitFade = 1 - mapRange(t, 20.25, 20.65);
+
+        ctx.save();
+        ctx.globalAlpha = exitFade;
+        drawGalleryEyebrow(ctx, 'ACT 04 / ONE-LINE MIGRATION', 'DROP-IN XARRAY & DASK · APACHE-2.0 · SKYBORN-ORG', 1);
+
+        ctx.textAlign = 'left';
+        ctx.font = `900 58px ${DISPLAY_FONT}`;
+        ctx.fillStyle = PAL.ink;
+        ctx.fillText('ONE LINE TO MIGRATE.', 96, 184 + (1 - enter) * 16);
+
+        // Bright gallery code card
+        const cx = 96, cy = 232, cw = W - 192, ch = 374;
+        ctx.fillStyle = PAL.plateWhite;
+        ctx.fillRect(cx, cy, cw, ch);
+        ctx.strokeStyle = PAL.borderStrong;
+        ctx.lineWidth = 1.6;
+        ctx.strokeRect(cx, cy, cw, ch);
+
+        // Card header bar (cobalt / amber / copper geometric squares — zero green dots)
+        ctx.fillStyle = PAL.plateSunken;
+        ctx.fillRect(cx, cy, cw, 50);
+        strokeLine(ctx, cx, cy + 50, cx + cw, cy + 50, PAL.border, 1.2);
+
+        const sqColors = [PAL.cobalt, PAL.amber, PAL.copper];
+        for (let d = 0; d < 3; d++) {
+          ctx.fillStyle = sqColors[d];
+          ctx.fillRect(cx + 28 + d * 22, cy + 19, 11, 11);
+        }
+        ctx.font = `600 14.5px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.muted;
+        ctx.fillText('migration.py', cx + 112, cy + 30);
+
+        // Comment line
+        ctx.font = `500 22px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.faint;
+        ctx.fillText('# Before: import regionmask  (requires GDAL/GEOS + pooch + .where() copies)', cx + 44, cy + 106);
+
+        // Highlighted drop-in line
+        const hl = outExpo(mapRange(lt, 0.14, 0.55));
+        ctx.fillStyle = `rgba(3, 107, 160, ${0.09 * hl})`;
+        ctx.fillRect(cx + 32, cy + 132, cw - 64, 68);
+        ctx.fillStyle = PAL.cobalt;
+        ctx.fillRect(cx + 32, cy + 132, 6, 68);
+        ctx.strokeStyle = `rgba(3, 107, 160, ${0.55 * hl})`;
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(cx + 32, cy + 132, cw - 64, 68);
+
+        ctx.font = `700 28px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.cobalt;
+        ctx.fillText('import regionmaskx as regionmask', cx + 58, cy + 176);
+
+        ctx.textAlign = 'right';
+        ctx.font = `700 16px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.amberDark;
+        ctx.fillText('DROP-IN REPLACEMENT · 13.6 MS IMPORT', cx + cw - 54, cy + 172);
+        ctx.textAlign = 'left';
+
+        // Fused reducer usage lines
+        const l2 = outExpo(mapRange(lt, 0.35, 0.78));
+        ctx.save();
+        ctx.globalAlpha = l2 * exitFade;
+        ctx.font = `500 23px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.ink;
+        ctx.fillText('plan = regionmask.defined_regions.ar6.all.compile_reducer(ds, weights="cos_lat")', cx + 44, cy + 258);
+        ctx.fillStyle = PAL.cerulean;
+        ctx.fillText('ts_mean, ts_std = plan.mean(ds["tas"]), plan.std(ds["tas"], ddof=1)', cx + 44, cy + 318);
+        ctx.restore();
+
+        // Bottom 3 CTA cards
+        const ctas = [
+          ['$ pip install regionmaskx', 'PURE-RUST WHEEL · < 3 MiB · PYTHON 3.10–3.15', PAL.cobalt, true],
+          ['regionmaskx.readthedocs.io', 'GUIDES · API REFERENCE · BENCHMARKS', PAL.ink, false],
+          ['github.com/skyborn-org/regionmaskx', 'APACHE-2.0 · SKYBORN-ORG', PAL.ink, false],
+        ];
+        const bw = 556, bgap = 30;
+        for (let i = 0; i < 3; i++) {
+          const p = outExpo(mapRange(lt, 0.25 + i * 0.14, 0.70 + i * 0.14));
+          const bx = 96 + i * (bw + bgap);
+          const by = 656 + (1 - p) * 24;
+          ctx.fillStyle = PAL.plateWhite;
+          ctx.fillRect(bx, by, bw, 240);
+          ctx.strokeStyle = ctas[i][3] ? PAL.cobalt : PAL.border;
+          ctx.lineWidth = ctas[i][3] ? 2.2 : 1.5;
+          ctx.strokeRect(bx, by, bw, 240);
+
+          if (ctas[i][3]) {
+            ctx.fillStyle = PAL.cobalt;
+            ctx.fillRect(bx, by, bw, 5);
+          }
+
+          ctx.font = `700 ${i === 2 ? 22 : 26}px ${MONO_FONT}`;
+          ctx.fillStyle = ctas[i][2];
+          ctx.fillText(ctas[i][0], bx + 28, by + 108);
+
+          ctx.font = `600 15px ${MONO_FONT}`;
+          ctx.fillStyle = PAL.faint;
+          ctx.fillText(ctas[i][1], bx + 28, by + 162);
+        }
+
+        ctx.restore();
+      } else {
+        // Phase 4B (20.65 - 22.50 s): Seamless Return to Exact Frame 0 State
+        const bt = t - 20.65;
+        const p = outExpo(mapRange(bt, 0.0, 0.75));
+        const settle = inOutQuart(mapRange(bt, 0.70, 1.75));
+
+        const logoSize = lerp(190, 212, settle);
+        const logoY = lerp(H / 2 - 96, H / 2 - 72, settle);
+        drawLogo(ctx, W / 2, logoY, logoSize, p);
+
+        const wmY = lerp(H / 2 + 88, H / 2 + 108, settle);
+        drawWordmark(ctx, W / 2, wmY, lerp(82, 88, settle), 'center', p);
+
+        // Quick install badge fades out smoothly before 22.50 s so Frame 22.50 == Frame 0.00
+        const pillAlpha = p * (1 - mapRange(bt, 0.85, 1.55));
+        if (pillAlpha > 0.01) {
+          ctx.save();
+          ctx.globalAlpha = pillAlpha;
+          ctx.fillStyle = PAL.plateWhite;
+          ctx.fillRect(W / 2 - 290, H / 2 + 190, 580, 68);
+          ctx.strokeStyle = PAL.cobalt;
+          ctx.lineWidth = 1.8;
+          ctx.strokeRect(W / 2 - 290, H / 2 + 190, 580, 68);
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.font = `700 24px ${MONO_FONT}`;
+          ctx.fillStyle = PAL.cobalt;
+          ctx.fillText('$ pip install regionmaskx', W / 2, H / 2 + 224);
+          ctx.restore();
         }
       }
     }
 
     function renderPlateDirect(ctx, rawT) {
       const t = clamp(rawT, 0, DURATION);
-      if (t < 3 * BAR) renderAct1(ctx, t);
-      else if (t < 6 * BAR) renderAct2(ctx, t);
-      else if (t < 9.5 * BAR) renderAct3(ctx, t);
+      if (t < 4.50) renderAct1(ctx, t);
+      else if (t < 11.50) renderAct2(ctx, t);
+      else if (t < 17.50) renderAct3(ctx, t);
       else renderAct4(ctx, t);
     }
 
     function motionBlurSamplesFor(t) {
       const hotspots = [
-        [BAR - 0.05, BAR + 0.36],
-        [3 * BAR - 0.05, 3 * BAR + 0.25],
-        [4.5 * BAR - 0.05, 4.5 * BAR + 0.25],
-        [6 * BAR - 0.05, 6 * BAR + 0.25],
-        [8 * BAR - 0.05, 8 * BAR + 0.30],
-        [9.5 * BAR - 0.05, 9.5 * BAR + 0.25],
-        [11 * BAR - 0.05, 11 * BAR + 0.30],
+        [2.60, 3.30],
+        [4.50, 5.20],
+        [6.45, 7.20],
+        [8.85, 9.55],
+        [11.50, 12.35],
+        [13.05, 13.60],
+        [17.45, 18.00],
+        [20.60, 21.30],
       ];
       for (const [a, b] of hotspots) {
-        if (t >= a && t <= b) return 4;
+        if (t >= a && t <= b) return 3;
       }
       return 1;
     }
@@ -1200,7 +1791,7 @@
       if (nSub === 1) {
         renderPlateDirect(stageCtx, t);
       } else {
-        const shutter = 0.0085;
+        const shutter = 0.0075;
         for (let k = 0; k < nSub; k++) {
           const ts = Math.max(0, t - shutter * (k / nSub));
           renderPlateDirect(workCtx, ts);
@@ -1213,7 +1804,7 @@
 
       if (!NO_GRAIN) {
         stageCtx.save();
-        stageCtx.globalAlpha = 0.016;
+        stageCtx.globalAlpha = 0.011;
         const pat = stageCtx.createPattern(grainCanvas, 'repeat');
         stageCtx.fillStyle = pat;
         stageCtx.fillRect(0, 0, W, H);
@@ -1228,7 +1819,9 @@
 
     if (params.get('render') === '1') {
       document.body.classList.add('is-render');
-      window.renderAt(parseFloat(params.get('t') || '0'));
+      window.__PROMO_READY__.then(() => {
+        window.renderAt(parseFloat(params.get('t') || '0'));
+      });
       return;
     }
 
@@ -1239,10 +1832,16 @@
     const scrub = document.getElementById('scrub');
     const readout = document.getElementById('time-readout');
 
+    function actLabelFor(t) {
+      if (t < 4.5) return 'ACT 1';
+      if (t < 11.5) return 'ACT 2';
+      if (t < 17.5) return 'ACT 3';
+      return 'ACT 4';
+    }
+
     function updateUi() {
       scrub.value = curT.toFixed(2);
-      const bar = Math.floor(curT / BAR);
-      readout.textContent = `${curT.toFixed(2)}s / ${DURATION.toFixed(2)}s · BAR ${bar}`;
+      readout.textContent = `${curT.toFixed(2)}s / ${DURATION.toFixed(2)}s · ${actLabelFor(curT)}`;
     }
 
     function tick(ts) {
@@ -1276,7 +1875,7 @@
       if (e.key === '[') { curT = (curT - BAR + DURATION) % DURATION; window.renderAt(curT); updateUi(); }
     });
 
-    Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 2000))]).then(() => {
+    window.__PROMO_READY__.then(() => {
       window.renderAt(curT);
       updateUi();
     });

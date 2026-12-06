@@ -42,30 +42,56 @@ A common `regionmask` pattern materializes a full-tensor masked copy for every r
 
 ```python
 # Legacy pattern: creates full (time, lat, lon) copies per region
-mask = countries.mask(ds["AODVISdn"])
-china_ts = ds["AODVISdn"].where(mask == 0).weighted(np.cos(np.deg2rad(ds.lat))).mean(["lat", "lon"])
-india_ts = ds["AODVISdn"].where(mask == 1).weighted(np.cos(np.deg2rad(ds.lat))).mean(["lat", "lon"])
+mask = countries.mask(ds["tas"])
+china_ts = ds["tas"].where(mask == 0).weighted(np.cos(np.deg2rad(ds.lat))).mean(["lat", "lon"])
+india_ts = ds["tas"].where(mask == 1).weighted(np.cos(np.deg2rad(ds.lat))).mean(["lat", "lon"])
 ```
 
 In `regionmaskx`, replace this with fused Rayon-parallel reductions:
 
 ```python
 sub = countries[["China", "India"]]
-ts = sub.regional_mean(ds["AODVISdn"], weights="cos_lat")
+ts = sub.regional_mean(ds["tas"], weights="cos_lat")
 # Also available: regional_sum, regional_count, regional_std, regional_var,
 # regional_min, regional_max, regional_quantile
 ```
 
-When reducing multiple variables or arrays on the same grid, compile the spatial plan once with `compile_reducer`:
+When reducing multiple variables or arrays on the same grid, compile the spatial plan once with `compile_reducer` or request multiple statistics in a single pass with `reduce_multi` / `regional_stats`:
 
 ```python
 plan = sub.compile_reducer(ds, weights="cos_lat")
-mean_aod = plan.mean(ds["AODVISdn"])
-std_aod = plan.std(ds["AODVISdn"], ddof=1)
-p95_aod = plan.quantile(ds["AODVISdn"], 0.95)
+mean_tas = plan.mean(ds["tas"])
+std_tas = plan.std(ds["tas"], ddof=1)
+p95_tas = plan.quantile(ds["tas"], 0.95)
+
+# Single-pass multi-statistic aggregation with valid coverage threshold
+stats_ds = sub.regional_stats(
+    ds["tas"],
+    weights="cos_lat",
+    stats=["mean", "std", "count", ("quantile", 0.9)],
+    min_valid_frac=0.5,
+)
 ```
 
 For `xarray.Dataset` inputs, `sub.regional_mean(ds, weights="cos_lat")` automatically groups variables sharing identical spatial coordinates and compiles **one** `ReductionPlan` per grid group.
+
+### Replacing `ds.groupby(mask_2D)` with `regions.groupby(...)`
+
+Calling `ds.groupby(regions.mask(ds))` forces xarray to fall back to dense integer indexing across unmasked `-1` sentinel cells (`int16` default fill value, which eliminates `float64` NaN allocations during masking) and executes one separate Python reduction per group. Prefer `regions.groupby(...)` instead:
+
+```python
+gb = sub.groupby(ds["tas"], weights="cos_lat", min_valid_frac=0.5)
+mean_ts = gb.mean()
+p90_ts = gb.quantile(0.9)
+summary = gb.agg(["mean", "std", "min", "max", "count"])
+```
+
+If you specifically need raw xarray `ds.groupby(mask_2D)` semantics (for example custom Python UDFs), filter out the `int16` `-1` unmasked sentinel explicitly before aggregating:
+
+```python
+mask_2d = regions.mask(ds["tas"])  # int16 with fill_value=-1 for unmasked cells
+grouped = ds["tas"].where(mask_2d != -1).groupby(mask_2d)
+```
 
 ## 4. Lazy Dask Streaming
 

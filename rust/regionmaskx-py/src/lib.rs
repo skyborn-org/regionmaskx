@@ -22,8 +22,8 @@ use rayon::prelude::*;
 use regionmaskx_core::{
     geometry::infer_curvilinear_bounds,
     healpix::{healpix_centers as core_healpix_centers, npix as core_healpix_npix},
-    AreaMode, CoreError, EdgeRule, MaskOptions, PreparedRegions, ReductionKind, ReductionPlan,
-    RegionArena, SparseMask3D,
+    validate_min_valid_frac, AreaMode, CoreError, EdgeRule, MaskOptions, PreparedRegions,
+    ReductionKind, ReductionPlan, RegionArena, SparseMask3D,
 };
 use regionmaskx_defc::{
     compile_dataset, EncodedDataset, EncodedRegistryBundle, DEFAULT_QUANT_SCALE,
@@ -37,9 +37,11 @@ use crate::ingest::{
     MetadataColumns,
 };
 use crate::reduce::{
-    compute_leading_offsets, rectilinear_spatial_offsets, reduce_plan_partial_mean_strided,
-    reduce_plan_strided, reduce_rectilinear_f32_slice, reduce_rectilinear_f64_slice,
-    reduce_with_sparse_slice, unstructured_spatial_offsets, PySampleFloat, SendConstPtr,
+    compute_leading_offsets, rectilinear_spatial_offsets, reduce_plan_multi_strided,
+    reduce_plan_partial_mean_strided, reduce_plan_strided, reduce_rectilinear_f32_slice,
+    reduce_rectilinear_f32_slice_mvf, reduce_rectilinear_f64_slice,
+    reduce_rectilinear_f64_slice_mvf, reduce_with_sparse_slice, unstructured_spatial_offsets,
+    PySampleFloat, SendConstPtr,
 };
 
 /// Returns `(lons, lats)` coordinate vectors grouped by polygon part and ring.
@@ -105,7 +107,8 @@ fn parse_edge_rule(s: &str) -> PyResult<EdgeRule> {
 }
 
 fn parse_reduction_kind(s: &str, ddof: u8, q: Option<f64>) -> PyResult<ReductionKind> {
-    let kind = match s.to_ascii_lowercase().as_str() {
+    let low = s.trim().to_ascii_lowercase();
+    let kind = match low.as_str() {
         "mean" => ReductionKind::Mean,
         "sum" => ReductionKind::Sum,
         "count" => ReductionKind::Count,
@@ -113,6 +116,7 @@ fn parse_reduction_kind(s: &str, ddof: u8, q: Option<f64>) -> PyResult<Reduction
         "var" => ReductionKind::Var { ddof },
         "min" => ReductionKind::Min,
         "max" => ReductionKind::Max,
+        "median" => ReductionKind::Quantile { q: 0.5 },
         "quantile" => {
             let qv = q.ok_or_else(|| {
                 PyValueError::new_err("parameter 'q' is required when kind='quantile'")
@@ -120,9 +124,41 @@ fn parse_reduction_kind(s: &str, ddof: u8, q: Option<f64>) -> PyResult<Reduction
             ReductionKind::Quantile { q: qv }
         }
         _ => {
-            return Err(PyValueError::new_err(format!(
-                "invalid reduction kind '{s}'; expected 'mean', 'sum', 'count', 'std', 'var', 'min', 'max', or 'quantile'"
-            )));
+            if let Some(rest) = low.strip_prefix("std:") {
+                let d: u8 = rest.parse().map_err(|_| {
+                    PyValueError::new_err(format!("invalid ddof in stat specifier '{s}'"))
+                })?;
+                ReductionKind::Std { ddof: d }
+            } else if let Some(rest) = low.strip_prefix("var:") {
+                let d: u8 = rest.parse().map_err(|_| {
+                    PyValueError::new_err(format!("invalid ddof in stat specifier '{s}'"))
+                })?;
+                ReductionKind::Var { ddof: d }
+            } else if let Some(rest) = low.strip_prefix("quantile:") {
+                let qv: f64 = rest.parse().map_err(|_| {
+                    PyValueError::new_err(format!("invalid quantile in stat specifier '{s}'"))
+                })?;
+                ReductionKind::Quantile { q: qv }
+            } else if let Some(rest) = low.strip_prefix('q') {
+                let raw: f64 = rest.parse().map_err(|_| {
+                    PyValueError::new_err(format!("invalid reduction kind '{s}'"))
+                })?;
+                let qv = if raw > 1.0 && raw <= 100.0 {
+                    raw / 100.0
+                } else {
+                    raw
+                };
+                ReductionKind::Quantile { q: qv }
+            } else if let Some(rest) = low.strip_prefix('p') {
+                let raw: f64 = rest.parse().map_err(|_| {
+                    PyValueError::new_err(format!("invalid reduction kind '{s}'"))
+                })?;
+                ReductionKind::Quantile { q: raw / 100.0 }
+            } else {
+                return Err(PyValueError::new_err(format!(
+                    "invalid reduction kind '{s}'; expected 'mean', 'sum', 'count', 'std', 'var', 'min', 'max', 'median', or 'quantile'"
+                )));
+            }
         }
     };
     kind.validate().map_err(core_err_to_py)?;
@@ -764,7 +800,14 @@ impl PyReductionPlan {
         PyArray1::from_slice(py, &self.inner.weights)
     }
 
-    #[pyo3(signature = (data, kind="mean", ddof=0, q=None, parallel=true))]
+    #[getter]
+    fn region_total_weights<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        let totals = self.inner.region_total_weights();
+        PyArray1::from_vec(py, totals)
+    }
+
+    #[pyo3(signature = (data, kind="mean", ddof=0, q=None, min_valid_frac=None, parallel=true))]
+    #[allow(clippy::too_many_arguments)]
     fn reduce<'py>(
         &self,
         py: Python<'py>,
@@ -772,9 +815,11 @@ impl PyReductionPlan {
         kind: &str,
         ddof: u8,
         q: Option<f64>,
+        min_valid_frac: Option<f64>,
         parallel: bool,
     ) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
         let rkind = parse_reduction_kind(kind, ddof, q)?;
+        let mvf = validate_min_valid_frac(min_valid_frac).map_err(core_err_to_py)?;
         if let Ok(arr) = data.extract::<PyReadonlyArrayDyn<'_, f64>>() {
             return dispatch_plan_reduce(
                 py,
@@ -782,6 +827,7 @@ impl PyReductionPlan {
                 &self.grid_shape,
                 &arr,
                 Some(rkind),
+                mvf,
                 parallel,
             );
         }
@@ -792,6 +838,54 @@ impl PyReductionPlan {
                 &self.grid_shape,
                 &arr,
                 Some(rkind),
+                mvf,
+                parallel,
+            );
+        }
+        Err(PyValueError::new_err(
+            "data must be a float32 or float64 NumPy array",
+        ))
+    }
+
+    #[pyo3(signature = (data, kinds, ddof=0, min_valid_frac=None, parallel=true))]
+    fn reduce_multi<'py>(
+        &self,
+        py: Python<'py>,
+        data: &Bound<'py, PyAny>,
+        kinds: Vec<String>,
+        ddof: u8,
+        min_valid_frac: Option<f64>,
+        parallel: bool,
+    ) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
+        if kinds.is_empty() {
+            return Err(PyValueError::new_err(
+                "kinds must contain at least one statistic name",
+            ));
+        }
+        let mut rkinds = Vec::with_capacity(kinds.len());
+        for k in &kinds {
+            rkinds.push(parse_reduction_kind(k, ddof, None)?);
+        }
+        let mvf = validate_min_valid_frac(min_valid_frac).map_err(core_err_to_py)?;
+        if let Ok(arr) = data.extract::<PyReadonlyArrayDyn<'_, f64>>() {
+            return dispatch_plan_reduce_multi(
+                py,
+                &self.inner,
+                &self.grid_shape,
+                &arr,
+                &rkinds,
+                mvf,
+                parallel,
+            );
+        }
+        if let Ok(arr) = data.extract::<PyReadonlyArrayDyn<'_, f32>>() {
+            return dispatch_plan_reduce_multi(
+                py,
+                &self.inner,
+                &self.grid_shape,
+                &arr,
+                &rkinds,
+                mvf,
                 parallel,
             );
         }
@@ -808,10 +902,26 @@ impl PyReductionPlan {
         parallel: bool,
     ) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
         if let Ok(arr) = data.extract::<PyReadonlyArrayDyn<'_, f64>>() {
-            return dispatch_plan_reduce(py, &self.inner, &self.grid_shape, &arr, None, parallel);
+            return dispatch_plan_reduce(
+                py,
+                &self.inner,
+                &self.grid_shape,
+                &arr,
+                None,
+                None,
+                parallel,
+            );
         }
         if let Ok(arr) = data.extract::<PyReadonlyArrayDyn<'_, f32>>() {
-            return dispatch_plan_reduce(py, &self.inner, &self.grid_shape, &arr, None, parallel);
+            return dispatch_plan_reduce(
+                py,
+                &self.inner,
+                &self.grid_shape,
+                &arr,
+                None,
+                None,
+                parallel,
+            );
         }
         Err(PyValueError::new_err(
             "data must be a float32 or float64 NumPy array",
@@ -881,6 +991,7 @@ fn dispatch_plan_reduce<'py, T: PySampleFloat + numpy::Element>(
     grid_shape: &[usize],
     arr: &PyReadonlyArrayDyn<'py, T>,
     rkind: Option<ReductionKind>,
+    min_valid_frac: Option<f64>,
     parallel: bool,
 ) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
     let shape = arr.shape().to_vec();
@@ -906,7 +1017,7 @@ fn dispatch_plan_reduce<'py, T: PySampleFloat + numpy::Element>(
     if let Some(slice) = c_contiguous_slice(arr) {
         let pl = Arc::clone(plan);
         let out_vec = maybe_detach(py, total_elems, move || match rkind {
-            Some(k) => T::reduce_plan(&pl, slice, leading_len, k, parallel),
+            Some(k) => T::reduce_plan(&pl, slice, leading_len, k, min_valid_frac, parallel),
             None => T::reduce_plan_partial_mean(&pl, slice, leading_len, parallel),
         })
         .map_err(core_err_to_py)?;
@@ -933,6 +1044,7 @@ fn dispatch_plan_reduce<'py, T: PySampleFloat + numpy::Element>(
                 &leading_offsets,
                 &spatial_offsets,
                 k,
+                min_valid_frac,
                 parallel,
             )
         },
@@ -945,6 +1057,71 @@ fn dispatch_plan_reduce<'py, T: PySampleFloat + numpy::Element>(
                 parallel,
             )
         },
+    });
+    PyArray1::from_vec(py, out_vec).reshape(out_shape)
+}
+
+fn dispatch_plan_reduce_multi<'py, T: PySampleFloat + numpy::Element>(
+    py: Python<'py>,
+    plan: &Arc<ReductionPlan>,
+    grid_shape: &[usize],
+    arr: &PyReadonlyArrayDyn<'py, T>,
+    rkinds: &[ReductionKind],
+    min_valid_frac: Option<f64>,
+    parallel: bool,
+) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
+    let shape = arr.shape().to_vec();
+    let sdim = grid_shape.len();
+    if shape.len() < sdim || &shape[shape.len() - sdim..] != grid_shape {
+        return Err(PyValueError::new_err(format!(
+            "data shape {shape:?} must end with {grid_shape:?}"
+        )));
+    }
+    let leading_shape = &shape[..shape.len() - sdim];
+    let leading_len: usize = if leading_shape.is_empty() {
+        1
+    } else {
+        leading_shape.iter().product()
+    };
+    let mut out_shape = Vec::with_capacity(1 + leading_shape.len() + 1);
+    out_shape.push(rkinds.len());
+    out_shape.extend_from_slice(leading_shape);
+    out_shape.push(plan.n_regions);
+    let total_elems = arr.len();
+
+    if let Some(slice) = c_contiguous_slice(arr) {
+        let pl = Arc::clone(plan);
+        let kinds_owned = rkinds.to_vec();
+        let out_vec = maybe_detach(py, total_elems, move || {
+            T::reduce_plan_multi(&pl, slice, leading_len, &kinds_owned, min_valid_frac, parallel)
+        })
+        .map_err(core_err_to_py)?;
+        return PyArray1::from_vec(py, out_vec).reshape(out_shape);
+    }
+
+    let view = arr.as_array();
+    let strides = view.strides();
+    let ndim = shape.len();
+    let leading_offsets = compute_leading_offsets(leading_shape, &strides[..ndim - sdim]);
+    let spatial_offsets = if sdim == 2 {
+        rectilinear_spatial_offsets(plan, grid_shape[1], strides[ndim - 2], strides[ndim - 1])
+    } else {
+        unstructured_spatial_offsets(plan, strides[ndim - 1])
+    };
+    let base_ptr = SendConstPtr(view.as_ptr());
+    let pl = Arc::clone(plan);
+    let kinds_owned = rkinds.to_vec();
+
+    let out_vec = maybe_detach(py, total_elems, move || unsafe {
+        reduce_plan_multi_strided(
+            &pl,
+            base_ptr,
+            &leading_offsets,
+            &spatial_offsets,
+            &kinds_owned,
+            min_valid_frac,
+            parallel,
+        )
     });
     PyArray1::from_vec(py, out_vec).reshape(out_shape)
 }
@@ -1139,6 +1316,7 @@ fn dispatch_sparse_reduce<'py, T: PySampleFloat + numpy::Element>(
                 &leading_offsets,
                 &spatial_offsets,
                 rkind,
+                None,
                 parallel,
             )
         })
@@ -2060,14 +2238,30 @@ impl PyPreparedRegions {
         let (n_lat, n_lon) = shape;
         let work = self.inner.len().max(1) * n_lat * n_lon;
         let prep = Arc::clone(&self.inner);
-
-        let (active_indices, packed) = maybe_detach(py, work, move || {
-            prep.mask_curvilinear_3d_frac_active(&lb, &pb, shape, opts)
+        let active_indices = maybe_detach(py, work, || {
+            prep.active_curvilinear_frac_regions(&lb, &pb, shape, opts)
         })
         .map_err(core_err_to_py)?;
         let n_active = active_indices.len();
-        let arr = PyArray1::from_vec(py, packed).reshape([n_active, n_lat, n_lon])?;
-        Ok((active_indices, arr))
+        let total = n_active * n_lat * n_lon;
+        let out = unsafe { PyArray3::<f32>::new(py, [n_active, n_lat, n_lon], false) };
+        if total > 0 {
+            let dst_ptr = SendMutPtr(out.data());
+            let active_slice = active_indices.as_slice();
+            maybe_detach(py, total, move || {
+                let dst = unsafe { dst_ptr.as_mut_slice(total) };
+                prep.mask_curvilinear_3d_frac_subset_into(
+                    &lb,
+                    &pb,
+                    shape,
+                    opts,
+                    active_slice,
+                    dst,
+                )
+            })
+            .map_err(core_err_to_py)?;
+        }
+        Ok((active_indices, out))
     }
 
     #[pyo3(signature = (lon=None, lat=None, lon_b=None, lat_b=None, area_mode="spherical", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true))]
@@ -2096,14 +2290,30 @@ impl PyPreparedRegions {
         let (n_lat, n_lon) = shape;
         let work = self.inner.len().max(1) * n_lat * n_lon;
         let prep = Arc::clone(&self.inner);
-
-        let (active_indices, packed) = maybe_detach(py, work, move || {
-            prep.mask_curvilinear_3d_frac_f64_active(&lb, &pb, shape, opts)
+        let active_indices = maybe_detach(py, work, || {
+            prep.active_curvilinear_frac_f64_regions(&lb, &pb, shape, opts)
         })
         .map_err(core_err_to_py)?;
         let n_active = active_indices.len();
-        let arr = PyArray1::from_vec(py, packed).reshape([n_active, n_lat, n_lon])?;
-        Ok((active_indices, arr))
+        let total = n_active * n_lat * n_lon;
+        let out = unsafe { PyArray3::<f64>::new(py, [n_active, n_lat, n_lon], false) };
+        if total > 0 {
+            let dst_ptr = SendMutPtr(out.data());
+            let active_slice = active_indices.as_slice();
+            maybe_detach(py, total, move || {
+                let dst = unsafe { dst_ptr.as_mut_slice(total) };
+                prep.mask_curvilinear_3d_frac_f64_subset_into(
+                    &lb,
+                    &pb,
+                    shape,
+                    opts,
+                    active_slice,
+                    dst,
+                )
+            })
+            .map_err(core_err_to_py)?;
+        }
+        Ok((active_indices, out))
     }
 
     // -----------------------------------------------------------------------
@@ -2539,10 +2749,14 @@ impl PyPreparedRegions {
             match min_frac {
                 Some(mf) => {
                     let (lb, pb) = infer_curvilinear_bounds(lon_slice, lat_slice, (n_lat, n_lon))?;
-                    let packed =
-                        prep.mask_curvilinear_3d_bool_min_frac(&lb, &pb, (n_lat, n_lon), mf, opts)?;
-                    dst.copy_from_slice(&packed);
-                    Ok(())
+                    prep.mask_curvilinear_3d_bool_min_frac_into(
+                        &lb,
+                        &pb,
+                        (n_lat, n_lon),
+                        mf,
+                        opts,
+                        dst,
+                    )
                 }
                 None => prep.mask_curvilinear_3d_bool_into(
                     lon_slice,
@@ -2659,35 +2873,64 @@ impl PyPreparedRegions {
         };
         let n_cells = n_lat * n_lon;
         let n_reg = self.inner.len();
+        let work = n_reg.max(1) * n_cells;
         let prep = Arc::clone(&self.inner);
 
-        let (active_indices, packed) =
-            maybe_detach(py, n_reg.max(1) * n_cells, move || match min_frac {
+        let (bounds_opt, active_indices) = maybe_detach(py, work, || -> Result<_, CoreError> {
+            match min_frac {
                 Some(mf) => {
                     let (lb, pb) = infer_curvilinear_bounds(lon_slice, lat_slice, (n_lat, n_lon))?;
-                    prep.mask_curvilinear_3d_bool_min_frac_active(
+                    let active = prep.active_curvilinear_min_frac_regions(
                         &lb,
                         &pb,
                         (n_lat, n_lon),
                         mf,
                         opts,
-                    )
+                    )?;
+                    Ok((Some((lb, pb, mf)), active))
                 }
                 None => {
-                    prep.mask_curvilinear_3d_bool_active(lon_slice, lat_slice, (n_lat, n_lon), opts)
+                    let active = prep.active_curvilinear_bool_regions(
+                        lon_slice,
+                        lat_slice,
+                        (n_lat, n_lon),
+                        opts,
+                    )?;
+                    Ok((None, active))
                 }
-            })
-            .map_err(core_err_to_py)?;
+            }
+        })
+        .map_err(core_err_to_py)?;
 
         let n_active = active_indices.len();
         let total = n_active * n_cells;
         let out = unsafe { PyArray3::<bool>::new(py, [n_active, n_lat, n_lon], false) };
         if total > 0 {
             let dst_ptr = SendMutPtr(out.data() as *mut u8);
+            let active_slice = active_indices.as_slice();
             maybe_detach(py, total, move || {
                 let dst = unsafe { dst_ptr.as_mut_slice(total) };
-                dst.copy_from_slice(&packed);
-            });
+                match bounds_opt {
+                    Some((lb, pb, mf)) => prep.mask_curvilinear_3d_bool_min_frac_subset_into(
+                        &lb,
+                        &pb,
+                        (n_lat, n_lon),
+                        mf,
+                        opts,
+                        active_slice,
+                        dst,
+                    ),
+                    None => prep.mask_curvilinear_3d_bool_subset_into(
+                        lon_slice,
+                        lat_slice,
+                        (n_lat, n_lon),
+                        opts,
+                        active_slice,
+                        dst,
+                    ),
+                }
+            })
+            .map_err(core_err_to_py)?;
         }
         Ok((active_indices, out))
     }
@@ -2962,7 +3205,7 @@ impl PyPreparedRegions {
     // Fused regional reductions (`f32` and `f64` without Python-side casting)
     // -----------------------------------------------------------------------
 
-    #[pyo3(signature = (data, lon, lat, weights=None, kind="mean", fractional=false, area_mode="spherical", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, ddof=0, q=None, parallel=true))]
+    #[pyo3(signature = (data, lon, lat, weights=None, kind="mean", fractional=false, area_mode="spherical", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, ddof=0, q=None, min_valid_frac=None, parallel=true))]
     #[allow(clippy::too_many_arguments)]
     fn reduce_rectilinear<'py>(
         &self,
@@ -2979,9 +3222,11 @@ impl PyPreparedRegions {
         use_overlap_resolution: bool,
         ddof: u8,
         q: Option<f64>,
+        min_valid_frac: Option<f64>,
         parallel: bool,
     ) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
         let rkind = parse_reduction_kind(kind, ddof, q)?;
+        let mvf = validate_min_valid_frac(min_valid_frac).map_err(core_err_to_py)?;
         let opts = build_mask_options(
             area_mode,
             edge_rule,
@@ -3018,6 +3263,7 @@ impl PyPreparedRegions {
                 w2d.as_deref(),
                 rkind,
                 fractional,
+                mvf,
                 opts,
                 true,
             );
@@ -3033,6 +3279,7 @@ impl PyPreparedRegions {
                 w2d.as_deref(),
                 rkind,
                 fractional,
+                mvf,
                 opts,
                 false,
             );
@@ -3043,7 +3290,7 @@ impl PyPreparedRegions {
         ))
     }
 
-    #[pyo3(signature = (data, lon, lat, weights=None, kind="mean", area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, ddof=0, q=None, parallel=true))]
+    #[pyo3(signature = (data, lon, lat, weights=None, kind="mean", area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, ddof=0, q=None, min_valid_frac=None, parallel=true))]
     #[allow(clippy::too_many_arguments)]
     fn reduce_unstructured<'py>(
         &self,
@@ -3059,9 +3306,11 @@ impl PyPreparedRegions {
         use_overlap_resolution: bool,
         ddof: u8,
         q: Option<f64>,
+        min_valid_frac: Option<f64>,
         parallel: bool,
     ) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
         let rkind = parse_reduction_kind(kind, ddof, q)?;
+        let mvf = validate_min_valid_frac(min_valid_frac).map_err(core_err_to_py)?;
         let opts = build_mask_options(
             area_mode,
             edge_rule,
@@ -3101,6 +3350,7 @@ impl PyPreparedRegions {
                 lat_slice,
                 w1d.as_deref(),
                 rkind,
+                mvf,
                 opts,
             );
         }
@@ -3114,6 +3364,7 @@ impl PyPreparedRegions {
                 lat_slice,
                 w1d.as_deref(),
                 rkind,
+                mvf,
                 opts,
             );
         }
@@ -3123,7 +3374,7 @@ impl PyPreparedRegions {
         ))
     }
 
-    #[pyo3(signature = (data, lon, lat, weights=None, kind="mean", area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, ddof=0, q=None, parallel=true))]
+    #[pyo3(signature = (data, lon, lat, weights=None, kind="mean", area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, ddof=0, q=None, min_valid_frac=None, parallel=true))]
     #[allow(clippy::too_many_arguments)]
     fn reduce_curvilinear<'py>(
         &self,
@@ -3139,6 +3390,7 @@ impl PyPreparedRegions {
         use_overlap_resolution: bool,
         ddof: u8,
         q: Option<f64>,
+        min_valid_frac: Option<f64>,
         parallel: bool,
     ) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
         let shape = lon.shape();
@@ -3151,6 +3403,7 @@ impl PyPreparedRegions {
         }
         let (n_lat, n_lon) = (shape[0], shape[1]);
         let rkind = parse_reduction_kind(kind, ddof, q)?;
+        let mvf = validate_min_valid_frac(min_valid_frac).map_err(core_err_to_py)?;
         let opts = build_mask_options(
             area_mode,
             edge_rule,
@@ -3185,6 +3438,7 @@ impl PyPreparedRegions {
                 (n_lat, n_lon),
                 w2d.as_deref(),
                 rkind,
+                mvf,
                 opts,
             );
         }
@@ -3199,6 +3453,7 @@ impl PyPreparedRegions {
                 (n_lat, n_lon),
                 w2d.as_deref(),
                 rkind,
+                mvf,
                 opts,
             );
         }
@@ -3491,7 +3746,7 @@ impl PyPreparedRegions {
         })
     }
 
-    #[pyo3(signature = (data, nside, nest=true, cell_ids=None, weights=None, kind="mean", edge_rule="regionmask", use_overlap_resolution=true, ddof=0, q=None, parallel=true))]
+    #[pyo3(signature = (data, nside, nest=true, cell_ids=None, weights=None, kind="mean", edge_rule="regionmask", use_overlap_resolution=true, ddof=0, q=None, min_valid_frac=None, parallel=true))]
     #[allow(clippy::too_many_arguments)]
     fn reduce_healpix<'py>(
         &self,
@@ -3506,9 +3761,11 @@ impl PyPreparedRegions {
         use_overlap_resolution: bool,
         ddof: u8,
         q: Option<f64>,
+        min_valid_frac: Option<f64>,
         parallel: bool,
     ) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
         let rkind = parse_reduction_kind(kind, ddof, q)?;
+        let mvf = validate_min_valid_frac(min_valid_frac).map_err(core_err_to_py)?;
         let opts = build_mask_options("planar", edge_rule, true, use_overlap_resolution, parallel)?;
         let ids_vec = extract_healpix_cell_ids(cell_ids)?;
         let n_cells = healpix_n_cells(nside, ids_vec.as_deref())?;
@@ -3529,10 +3786,10 @@ impl PyPreparedRegions {
         );
         let grid_shape = [n_cells];
         if let Ok(arr) = data.extract::<PyReadonlyArrayDyn<'_, f64>>() {
-            return dispatch_plan_reduce(py, &plan, &grid_shape, &arr, Some(rkind), parallel);
+            return dispatch_plan_reduce(py, &plan, &grid_shape, &arr, Some(rkind), mvf, parallel);
         }
         if let Ok(arr) = data.extract::<PyReadonlyArrayDyn<'_, f32>>() {
-            return dispatch_plan_reduce(py, &plan, &grid_shape, &arr, Some(rkind), parallel);
+            return dispatch_plan_reduce(py, &plan, &grid_shape, &arr, Some(rkind), mvf, parallel);
         }
         Err(PyValueError::new_err(
             "data must be a float32 or float64 NumPy array",
@@ -3550,6 +3807,7 @@ fn dispatch_rectilinear_reduce<'py, T: PySampleFloat + numpy::Element>(
     w2d: Option<&[f64]>,
     rkind: ReductionKind,
     fractional: bool,
+    min_valid_frac: Option<f64>,
     opts: MaskOptions,
     is_f64: bool,
 ) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
@@ -3580,40 +3838,70 @@ fn dispatch_rectilinear_reduce<'py, T: PySampleFloat + numpy::Element>(
                 let s64 = unsafe {
                     std::slice::from_raw_parts(slice.as_ptr() as *const f64, slice.len())
                 };
-                reduce_rectilinear_f64_slice(
-                    &prep_c,
-                    s64,
-                    leading_len,
-                    lon_slice,
-                    lat_slice,
-                    w2d,
-                    rkind,
-                    fractional,
-                    opts,
-                )
+                if min_valid_frac.is_some() {
+                    reduce_rectilinear_f64_slice_mvf(
+                        &prep_c,
+                        s64,
+                        leading_len,
+                        lon_slice,
+                        lat_slice,
+                        w2d,
+                        rkind,
+                        fractional,
+                        min_valid_frac,
+                        opts,
+                    )
+                } else {
+                    reduce_rectilinear_f64_slice(
+                        &prep_c,
+                        s64,
+                        leading_len,
+                        lon_slice,
+                        lat_slice,
+                        w2d,
+                        rkind,
+                        fractional,
+                        opts,
+                    )
+                }
             } else {
                 // SAFETY: `is_f64` is false iff `T == f32`.
                 let s32 = unsafe {
                     std::slice::from_raw_parts(slice.as_ptr() as *const f32, slice.len())
                 };
-                reduce_rectilinear_f32_slice(
-                    &prep_c,
-                    s32,
-                    leading_len,
-                    lon_slice,
-                    lat_slice,
-                    w2d,
-                    rkind,
-                    fractional,
-                    opts,
-                )
+                if min_valid_frac.is_some() {
+                    reduce_rectilinear_f32_slice_mvf(
+                        &prep_c,
+                        s32,
+                        leading_len,
+                        lon_slice,
+                        lat_slice,
+                        w2d,
+                        rkind,
+                        fractional,
+                        min_valid_frac,
+                        opts,
+                    )
+                } else {
+                    reduce_rectilinear_f32_slice(
+                        &prep_c,
+                        s32,
+                        leading_len,
+                        lon_slice,
+                        lat_slice,
+                        w2d,
+                        rkind,
+                        fractional,
+                        opts,
+                    )
+                }
             }
         })
         .map_err(PyValueError::new_err)?;
         return PyArray1::from_vec(py, out_vec).reshape(out_shape);
     }
 
-    // Zero-copy parallel strided gather for transposed/sliced arrays (e.g. MODIS (T, Lon, Lat)).
+    // Zero-copy parallel strided gather for transposed/sliced arrays `(T, Lon, Lat)`.
     let view = arr.as_array();
     let strides = view.strides();
     let ndim = shape.len();
@@ -3635,6 +3923,7 @@ fn dispatch_rectilinear_reduce<'py, T: PySampleFloat + numpy::Element>(
                 &leading_offsets,
                 &spatial_offsets,
                 rkind,
+                min_valid_frac,
                 opts.parallel,
             )
         })
@@ -3652,6 +3941,7 @@ fn dispatch_unstructured_reduce<'py, T: PySampleFloat + numpy::Element>(
     lat_slice: &[f64],
     w1d: Option<&[f64]>,
     rkind: ReductionKind,
+    min_valid_frac: Option<f64>,
     opts: MaskOptions,
 ) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
     let n_cells = lon_slice.len();
@@ -3681,7 +3971,7 @@ fn dispatch_unstructured_reduce<'py, T: PySampleFloat + numpy::Element>(
                 let plan = prep_c
                     .build_unstructured_reduction_plan(lon_slice, lat_slice, w1d, false, opts)
                     .map_err(|e| e.to_string())?;
-                T::reduce_plan(&plan, slice, leading_len, rkind, opts.parallel)
+                T::reduce_plan(&plan, slice, leading_len, rkind, min_valid_frac, opts.parallel)
                     .map_err(|e| e.to_string())
             },
         )
@@ -3712,6 +4002,7 @@ fn dispatch_unstructured_reduce<'py, T: PySampleFloat + numpy::Element>(
                     &leading_offsets,
                     &spatial_offsets,
                     rkind,
+                    min_valid_frac,
                     opts.parallel,
                 )
             })
@@ -3731,6 +4022,7 @@ fn dispatch_curvilinear_reduce<'py, T: PySampleFloat + numpy::Element>(
     grid_shape: (usize, usize),
     w2d: Option<&[f64]>,
     rkind: ReductionKind,
+    min_valid_frac: Option<f64>,
     opts: MaskOptions,
 ) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
     let (n_lat, n_lon) = grid_shape;
@@ -3768,7 +4060,7 @@ fn dispatch_curvilinear_reduce<'py, T: PySampleFloat + numpy::Element>(
                         opts,
                     )
                     .map_err(|e| e.to_string())?;
-                T::reduce_plan(&plan, slice, leading_len, rkind, opts.parallel)
+                T::reduce_plan(&plan, slice, leading_len, rkind, min_valid_frac, opts.parallel)
                     .map_err(|e| e.to_string())
             },
         )
@@ -3807,6 +4099,7 @@ fn dispatch_curvilinear_reduce<'py, T: PySampleFloat + numpy::Element>(
                     &leading_offsets,
                     &spatial_offsets,
                     rkind,
+                    min_valid_frac,
                     opts.parallel,
                 )
             })

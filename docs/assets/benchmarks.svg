@@ -11,7 +11,7 @@
 
   <!-- ==================== LEFT: Speedup vs regionmask 0.13.0 (log scale) ==================== -->
   <text x="28" y="34" font-family="'Archivo', 'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="700" letter-spacing="-0.01em" fill="#101014">Speedup vs regionmask 0.13.0</text>
-  <rect x="336" y="25" width="8" height="8" fill="#0d9488"/>
+  <rect x="336" y="25" width="8" height="8" fill="#036ba0"/>
   <text x="348" y="33" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#101014" fill-opacity="0.62">regionmaskx</text>
 
   <!-- Gridlines (log10 scale: 1x at x=28, 10x at x=106, 100x at x=184, 1000x at x=262, 3000x at x=299) -->
@@ -20,20 +20,20 @@
   <line x1="184" y1="52" x2="184" y2="282" stroke="#101014" stroke-opacity="0.08" stroke-width="1" stroke-dasharray="2 3"/>
   <line x1="262" y1="52" x2="262" y2="282" stroke="#101014" stroke-opacity="0.08" stroke-width="1" stroke-dasharray="2 3"/>
 
-  <!-- Row 1: CESM2LE AR6 mean (2,070x) -->
-  <text x="28" y="65" font-family="'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#101014">CESM2LE AR6 mean (58)</text>
+  <!-- Row 1: Ensemble AR6 mean (2,070x) -->
+  <text x="28" y="65" font-family="'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#101014">Ensemble AR6 mean (58)</text>
   <text x="424" y="65" text-anchor="end" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#101014" fill-opacity="0.56">11.1 ms vs 22.9 s</text>
-  <rect x="28" y="71" width="258.6" height="10" fill="#0d9488"/>
-  <text x="294" y="80" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#0d9488">2,070×</text>
+  <rect x="28" y="71" width="258.6" height="10" fill="#036ba0"/>
+  <text x="294" y="80" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#036ba0">2,070×</text>
 
-  <!-- Row 2: CESM2LE AR6 std (1,990x) -->
-  <text x="28" y="103" font-family="'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#101014">CESM2LE AR6 std (ddof=1)</text>
+  <!-- Row 2: Ensemble AR6 std (1,990x) -->
+  <text x="28" y="103" font-family="'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#101014">Ensemble AR6 std (ddof=1)</text>
   <text x="424" y="103" text-anchor="end" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#101014" fill-opacity="0.56">23.6 ms vs 47.0 s</text>
-  <rect x="28" y="109" width="257.3" height="10" fill="#0d9488"/>
-  <text x="293" y="118" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#0d9488">1,990×</text>
+  <rect x="28" y="109" width="257.3" height="10" fill="#036ba0"/>
+  <text x="293" y="118" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#036ba0">1,990×</text>
 
-  <!-- Row 3: CESM2LE AR6 quantile (269x) -->
-  <text x="28" y="141" font-family="'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#101014">CESM2LE AR6 quantile (q=0.9)</text>
+  <!-- Row 3: Ensemble AR6 quantile (269x) -->
+  <text x="28" y="141" font-family="'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#101014">Ensemble AR6 quantile (q=0.9)</text>
   <text x="424" y="141" text-anchor="end" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#101014" fill-opacity="0.56">84.1 ms vs 22.6 s</text>
   <rect x="28" y="147" width="189.5" height="10" fill="#0d4f8b"/>
   <text x="225" y="156" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#0d4f8b">269×</text>
@@ -44,8 +44,8 @@
   <rect x="28" y="185" width="186.3" height="10" fill="#0d4f8b"/>
   <text x="222" y="194" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#0d4f8b">245×</text>
 
-  <!-- Row 5: MODIS strided (163x) -->
-  <text x="28" y="217" font-family="'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#101014">0.1° MODIS strided (lon, lat)</text>
+  <!-- Row 5: Transposed strided (163x) -->
+  <text x="28" y="217" font-family="'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#101014">0.1° transposed (lon, lat)</text>
   <text x="424" y="217" text-anchor="end" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#101014" fill-opacity="0.56">29.0 ms vs 4.71 s</text>
   <rect x="28" y="223" width="172.5" height="10" fill="#0d4f8b"/>
   <text x="208" y="232" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#0d4f8b">163×</text>
@@ -66,7 +66,7 @@
   <text x="478" y="34" font-family="'Archivo', 'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="700" letter-spacing="-0.01em" fill="#101014">Peak Subprocess RSS (GiB)</text>
 
   <!-- Right legend -->
-  <rect x="720" y="25" width="8" height="8" fill="#0d9488"/>
+  <rect x="720" y="25" width="8" height="8" fill="#036ba0"/>
   <text x="732" y="33" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#101014" fill-opacity="0.62">regionmaskx</text>
   <rect x="810" y="25" width="8" height="8" fill="#b8b6b0"/>
   <text x="822" y="33" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#101014" fill-opacity="0.62">regionmask</text>
@@ -77,27 +77,27 @@
   <line x1="678" y1="52" x2="678" y2="216" stroke="#101014" stroke-opacity="0.08" stroke-width="1" stroke-dasharray="2 3"/>
   <line x1="778" y1="52" x2="778" y2="216" stroke="#101014" stroke-opacity="0.08" stroke-width="1" stroke-dasharray="2 3"/>
 
-  <!-- RSS Row 1: CESM2LE AR6 mean (630 MiB vs 17.15 GiB = 27.2x) -->
-  <text x="478" y="65" font-family="'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#101014">CESM2LE AR6 mean</text>
-  <text x="872" y="65" text-anchor="end" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#0d9488">27.2× less</text>
-  <rect x="478" y="72" width="10.3" height="10" fill="#0d9488"/>
-  <text x="495" y="81" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#0d9488">630 MiB</text>
+  <!-- RSS Row 1: Ensemble AR6 mean (630 MiB vs 17.15 GiB = 27.2x) -->
+  <text x="478" y="65" font-family="'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#101014">Ensemble AR6 mean</text>
+  <text x="872" y="65" text-anchor="end" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#036ba0">27.2× less</text>
+  <rect x="478" y="72" width="10.3" height="10" fill="#036ba0"/>
+  <text x="495" y="81" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#036ba0">630 MiB</text>
   <rect x="478" y="86" width="279.2" height="10" fill="#b8b6b0"/>
   <text x="764" y="95" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#101014" fill-opacity="0.58">16.8 GiB</text>
 
   <!-- RSS Row 2: 0.25 deg AR6 frac (576 MiB vs 13.27 GiB = 23.0x) -->
   <text x="478" y="118" font-family="'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#101014">0.25° AR6 analytical frac</text>
-  <text x="872" y="118" text-anchor="end" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#0d9488">23.0× less</text>
-  <rect x="478" y="125" width="9.4" height="10" fill="#0d9488"/>
-  <text x="494" y="134" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#0d9488">576 MiB</text>
+  <text x="872" y="118" text-anchor="end" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#036ba0">23.0× less</text>
+  <rect x="478" y="125" width="9.4" height="10" fill="#036ba0"/>
+  <text x="494" y="134" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#036ba0">576 MiB</text>
   <rect x="478" y="139" width="216.0" height="10" fill="#b8b6b0"/>
   <text x="701" y="148" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#101014" fill-opacity="0.58">13.0 GiB</text>
 
-  <!-- RSS Row 3: MODIS strided (462 MiB vs 2.37 GiB = 5.1x) -->
-  <text x="478" y="171" font-family="'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#101014">0.1° MODIS strided</text>
-  <text x="872" y="171" text-anchor="end" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#0d9488">5.1× less</text>
-  <rect x="478" y="178" width="7.5" height="10" fill="#0d9488"/>
-  <text x="492" y="187" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#0d9488">462 MiB</text>
+  <!-- RSS Row 3: Transposed strided (462 MiB vs 2.37 GiB = 5.1x) -->
+  <text x="478" y="171" font-family="'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#101014">0.1° transposed</text>
+  <text x="872" y="171" text-anchor="end" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#036ba0">5.1× less</text>
+  <rect x="478" y="178" width="7.5" height="10" fill="#036ba0"/>
+  <text x="492" y="187" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#036ba0">462 MiB</text>
   <rect x="478" y="192" width="38.6" height="10" fill="#b8b6b0"/>
   <text x="523" y="201" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#101014" fill-opacity="0.58">2.31 GiB</text>
 
@@ -110,7 +110,7 @@
   <!-- Native HEALPix Callout Box (bottom right) -->
   <rect x="478" y="244" width="394" height="58" fill="#f2f1ee" stroke="#101014" stroke-opacity="0.16" stroke-width="1"/>
   <text x="492" y="264" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" letter-spacing="0.06em" fill="#0d4f8b">NATIVE HEALPIX QUADTREE · ZOOM=10 (NSIDE=1024)</text>
-  <text x="492" y="287" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700" fill="#101014">12.58M cells in <tspan fill="#0d9488">507 ms</tspan> · <tspan fill="#0d4f8b">0 lon/lat alloc</tspan></text>
+  <text x="492" y="287" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700" fill="#101014">12.58M cells in <tspan fill="#036ba0">507 ms</tspan> · <tspan fill="#b45309">0 lon/lat alloc</tspan></text>
 
   <!-- Quiet footer -->
   <text x="450" y="342" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#101014" fill-opacity="0.54">40-core x86_64 Linux · Median of 3 isolated child processes · Ru_maxrss peak RSS · RMXR v2 offline built-in packs</text>

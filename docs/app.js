@@ -37,19 +37,19 @@
 
   var BENCH_MODES = {
     speedup: [
-      { name: 'CESM2LE AR6 mean (58)', val: '2,070×', pct: 100, sub: '11.06 ms vs 22.91 s · (600, 192, 288) f32' },
-      { name: 'CESM2LE AR6 std (ddof=1)', val: '1,990×', pct: 96, sub: '23.61 ms vs 46.98 s · max_abs = 4.97e-14' },
-      { name: 'CESM2LE AR6 quantile (0.9)', val: '269×', pct: 68, sub: '84.07 ms vs 22.65 s · max_abs = 5.68e-14' },
+      { name: 'Ensemble AR6 mean (58)', val: '2,070×', pct: 100, sub: '11.06 ms vs 22.91 s · (600, 192, 288) f32' },
+      { name: 'Ensemble AR6 std (ddof=1)', val: '1,990×', pct: 96, sub: '23.61 ms vs 46.98 s · max_abs = 4.97e-14' },
+      { name: 'Ensemble AR6 quantile (0.9)', val: '269×', pct: 68, sub: '84.07 ms vs 22.65 s · max_abs = 5.68e-14' },
       { name: '0.25° AR6 mask_3D_frac', val: '245×', pct: 64, sub: '0.146 s vs 35.77 s · analytical vs 10×10' },
-      { name: '0.1° MODIS strided (lon, lat)', val: '163×', pct: 55, sub: '28.96 ms vs 4.71 s · zero-copy gather' },
+      { name: '0.1° transposed (lon, lat)', val: '163×', pct: 55, sub: '28.96 ms vs 4.71 s · zero-copy gather' },
       { name: '0.1° countries_50 (242) 2D', val: '56×', pct: 40, sub: '20.4 ms vs 1.15 s · 0 diffs on 6.48M cells' }
     ],
     rss: [
-      { name: 'CESM2LE AR6 mean RSS', val: '27.2× less', pct: 96, sub: '629.8 MiB vs 17,152.4 MiB (regionmask 0.13.0)' },
+      { name: 'Ensemble AR6 mean RSS', val: '27.2× less', pct: 96, sub: '629.8 MiB vs 17,152.4 MiB (regionmask 0.13.0)' },
       { name: '0.25° AR6 mask_3D_frac RSS', val: '23.0× less', pct: 86, sub: '576.1 MiB vs 13,273.5 MiB (10×10 supersampling)' },
-      { name: '0.1° MODIS strided RSS', val: '5.1× less', pct: 44, sub: '462.3 MiB vs 2,370.2 MiB (zero transpose copy)' },
+      { name: '0.1° transposed RSS', val: '5.1× less', pct: 44, sub: '462.3 MiB vs 2,370.2 MiB (zero transpose copy)' },
       { name: '0.1° countries_50 2D RSS', val: '2.7× less', pct: 28, sub: '173.1 MiB vs 475.8 MiB (compact int16 mask)' },
-      { name: 'CESM2LE AR6 std RSS', val: '1.6× less', pct: 20, sub: '599.0 MiB vs 932.3 MiB (fused Welford pass)' },
+      { name: 'Ensemble AR6 std RSS', val: '1.6× less', pct: 20, sub: '599.0 MiB vs 932.3 MiB (fused Welford pass)' },
       { name: 'HEALPix zoom=10 (12.58M)', val: '507 ms / 183 MiB', pct: 18, sub: '0 lon/lat float64 array allocation (~200 MiB saved)' }
     ]
   };
@@ -217,10 +217,9 @@
       'hero.ctaVideo': '▶ WATCH 1080P60 REEL',
       'hero.ctaGithub': 'VIEW ON GITHUB ↗',
       'hero.meta': 'APACHE-2.0 · &lt; 3 MIB WHEEL · MACOS · LINUX · WINDOWS',
-      'hero.reelLabel': 'SHOWCASE PREVIEW · ANIMATED LOOP',
-      'hero.reelPlayBtn': 'PLAY 1080P60 MP4 + SOUND ▶',
-      'hero.reelMeta': 'ZERO GDAL/GEOS · 16 DATASETS',
-      'hero.reelCap': 'Latitude scanline rasterization, Sutherland–Hodgman analytical clipping, Gorski HEALPix quadtree (12.58M cells in 507 ms), 16 offline RMXR v2 datasets, and 2,070× faster CESM2LE AR6 zonal statistics.',
+      'hero.reelLabel': 'LAUNCH REEL · 1080P60',
+      'hero.reelMeta': '22.50 S · SOUND ON VIA CONTROLS',
+      'hero.reelCap': 'Natural Earth 110m vector regions, curvilinear tripolar grids, Sutherland–Hodgman 8×8 fractional clipping, Gorski nested HEALPix quadtree (12.58M cells in 507 ms), 16 offline RMXR v2 datasets, and up to 2,070× faster AR6 zonal statistics.',
       'eye.highlights': '02 / HIGHLIGHTS',
       'eye.highlightsMeta': 'ZERO C LIBS · 13.6 MS IMPORT',
       'hl.title': 'Built for <span class="accent">climate scale.</span>',
@@ -303,10 +302,9 @@
       'hero.ctaVideo': '▶ 观看 1080P60 宣传片',
       'hero.ctaGithub': '访问 GITHUB ↗',
       'hero.meta': 'APACHE-2.0 · &lt; 3 MIB 轮子 · MACOS · LINUX · WINDOWS',
-      'hero.reelLabel': '功能展示 · 循环动图预览',
-      'hero.reelPlayBtn': '播放 1080P60 有声视频 ▶',
-      'hero.reelMeta': '零 GDAL/GEOS · 16 套内置数据集',
-      'hero.reelCap': '水平扫描线光栅化、Sutherland–Hodgman 解析多边形裁剪、Gorski HEALPix 四叉树（1258 万格点仅 507 ms）、16 套 RMXR v2 离线分区及 CESM2LE AR6 融合统计 2,070× 加速。',
+      'hero.reelLabel': '发布宣传片 · 1080P60',
+      'hero.reelMeta': '22.50 秒 · 播放器内开启原声',
+      'hero.reelCap': 'Natural Earth 110m 矢量分区、曲线三极网格、Sutherland–Hodgman 8×8 解析分数裁剪、Gorski 嵌套 HEALPix 四叉树（1258 万格点仅 507 ms）、16 套 RMXR v2 离线分区及 AR6 融合统计 2,070× 加速。',
       'eye.highlights': '02 / 核心特性',
       'eye.highlightsMeta': '零 C 依赖 · 13.6 MS 冷导入',
       'hl.title': '专为<span class="accent">海量气候网格</span>而生。',
@@ -603,8 +601,12 @@
   function openVideoModal() {
     var modal = document.getElementById('promo-modal');
     var video = document.getElementById('promo-modal-video');
+    var stageVideo = document.getElementById('stage-promo-video');
     if (!modal) {
       return;
+    }
+    if (stageVideo && stageVideo.pause) {
+      stageVideo.pause();
     }
     modal.hidden = false;
     if (video && video.play) {
@@ -1124,14 +1126,10 @@
     }
 
     var openModalBtn = document.getElementById('open-video-modal');
-    var playMp4Btn = document.getElementById('stage-play-mp4');
     var closeModalBtn = document.getElementById('close-video-modal');
     var modalEl = document.getElementById('promo-modal');
     if (openModalBtn) {
       openModalBtn.addEventListener('click', openVideoModal);
-    }
-    if (playMp4Btn) {
-      playMp4Btn.addEventListener('click', openVideoModal);
     }
     if (closeModalBtn) {
       closeModalBtn.addEventListener('click', closeVideoModal);

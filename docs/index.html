@@ -91,17 +91,14 @@
 
           <figure class="promo-stage">
             <div class="promo-stage__bar">
-              <span class="hud-label" data-i18n="hero.reelLabel">SHOWCASE PREVIEW · ANIMATED LOOP</span>
-              <div class="promo-stage__controls">
-                <button type="button" id="stage-play-mp4" class="stage-mini-btn hud-label" data-i18n="hero.reelPlayBtn">PLAY 1080P60 MP4 + SOUND ▶</button>
-                <span class="hud-label promo-stage__meta" data-i18n="hero.reelMeta">ZERO GDAL/GEOS · 16 DATASETS</span>
-              </div>
+              <span class="hud-label" data-i18n="hero.reelLabel">LAUNCH REEL · 1080P60</span>
+              <span class="hud-label promo-stage__meta" data-i18n="hero.reelMeta">22.50 S · SOUND ON VIA CONTROLS</span>
             </div>
-            <div class="promo-media-wrap">
-              <img class="promo-gif" src="assets/regionmaskx-demo.gif" alt="regionmaskx animated spatial masking and benchmark showcase" loading="eager" />
-            </div>
+            <video id="stage-promo-video" class="promo-video" controls autoplay muted loop playsinline preload="metadata">
+              <source src="assets/regionmaskx-promo.mp4?v=0.1.0" type="video/mp4" />
+            </video>
             <figcaption class="promo-stage__cap" data-i18n="hero.reelCap">
-              Latitude scanline rasterization, Sutherland–Hodgman analytical clipping, Gorski HEALPix quadtree (12.58M cells in 507 ms), 16 offline RMXR v2 datasets, and 2,070× faster CESM2LE AR6 zonal statistics.
+              Natural Earth 110m vector regions, curvilinear tripolar grids, Sutherland–Hodgman 8×8 fractional clipping, Gorski nested HEALPix quadtree (12.58M cells in 507 ms), 16 offline RMXR v2 datasets, and up to 2,070× faster AR6 zonal statistics.
             </figcaption>
           </figure>
         </div>
@@ -260,21 +257,21 @@
               </thead>
               <tbody>
                 <tr>
-                  <td>CESM2LE AR6 mean <code>(600, 192, 288)</code> · 58 regions</td>
+                  <td>Model ensemble AR6 mean <code>(600, 192, 288)</code> · 58 regions</td>
                   <td class="num">22.91 s / 17,152 MiB</td>
                   <td class="num val-strong">11.06 ms / 629.8 MiB</td>
                   <td class="num val-teal">2,070×</td>
                   <td class="num val-teal">27.2×</td>
                 </tr>
                 <tr>
-                  <td>CESM2LE AR6 std (<code>ddof=1</code>) · 58 regions</td>
+                  <td>Model ensemble AR6 std (<code>ddof=1</code>) · 58 regions</td>
                   <td class="num">46.98 s / 932.3 MiB</td>
                   <td class="num val-strong">23.61 ms / 599.0 MiB</td>
                   <td class="num val-teal">1,990×</td>
                   <td class="num val-teal">1.6×</td>
                 </tr>
                 <tr>
-                  <td>CESM2LE AR6 quantile (<code>q=0.9</code>) · 58 regions</td>
+                  <td>Model ensemble AR6 quantile (<code>q=0.9</code>) · 58 regions</td>
                   <td class="num">22.65 s / 616.3 MiB</td>
                   <td class="num val-strong">84.07 ms / 598.7 MiB</td>
                   <td class="num val-teal">269×</td>
@@ -288,7 +285,7 @@
                   <td class="num val-teal">23.0×</td>
                 </tr>
                 <tr>
-                  <td>0.1° MODIS strided <code>(3, 3600, 1800)</code> · CN + IN</td>
+                  <td>0.1° transposed <code>(3, 3600, 1800)</code> · CN + IN</td>
                   <td class="num">4.71 s / 2,370 MiB</td>
                   <td class="num val-strong">28.96 ms / 462.3 MiB</td>
                   <td class="num val-teal">163×</td>

@@ -175,7 +175,7 @@ async function renderGifFromChrome(cdp) {
   await cdp.send('Page.navigate', { url: `${SCENE_URL}&nograin=1&duration=${DURATION_SEC}` });
   await loadedGif;
   await cdp.send('Runtime.evaluate', {
-    expression: 'Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 3000))])',
+    expression: 'window.__PROMO_READY__ || Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 3000))])',
     awaitPromise: true,
   });
 
@@ -248,18 +248,22 @@ async function main() {
     await cdp.send('Page.navigate', { url: `${SCENE_URL}&duration=${DURATION_SEC}` });
     await loaded;
     await cdp.send('Runtime.evaluate', {
-      expression: 'Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 3000))])',
+      expression: 'window.__PROMO_READY__ || Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 3000))])',
       awaitPromise: true,
     });
 
     if (STILLS_ONLY) {
       const keyframes = [
-        ['01_identity.png', 3.40],
-        ['02a_scanline_clip.png', 7.30],
-        ['02b_healpix_quadtree.png', 10.20],
-        ['03a_benchmarks_bars.png', 13.60],
-        ['03b_climax_2070x.png', 16.40],
-        ['04_migration_cta.png', 19.60],
+        ['00_loop_start.png', 0.00],
+        ['01_gallery_opener.png', 1.80],
+        ['01b_stack_entry.png', 4.10],
+        ['02a_iso_exploded_latlon.png', 5.80],
+        ['02b_iso_tripolar.png', 7.90],
+        ['02c_iso_healpix.png', 10.50],
+        ['03a_fused_compression.png', 12.30],
+        ['03b_benchmarks.png', 15.80],
+        ['04a_migration_cta.png', 19.40],
+        ['04b_loop_end.png', 22.49],
       ];
       for (const [name, t] of keyframes) {
         const buf = await captureFramePng(cdp, t);

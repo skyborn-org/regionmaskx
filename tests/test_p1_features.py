@@ -451,7 +451,7 @@ def test_icon_mpas_ugrid_radian_nan_and_nd_swath() -> None:
     )
     assert list(r.mask(ugrid_da).values) == [7, -1]
 
-    # 3. Curvilinear with NaN coordinates masks cleanly, whereas 1D rectilinear NaN raises
+    # 3. Curvilinear and 1D rectilinear NaN coordinates mask cleanly; Inf still raises
     lon2d, lat2d = np.meshgrid([5.0, 25.0], [5.0, 10.0])
     lon2d = lon2d.copy()
     lon2d[1, 0] = np.nan
@@ -460,8 +460,12 @@ def test_icon_mpas_ugrid_radian_nan_and_nd_swath() -> None:
     m_curv_3d = r.mask_3D(lon2d, lat2d, drop=False, as_numpy=True)
     assert bool(m_curv_3d[0, 0, 0]) is True and bool(m_curv_3d[0, 1, 0]) is False
 
-    with pytest.raises(ValueError, match="NaN or Inf"):
-        r.mask(np.array([5.0, np.nan]), np.array([5.0, 10.0]))
+    m_rect_nan = r.mask(np.array([5.0, np.nan]), np.array([5.0, 10.0]), as_numpy=True)
+    assert m_rect_nan.shape == (2, 2)
+    assert m_rect_nan[0, 0] == 7 and m_rect_nan[0, 1] == -1 and m_rect_nan[1, 1] == -1
+
+    with pytest.raises(ValueError, match="Inf"):
+        r.mask(np.array([5.0, np.inf]), np.array([5.0, 10.0]))
 
     # 4. N-D (orbit, scan, pixel) swath coordinates (NumPy, xarray, and Dask)
     lon_3d = np.full((2, 3, 4), 10.0, dtype=np.float64)

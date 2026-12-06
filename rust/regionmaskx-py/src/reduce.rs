@@ -1,21 +1,33 @@
 //! Fused zero-copy regional reductions supporting both `f32` and `f64` contiguous
-//! and non-contiguous/strided (e.g. transposed MODIS `(Time, Lon, Lat)`) arrays.
+//! and non-contiguous/strided (e.g. transposed `(Time, Lon, Lat)`) arrays.
 
 use rayon::prelude::*;
-use regionmaskx_core::reduce::{reduce_cell_samples, VarAccum};
+use regionmaskx_core::reduce::{
+    finalize_multi_slice, reduce_cell_samples, MultiAccum, MultiFlags, VarAccum,
+};
 use regionmaskx_core::{
     CoreError, MaskOptions, PreparedRegions, ReductionKind, ReductionPlan, SampleFloat,
     SparseMask3D,
 };
 
-/// Extends `SampleFloat` to dispatch directly to `ReductionPlan::reduce_{f64,f32}`
-/// and `reduce_plan_partial_mean_slice`.
+/// Extends `SampleFloat` to dispatch directly to `ReductionPlan::reduce_{f64,f32}_with_min_valid_frac`,
+/// `reduce_multi_{f64,f32}`, and `reduce_plan_partial_mean_slice`.
 pub trait PySampleFloat: SampleFloat {
     fn reduce_plan(
         plan: &ReductionPlan,
         data: &[Self],
         leading_len: usize,
         kind: ReductionKind,
+        min_valid_frac: Option<f64>,
+        parallel: bool,
+    ) -> Result<Vec<f64>, CoreError>;
+
+    fn reduce_plan_multi(
+        plan: &ReductionPlan,
+        data: &[Self],
+        leading_len: usize,
+        kinds: &[ReductionKind],
+        min_valid_frac: Option<f64>,
         parallel: bool,
     ) -> Result<Vec<f64>, CoreError>;
 
@@ -34,9 +46,22 @@ impl PySampleFloat for f64 {
         data: &[Self],
         leading_len: usize,
         kind: ReductionKind,
+        min_valid_frac: Option<f64>,
         parallel: bool,
     ) -> Result<Vec<f64>, CoreError> {
-        plan.reduce_f64(data, leading_len, kind, parallel)
+        plan.reduce_f64_with_min_valid_frac(data, leading_len, kind, min_valid_frac, parallel)
+    }
+
+    #[inline]
+    fn reduce_plan_multi(
+        plan: &ReductionPlan,
+        data: &[Self],
+        leading_len: usize,
+        kinds: &[ReductionKind],
+        min_valid_frac: Option<f64>,
+        parallel: bool,
+    ) -> Result<Vec<f64>, CoreError> {
+        plan.reduce_multi_f64(data, leading_len, kinds, min_valid_frac, parallel)
     }
 
     #[inline]
@@ -57,9 +82,22 @@ impl PySampleFloat for f32 {
         data: &[Self],
         leading_len: usize,
         kind: ReductionKind,
+        min_valid_frac: Option<f64>,
         parallel: bool,
     ) -> Result<Vec<f64>, CoreError> {
-        plan.reduce_f32(data, leading_len, kind, parallel)
+        plan.reduce_f32_with_min_valid_frac(data, leading_len, kind, min_valid_frac, parallel)
+    }
+
+    #[inline]
+    fn reduce_plan_multi(
+        plan: &ReductionPlan,
+        data: &[Self],
+        leading_len: usize,
+        kinds: &[ReductionKind],
+        min_valid_frac: Option<f64>,
+        parallel: bool,
+    ) -> Result<Vec<f64>, CoreError> {
+        plan.reduce_multi_f32(data, leading_len, kinds, min_valid_frac, parallel)
     }
 
     #[inline]
@@ -128,7 +166,28 @@ pub fn compute_leading_offsets(leading_shape: &[usize], leading_strides: &[isize
 }
 
 #[inline]
-fn finalize_reduction(val_acc: f64, w_acc: f64, count: usize, kind: ReductionKind) -> f64 {
+fn cov_bad(valid_w: f64, total_w: f64, mvf: Option<f64>) -> bool {
+    let Some(thr) = mvf else {
+        return false;
+    };
+    if thr <= 0.0 {
+        return false;
+    }
+    total_w <= 0.0 || !valid_w.is_finite() || (valid_w + 1e-12 * total_w < thr * total_w)
+}
+
+#[inline]
+fn finalize_reduction(
+    val_acc: f64,
+    w_acc: f64,
+    count: usize,
+    kind: ReductionKind,
+    total_w: f64,
+    mvf: Option<f64>,
+) -> f64 {
+    if !matches!(kind, ReductionKind::Count) && cov_bad(w_acc, total_w, mvf) {
+        return f64::NAN;
+    }
     match kind {
         ReductionKind::Mean => {
             if count == 0 || w_acc == 0.0 {
@@ -183,6 +242,7 @@ fn reduce_region_raw_strided<T: SampleFloat>(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn reduce_region_kind_strided<T: SampleFloat>(
     plan: &ReductionPlan,
     base_ptr: SendConstPtr<T>,
@@ -190,17 +250,23 @@ fn reduce_region_kind_strided<T: SampleFloat>(
     spatial_offsets: &[isize],
     r: usize,
     kind: ReductionKind,
+    total_w: f64,
+    mvf: Option<f64>,
     scratch: &mut Vec<(f64, f64)>,
 ) -> f64 {
     let start = plan.indptr[r];
     let end = plan.indptr[r + 1];
     let sp_slice = &spatial_offsets[start..end];
     let w_slice = &plan.weights[start..end];
+    let need_mvf = mvf.is_some_and(|v| v > 0.0);
+    if need_mvf && !matches!(kind, ReductionKind::Count) && total_w <= 0.0 {
+        return f64::NAN;
+    }
     match kind {
         ReductionKind::Mean | ReductionKind::Sum | ReductionKind::Count => {
             let (va, wa, cnt) =
                 reduce_region_raw_strided(plan, base_ptr, lead_off, spatial_offsets, r);
-            finalize_reduction(va, wa, cnt, kind)
+            finalize_reduction(va, wa, cnt, kind, total_w, mvf)
         }
         ReductionKind::Var { ddof } | ReductionKind::Std { ddof } => {
             let mut acc = VarAccum::default();
@@ -208,7 +274,9 @@ fn reduce_region_kind_strided<T: SampleFloat>(
                 let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
                 acc.push(x, w);
             }
-            if matches!(kind, ReductionKind::Std { .. }) {
+            if cov_bad(acc.w_sum, total_w, mvf) {
+                f64::NAN
+            } else if matches!(kind, ReductionKind::Std { .. }) {
                 acc.finalize_std(ddof)
             } else {
                 acc.finalize_var(ddof)
@@ -216,41 +284,59 @@ fn reduce_region_kind_strided<T: SampleFloat>(
         }
         ReductionKind::Min => {
             let mut best = f64::INFINITY;
-            for &sp_off in sp_slice {
+            let mut vw = 0.0_f64;
+            for (&sp_off, &w) in sp_slice.iter().zip(w_slice.iter()) {
                 let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
-                if x.is_finite() && x < best {
-                    best = x;
+                if x.is_finite() {
+                    if x < best {
+                        best = x;
+                    }
+                    if need_mvf && w.is_finite() && w > 0.0 {
+                        vw += w;
+                    }
                 }
             }
-            if best.is_finite() {
-                best
-            } else {
+            if cov_bad(vw, total_w, mvf) || !best.is_finite() {
                 f64::NAN
+            } else {
+                best
             }
         }
         ReductionKind::Max => {
             let mut best = f64::NEG_INFINITY;
-            for &sp_off in sp_slice {
+            let mut vw = 0.0_f64;
+            for (&sp_off, &w) in sp_slice.iter().zip(w_slice.iter()) {
                 let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
-                if x.is_finite() && x > best {
-                    best = x;
+                if x.is_finite() {
+                    if x > best {
+                        best = x;
+                    }
+                    if need_mvf && w.is_finite() && w > 0.0 {
+                        vw += w;
+                    }
                 }
             }
-            if best.is_finite() {
-                best
-            } else {
+            if cov_bad(vw, total_w, mvf) || !best.is_finite() {
                 f64::NAN
+            } else {
+                best
             }
         }
         ReductionKind::Quantile { .. } => {
             scratch.clear();
+            let mut vw = 0.0_f64;
             for (&sp_off, &w) in sp_slice.iter().zip(w_slice.iter()) {
                 let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
                 if x.is_finite() && w.is_finite() && w > 0.0 {
+                    vw += w;
                     scratch.push((x, w));
                 }
             }
-            reduce_cell_samples(scratch, kind).unwrap_or(f64::NAN)
+            if cov_bad(vw, total_w, mvf) {
+                f64::NAN
+            } else {
+                reduce_cell_samples(scratch, kind).unwrap_or(f64::NAN)
+            }
         }
     }
 }
@@ -292,6 +378,7 @@ fn reduce_region_raw_strided_par<T: SampleFloat>(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn reduce_region_kind_strided_par<T: SampleFloat>(
     plan: &ReductionPlan,
     base_ptr: SendConstPtr<T>,
@@ -299,6 +386,8 @@ fn reduce_region_kind_strided_par<T: SampleFloat>(
     spatial_offsets: &[isize],
     r: usize,
     kind: ReductionKind,
+    total_w: f64,
+    mvf: Option<f64>,
     scratch: &mut Vec<(f64, f64)>,
 ) -> f64 {
     let start = plan.indptr[r];
@@ -311,14 +400,20 @@ fn reduce_region_kind_strided_par<T: SampleFloat>(
             spatial_offsets,
             r,
             kind,
+            total_w,
+            mvf,
             scratch,
         );
+    }
+    let need_mvf = mvf.is_some_and(|v| v > 0.0);
+    if need_mvf && !matches!(kind, ReductionKind::Count) && total_w <= 0.0 {
+        return f64::NAN;
     }
     match kind {
         ReductionKind::Mean | ReductionKind::Sum | ReductionKind::Count => {
             let (va, wa, cnt) =
                 reduce_region_raw_strided_par(plan, base_ptr, lead_off, spatial_offsets, r);
-            finalize_reduction(va, wa, cnt, kind)
+            finalize_reduction(va, wa, cnt, kind, total_w, mvf)
         }
         ReductionKind::Var { ddof } | ReductionKind::Std { ddof } => {
             let acc = spatial_offsets[start..end]
@@ -333,55 +428,82 @@ fn reduce_region_kind_strided_par<T: SampleFloat>(
                     local
                 })
                 .reduce(VarAccum::default, VarAccum::merge);
-            if matches!(kind, ReductionKind::Std { .. }) {
+            if cov_bad(acc.w_sum, total_w, mvf) {
+                f64::NAN
+            } else if matches!(kind, ReductionKind::Std { .. }) {
                 acc.finalize_std(ddof)
             } else {
                 acc.finalize_var(ddof)
             }
         }
         ReductionKind::Min => {
-            let best = spatial_offsets[start..end]
+            let (best, vw) = spatial_offsets[start..end]
                 .par_chunks(INTRA_REGION_CHUNK)
-                .map(|sp_c| {
+                .zip(plan.weights[start..end].par_chunks(INTRA_REGION_CHUNK))
+                .map(|(sp_c, w_c)| {
                     let mut b = f64::INFINITY;
-                    for &sp_off in sp_c {
+                    let mut d = 0.0_f64;
+                    for (&sp_off, &w) in sp_c.iter().zip(w_c.iter()) {
                         let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
-                        if x.is_finite() && x < b {
-                            b = x;
+                        if x.is_finite() {
+                            if x < b {
+                                b = x;
+                            }
+                            if need_mvf && w.is_finite() && w > 0.0 {
+                                d += w;
+                            }
                         }
                     }
-                    b
+                    (b, d)
                 })
-                .reduce(|| f64::INFINITY, f64::min);
-            if best.is_finite() {
-                best
-            } else {
+                .reduce(|| (f64::INFINITY, 0.0), |a, b| (a.0.min(b.0), a.1 + b.1));
+            if cov_bad(vw, total_w, mvf) || !best.is_finite() {
                 f64::NAN
+            } else {
+                best
             }
         }
         ReductionKind::Max => {
-            let best = spatial_offsets[start..end]
+            let (best, vw) = spatial_offsets[start..end]
                 .par_chunks(INTRA_REGION_CHUNK)
-                .map(|sp_c| {
+                .zip(plan.weights[start..end].par_chunks(INTRA_REGION_CHUNK))
+                .map(|(sp_c, w_c)| {
                     let mut b = f64::NEG_INFINITY;
-                    for &sp_off in sp_c {
+                    let mut d = 0.0_f64;
+                    for (&sp_off, &w) in sp_c.iter().zip(w_c.iter()) {
                         let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
-                        if x.is_finite() && x > b {
-                            b = x;
+                        if x.is_finite() {
+                            if x > b {
+                                b = x;
+                            }
+                            if need_mvf && w.is_finite() && w > 0.0 {
+                                d += w;
+                            }
                         }
                     }
-                    b
+                    (b, d)
                 })
-                .reduce(|| f64::NEG_INFINITY, f64::max);
-            if best.is_finite() {
-                best
-            } else {
+                .reduce(
+                    || (f64::NEG_INFINITY, 0.0),
+                    |a, b| (a.0.max(b.0), a.1 + b.1),
+                );
+            if cov_bad(vw, total_w, mvf) || !best.is_finite() {
                 f64::NAN
+            } else {
+                best
             }
         }
-        ReductionKind::Quantile { .. } => {
-            reduce_region_kind_strided(plan, base_ptr, lead_off, spatial_offsets, r, kind, scratch)
-        }
+        ReductionKind::Quantile { .. } => reduce_region_kind_strided(
+            plan,
+            base_ptr,
+            lead_off,
+            spatial_offsets,
+            r,
+            kind,
+            total_w,
+            mvf,
+            scratch,
+        ),
     }
 }
 
@@ -391,6 +513,7 @@ pub unsafe fn reduce_plan_strided<T: SampleFloat>(
     leading_offsets: &[isize],
     spatial_offsets: &[isize],
     kind: ReductionKind,
+    min_valid_frac: Option<f64>,
     parallel: bool,
 ) -> Vec<f64> {
     let leading_len = leading_offsets.len();
@@ -400,6 +523,13 @@ pub unsafe fn reduce_plan_strided<T: SampleFloat>(
         return out;
     }
 
+    let need_mvf = min_valid_frac.is_some_and(|v| v > 0.0) && !matches!(kind, ReductionKind::Count);
+    let totals = if need_mvf {
+        plan.region_total_weights()
+    } else {
+        vec![0.0_f64; n_regions]
+    };
+    let mvf = if need_mvf { min_valid_frac } else { None };
     let threads = rayon::current_num_threads();
     let use_par = parallel && threads > 1;
 
@@ -417,6 +547,8 @@ pub unsafe fn reduce_plan_strided<T: SampleFloat>(
                             spatial_offsets,
                             r,
                             kind,
+                            totals[r],
+                            mvf,
                             scratch,
                         );
                     }
@@ -436,6 +568,8 @@ pub unsafe fn reduce_plan_strided<T: SampleFloat>(
                             spatial_offsets,
                             r,
                             kind,
+                            totals[r],
+                            mvf,
                             scratch,
                         );
                     },
@@ -453,6 +587,8 @@ pub unsafe fn reduce_plan_strided<T: SampleFloat>(
                         spatial_offsets,
                         r,
                         kind,
+                        totals[r],
+                        mvf,
                         &mut scratch,
                     );
                 }
@@ -470,7 +606,157 @@ pub unsafe fn reduce_plan_strided<T: SampleFloat>(
                     spatial_offsets,
                     r,
                     kind,
+                    totals[r],
+                    mvf,
                     &mut scratch,
+                );
+            }
+        }
+    }
+
+    out
+}
+
+/// Evaluates multiple reduction statistics in a single zero-copy strided pass,
+/// returning flattened `(kinds.len(), leading_len, n_regions)` output.
+pub unsafe fn reduce_plan_multi_strided<T: SampleFloat>(
+    plan: &ReductionPlan,
+    base_ptr: SendConstPtr<T>,
+    leading_offsets: &[isize],
+    spatial_offsets: &[isize],
+    kinds: &[ReductionKind],
+    min_valid_frac: Option<f64>,
+    parallel: bool,
+) -> Vec<f64> {
+    let n_stats = kinds.len();
+    let leading_len = leading_offsets.len();
+    let n_regions = plan.n_regions;
+    let stride_t_r = leading_len * n_regions;
+    let mut out = vec![0.0_f64; n_stats * stride_t_r];
+    if n_stats == 0 || leading_len == 0 || n_regions == 0 {
+        return out;
+    }
+
+    let flags = MultiFlags::from_kinds(kinds);
+    let totals = plan.region_total_weights();
+    let eval_one = |lead_off: isize, r: usize, scratch: &mut Vec<(f64, f64)>| -> MultiAccum {
+        let start = plan.indptr[r];
+        let end = plan.indptr[r + 1];
+        let mut acc = MultiAccum::default();
+        if flags.need_samples {
+            scratch.clear();
+            for (&sp_off, &w) in spatial_offsets[start..end]
+                .iter()
+                .zip(&plan.weights[start..end])
+            {
+                let v = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
+                acc.push(v, w, flags);
+                if v.is_finite() && w.is_finite() && w > 0.0 {
+                    scratch.push((v, w));
+                }
+            }
+            if scratch.len() > 1 {
+                scratch.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            }
+        } else {
+            for (&sp_off, &w) in spatial_offsets[start..end]
+                .iter()
+                .zip(&plan.weights[start..end])
+            {
+                let v = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
+                acc.push(v, w, flags);
+            }
+        }
+        acc
+    };
+
+    let threads = rayon::current_num_threads();
+    let use_par = parallel && threads > 1;
+    let out_ptr = out.as_mut_ptr() as usize;
+
+    if use_par && leading_len >= threads.max(4) {
+        leading_offsets.par_iter().enumerate().for_each_init(
+            || Vec::with_capacity(64),
+            |scratch, (t, &lead_off)| {
+                let ptr = out_ptr as *mut f64;
+                let mut tmp = vec![0.0_f64; n_stats];
+                for (r, &total_w) in totals.iter().enumerate() {
+                    let acc = eval_one(lead_off, r, scratch);
+                    let samples_ref = if flags.need_samples {
+                        scratch.as_slice()
+                    } else {
+                        &[]
+                    };
+                    finalize_multi_slice(
+                        &acc,
+                        samples_ref,
+                        kinds,
+                        total_w,
+                        min_valid_frac,
+                        1,
+                        0,
+                        &mut tmp,
+                    );
+                    let base_idx = t * n_regions + r;
+                    for (s_idx, &val) in tmp.iter().enumerate() {
+                        unsafe {
+                            *ptr.add(s_idx * stride_t_r + base_idx) = val;
+                        }
+                    }
+                }
+            },
+        );
+    } else if use_par && plan.nnz() >= REDUCE_PAR_THRESHOLD && n_regions >= 2 {
+        for (t, &lead_off) in leading_offsets.iter().enumerate() {
+            (0..n_regions).into_par_iter().for_each_init(
+                || Vec::with_capacity(64),
+                |scratch, r| {
+                    let acc = eval_one(lead_off, r, scratch);
+                    let samples_ref = if flags.need_samples {
+                        scratch.as_slice()
+                    } else {
+                        &[]
+                    };
+                    let mut tmp = vec![0.0_f64; n_stats];
+                    finalize_multi_slice(
+                        &acc,
+                        samples_ref,
+                        kinds,
+                        totals[r],
+                        min_valid_frac,
+                        1,
+                        0,
+                        &mut tmp,
+                    );
+                    let ptr = out_ptr as *mut f64;
+                    let base_idx = t * n_regions + r;
+                    for (s_idx, &val) in tmp.iter().enumerate() {
+                        unsafe {
+                            *ptr.add(s_idx * stride_t_r + base_idx) = val;
+                        }
+                    }
+                },
+            );
+        }
+    } else {
+        let mut scratch = Vec::with_capacity(64);
+        for (t, &lead_off) in leading_offsets.iter().enumerate() {
+            for (r, &total_w) in totals.iter().enumerate() {
+                let acc = eval_one(lead_off, r, &mut scratch);
+                let samples_ref = if flags.need_samples {
+                    scratch.as_slice()
+                } else {
+                    &[]
+                };
+                finalize_multi_slice(
+                    &acc,
+                    samples_ref,
+                    kinds,
+                    total_w,
+                    min_valid_frac,
+                    stride_t_r,
+                    t * n_regions + r,
+                    &mut out,
                 );
             }
         }
@@ -726,6 +1012,48 @@ pub fn reduce_rectilinear_f64_slice(
         .map_err(|e| e.to_string())
 }
 
+/// Computes `min_valid_frac`-gated rectilinear reductions on `f64` input.
+#[allow(clippy::too_many_arguments)]
+pub fn reduce_rectilinear_f64_slice_mvf(
+    regions: &PreparedRegions,
+    data: &[f64],
+    leading_len: usize,
+    lon: &[f64],
+    lat: &[f64],
+    weights_2d: Option<&[f64]>,
+    kind: ReductionKind,
+    fractional: bool,
+    min_valid_frac: Option<f64>,
+    opts: MaskOptions,
+) -> Result<Vec<f64>, String> {
+    let plan = regions
+        .build_rectilinear_reduction_plan(lon, lat, weights_2d, fractional, false, opts)
+        .map_err(|e| e.to_string())?;
+    plan.reduce_f64_with_min_valid_frac(data, leading_len, kind, min_valid_frac, opts.parallel)
+        .map_err(|e| e.to_string())
+}
+
+/// Computes `min_valid_frac`-gated rectilinear reductions on `f32` input.
+#[allow(clippy::too_many_arguments)]
+pub fn reduce_rectilinear_f32_slice_mvf(
+    regions: &PreparedRegions,
+    data: &[f32],
+    leading_len: usize,
+    lon: &[f64],
+    lat: &[f64],
+    weights_2d: Option<&[f64]>,
+    kind: ReductionKind,
+    fractional: bool,
+    min_valid_frac: Option<f64>,
+    opts: MaskOptions,
+) -> Result<Vec<f64>, String> {
+    let plan = regions
+        .build_rectilinear_reduction_plan(lon, lat, weights_2d, fractional, false, opts)
+        .map_err(|e| e.to_string())?;
+    plan.reduce_f32_with_min_valid_frac(data, leading_len, kind, min_valid_frac, opts.parallel)
+        .map_err(|e| e.to_string())
+}
+
 /// Reduces contiguous `f32` `data` of shape `(leading_len, n_lat, n_lon)` directly using `f64` accumulators.
 #[allow(clippy::too_many_arguments)]
 pub fn reduce_rectilinear_f32_slice(
@@ -762,5 +1090,5 @@ pub fn reduce_with_sparse_slice<T: PySampleFloat>(
 ) -> Result<Vec<f64>, String> {
     let plan = ReductionPlan::from_sparse_mask(sparse, None, weights_2d, false)
         .map_err(|e| e.to_string())?;
-    T::reduce_plan(&plan, data, leading_len, kind, parallel).map_err(|e| e.to_string())
+    T::reduce_plan(&plan, data, leading_len, kind, None, parallel).map_err(|e| e.to_string())
 }

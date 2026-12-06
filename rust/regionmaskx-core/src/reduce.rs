@@ -9,7 +9,7 @@ use rayon::prelude::*;
 
 use crate::fractional::{
     curvi_quad_vertices, eval_quad_part_frac, mask_rectilinear_3d_sparse_frac,
-    precompute_curvilinear_bound_tiles, prepare_quad, validate_curvilinear_bounds,
+    precompute_curvilinear_bound_tiles, prepare_quad, validate_curvilinear_bounds, PreparedQuad,
 };
 use crate::healpix::build_healpix_plan_parts;
 use crate::scanline::{mask_rectilinear_3d_sparse_bool, point_in_part};
@@ -20,6 +20,187 @@ const DEG2RAD: f64 = PI / 180.0;
 const UNSTRUCTURED_PLAN_CHUNK: usize = 64;
 const REDUCE_PAR_NNZ_THRESHOLD: usize = 16_384;
 const REDUCE_REGION_PAR_CHUNK: usize = 16_384;
+
+/// Validates optional `min_valid_frac` threshold (`None` or finite within `[0.0, 1.0]`).
+#[inline]
+pub fn validate_min_valid_frac(min_valid_frac: Option<f64>) -> Result<Option<f64>, CoreError> {
+    if let Some(v) = min_valid_frac {
+        if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+            return Err(CoreError::InvalidGrid(format!(
+                "min_valid_frac ({v}) must be finite and within [0.0, 1.0]"
+            )));
+        }
+    }
+    Ok(min_valid_frac)
+}
+
+#[inline]
+fn coverage_insufficient(valid_w: f64, total_w: f64, min_valid_frac: Option<f64>) -> bool {
+    let Some(mvf) = min_valid_frac else {
+        return false;
+    };
+    if mvf <= 0.0 {
+        return false;
+    }
+    total_w <= 0.0 || !valid_w.is_finite() || (valid_w + 1e-12 * total_w < mvf * total_w)
+}
+
+/// Feature flags summarizing which accumulators a multi-statistic reduction pass needs.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MultiFlags {
+    pub need_var: bool,
+    pub need_min: bool,
+    pub need_max: bool,
+    pub need_mean_or_sum: bool,
+    pub need_samples: bool,
+}
+
+impl MultiFlags {
+    /// Inspects `kinds` once so single-pass kernels skip unused math and buffers.
+    pub fn from_kinds(kinds: &[ReductionKind]) -> Self {
+        let mut f = Self::default();
+        for &k in kinds {
+            match k {
+                ReductionKind::Mean | ReductionKind::Sum => f.need_mean_or_sum = true,
+                ReductionKind::Std { .. } | ReductionKind::Var { .. } => f.need_var = true,
+                ReductionKind::Min => f.need_min = true,
+                ReductionKind::Max => f.need_max = true,
+                ReductionKind::Quantile { .. } => f.need_samples = true,
+                ReductionKind::Count => {}
+            }
+        }
+        f
+    }
+}
+
+/// Single-pass accumulator supporting arbitrary subsets of statistics simultaneously.
+#[derive(Debug, Clone, Copy)]
+pub struct MultiAccum {
+    pub val_w_sum: f64,
+    pub w_sum: f64,
+    pub valid_w: f64,
+    pub count: usize,
+    pub min_val: f64,
+    pub max_val: f64,
+    pub var: VarAccum,
+}
+
+impl Default for MultiAccum {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            val_w_sum: 0.0,
+            w_sum: 0.0,
+            valid_w: 0.0,
+            count: 0,
+            min_val: f64::INFINITY,
+            max_val: f64::NEG_INFINITY,
+            var: VarAccum::default(),
+        }
+    }
+}
+
+impl MultiAccum {
+    #[inline]
+    pub fn push(&mut self, v: f64, w: f64, flags: MultiFlags) {
+        if !v.is_finite() {
+            return;
+        }
+        self.count += 1;
+        let w_pos = w.is_finite() && w > 0.0;
+        if w_pos {
+            self.valid_w += w;
+        }
+        if flags.need_mean_or_sum {
+            self.val_w_sum += v * w;
+            self.w_sum += w;
+        }
+        if flags.need_var {
+            self.var.push(v, w);
+        }
+        if flags.need_min && v < self.min_val {
+            self.min_val = v;
+        }
+        if flags.need_max && v > self.max_val {
+            self.max_val = v;
+        }
+    }
+
+    #[inline]
+    pub fn merge(self, other: Self, flags: MultiFlags) -> Self {
+        Self {
+            val_w_sum: self.val_w_sum + other.val_w_sum,
+            w_sum: self.w_sum + other.w_sum,
+            valid_w: self.valid_w + other.valid_w,
+            count: self.count + other.count,
+            min_val: if flags.need_min {
+                self.min_val.min(other.min_val)
+            } else {
+                self.min_val
+            },
+            max_val: if flags.need_max {
+                self.max_val.max(other.max_val)
+            } else {
+                self.max_val
+            },
+            var: if flags.need_var {
+                self.var.merge(other.var)
+            } else {
+                self.var
+            },
+        }
+    }
+}
+
+/// Evaluates all requested `kinds` from a finished single-pass `MultiAccum` (and pre-sorted samples if any).
+#[allow(clippy::too_many_arguments)]
+pub fn finalize_multi_slice(
+    acc: &MultiAccum,
+    sorted_samples: &[(f64, f64)],
+    kinds: &[ReductionKind],
+    total_w: f64,
+    min_valid_frac: Option<f64>,
+    stride_t_r: usize,
+    base_idx: usize,
+    out: &mut [f64],
+) {
+    let insufficient = coverage_insufficient(acc.valid_w, total_w, min_valid_frac);
+    for (s_idx, &kind) in kinds.iter().enumerate() {
+        let val = if insufficient && !matches!(kind, ReductionKind::Count) {
+            f64::NAN
+        } else {
+            match kind {
+                ReductionKind::Mean => {
+                    if acc.w_sum > 0.0 {
+                        acc.val_w_sum / acc.w_sum
+                    } else {
+                        f64::NAN
+                    }
+                }
+                ReductionKind::Sum => acc.val_w_sum,
+                ReductionKind::Count => acc.count as f64,
+                ReductionKind::Std { ddof } => acc.var.finalize_std(ddof),
+                ReductionKind::Var { ddof } => acc.var.finalize_var(ddof),
+                ReductionKind::Min => {
+                    if acc.min_val.is_finite() {
+                        acc.min_val
+                    } else {
+                        f64::NAN
+                    }
+                }
+                ReductionKind::Max => {
+                    if acc.max_val.is_finite() {
+                        acc.max_val
+                    } else {
+                        f64::NAN
+                    }
+                }
+                ReductionKind::Quantile { q } => compute_quantile_presorted(sorted_samples, q),
+            }
+        };
+        out[s_idx * stride_t_r + base_idx] = val;
+    }
+}
 
 /// Trait abstracting `f32` and `f64` input sample slices for zero-copy reduction.
 pub trait SampleFloat: Copy + Sync {
@@ -785,25 +966,7 @@ impl ReductionPlan {
                     continue;
                 }
 
-                if tile.straddles_antimeridian && opts.wrap_lon {
-                    spatial.query_candidates_into(
-                        -180.0,
-                        tile.bbox.min_lat,
-                        180.0,
-                        tile.bbox.max_lat,
-                        true,
-                        &mut candidates,
-                    );
-                } else {
-                    spatial.query_candidates_into(
-                        tile.bbox.min_lon,
-                        tile.bbox.min_lat,
-                        tile.bbox.max_lon,
-                        tile.bbox.max_lat,
-                        opts.wrap_lon,
-                        &mut candidates,
-                    );
-                }
+                tile.query_candidates_into(spatial, opts.wrap_lon, &mut candidates);
 
                 if candidates.is_empty() {
                     c0 = c1;
@@ -943,126 +1106,179 @@ impl ReductionPlan {
             return Ok(Self::empty(n_regions, n_cells));
         }
 
-        let (tile_boxes, global_box, n_tile_cols) =
+        let (tile_boxes, _strip_boxes, global_box, n_tile_cols) =
             precompute_curvilinear_bound_tiles(lon_b, lat_b, n_lat, n_lon, b_cols);
         let n_tile_rows = n_lat.div_ceil(TILE_DIM);
+        if !global_box.any_finite {
+            return Ok(Self::empty(n_regions, n_cells));
+        }
+
         let spatial = regions.spatial_index();
-        let arena = regions.arena();
         let parts = spatial.parts();
 
-        let eval_region = |reg_idx: usize,
-                           buf_a: &mut Vec<(f64, f64)>,
-                           buf_b: &mut Vec<(f64, f64)>|
-         -> Vec<(u32, f64)> {
-            let rec = &arena.regions[reg_idx];
-            let p_start = rec.part_start as usize;
-            let p_end = p_start + rec.part_count as usize;
-            let hits_global = (p_start..p_end)
-                .any(|p_idx| global_box.intersects_part(&parts[p_idx], opts.wrap_lon));
-            if !hits_global {
-                return Vec::new();
-            }
+        let eval_tile_row = |tr: usize| -> Vec<(u32, u32, f64)> {
+            let r0 = tr * TILE_DIM;
+            let r1 = (r0 + TILE_DIM).min(n_lat);
+            let rows_in_strip = r1 - r0;
+            let tile_row_base = tr * n_tile_cols;
+            let mut candidates = Vec::new();
+            let mut reg_parts: Vec<(u32, u32)> = Vec::new();
+            let mut buf_a: Vec<(f64, f64)> = Vec::new();
+            let mut buf_b: Vec<(f64, f64)> = Vec::new();
+            let mut out = Vec::new();
 
-            let mut entries = Vec::new();
-            for tr in 0..n_tile_rows {
-                let r0 = tr * TILE_DIM;
-                let r1 = (r0 + TILE_DIM).min(n_lat);
-                let tile_row_base = tr * n_tile_cols;
-                for tc in 0..n_tile_cols {
-                    let c0 = tc * TILE_DIM;
-                    let c1 = (c0 + TILE_DIM).min(n_lon);
-                    let tile = &tile_boxes[tile_row_base + tc];
-                    if !tile.any_finite {
-                        continue;
-                    }
-                    let mut any_part_intersects = false;
-                    let mut fast_fill = false;
-                    for part in &parts[p_start..p_end] {
-                        if !tile.intersects_part(part, opts.wrap_lon) {
+            for tc in 0..n_tile_cols {
+                let tile = &tile_boxes[tile_row_base + tc];
+                if !tile.any_finite {
+                    continue;
+                }
+                tile.query_candidates_into(spatial, opts.wrap_lon, &mut candidates);
+                if candidates.is_empty() {
+                    continue;
+                }
+
+                let c0 = tc * TILE_DIM;
+                let c1 = (c0 + TILE_DIM).min(n_lon);
+                let cols_in_tile = c1 - c0;
+
+                // Precompute PreparedQuad + user_w once per valid tile cell across all candidate regions.
+                let mut valid_mask = 0u64;
+                let mut cell_quads: [Option<PreparedQuad>; TILE_DIM * TILE_DIM] =
+                    [None; TILE_DIM * TILE_DIM];
+                let mut cell_user_w = [0.0f64; TILE_DIM * TILE_DIM];
+                let mut cell_indices_local = [0u32; TILE_DIM * TILE_DIM];
+
+                for lr in 0..rows_in_strip {
+                    let r = r0 + lr;
+                    let row_base = r * n_lon;
+                    let local_row_base = lr * cols_in_tile;
+                    for lc in 0..cols_in_tile {
+                        let c = c0 + lc;
+                        let c_idx = row_base + c;
+                        let user_w = match weights {
+                            Some(w) => w[c_idx],
+                            None => 1.0,
+                        };
+                        if !user_w.is_finite() || user_w <= 0.0 {
                             continue;
                         }
-                        any_part_intersects = true;
-                        if tile.can_fast_fill()
-                            && tile_strictly_inside_part(spatial, part, tile.bbox, opts)
-                        {
-                            fast_fill = true;
-                            break;
+                        let verts = curvi_quad_vertices(lon_b, lat_b, b_cols, r, c);
+                        let Some(quad) = prepare_quad(verts, opts.area_mode) else {
+                            continue;
+                        };
+                        let bit = local_row_base + lc;
+                        valid_mask |= 1u64 << bit;
+                        cell_quads[bit] = Some(quad);
+                        cell_user_w[bit] = user_w;
+                        cell_indices_local[bit] = c_idx as u32;
+                    }
+                }
+                if valid_mask == 0 {
+                    continue;
+                }
+
+                reg_parts.clear();
+                for &p_idx in &candidates {
+                    let part = &parts[p_idx as usize];
+                    if tile.intersects_part(part, opts.wrap_lon) {
+                        reg_parts.push((part.region_idx, p_idx));
+                    }
+                }
+                if reg_parts.is_empty() {
+                    continue;
+                }
+                reg_parts.sort_unstable();
+
+                let mut i = 0usize;
+                while i < reg_parts.len() {
+                    let r_idx = reg_parts[i].0;
+                    let group_start = i;
+                    while i < reg_parts.len() && reg_parts[i].0 == r_idx {
+                        i += 1;
+                    }
+
+                    let mut fast_fill = false;
+                    if tile.can_fast_fill() {
+                        for &(_, p_idx) in &reg_parts[group_start..i] {
+                            if tile_strictly_inside_part(
+                                spatial,
+                                &parts[p_idx as usize],
+                                tile.bbox,
+                                opts,
+                            ) {
+                                fast_fill = true;
+                                break;
+                            }
                         }
                     }
-                    if !any_part_intersects {
-                        continue;
-                    }
-                    for r in r0..r1 {
-                        let row_base = r * n_lon;
-                        for c in c0..c1 {
-                            let c_idx = row_base + c;
-                            let user_w = match weights {
-                                Some(w) => w[c_idx],
-                                None => 1.0,
-                            };
-                            if !user_w.is_finite() || user_w <= 0.0 {
-                                continue;
-                            }
-                            let verts = curvi_quad_vertices(lon_b, lat_b, b_cols, r, c);
-                            let Some(quad) = prepare_quad(verts, opts.area_mode) else {
-                                continue;
-                            };
-                            let frac = if fast_fill {
-                                1.0
-                            } else {
-                                let mut reg_f = 0.0_f64;
-                                for part in &parts[p_start..p_end] {
-                                    let pf = eval_quad_part_frac(
-                                        regions, part, &quad, opts, buf_a, buf_b,
-                                    );
-                                    if pf > 0.0 {
-                                        reg_f = (reg_f + pf).clamp(0.0, 1.0);
-                                        if reg_f >= 1.0 {
-                                            break;
-                                        }
+
+                    let mut rem = valid_mask;
+                    while rem != 0 {
+                        let bit = rem.trailing_zeros() as usize;
+                        rem &= rem - 1;
+                        let quad = cell_quads[bit].as_ref().unwrap();
+                        let frac = if fast_fill {
+                            1.0
+                        } else {
+                            let mut reg_f = 0.0_f64;
+                            for &(_, p_idx) in &reg_parts[group_start..i] {
+                                let pf = eval_quad_part_frac(
+                                    regions,
+                                    &parts[p_idx as usize],
+                                    quad,
+                                    opts,
+                                    &mut buf_a,
+                                    &mut buf_b,
+                                );
+                                if pf > 0.0 {
+                                    reg_f = (reg_f + pf).clamp(0.0, 1.0);
+                                    if reg_f >= 1.0 {
+                                        break;
                                     }
                                 }
-                                reg_f
-                            };
-                            if frac <= 0.0 {
-                                continue;
                             }
-                            let geom_w = if use_cell_area {
-                                quad.total_area
-                            } else if cos_lat {
-                                (quad.center_lat * DEG2RAD).cos().max(0.0)
-                            } else {
-                                1.0
-                            };
-                            let combined = frac * user_w * geom_w;
-                            if combined.is_finite() && combined > 0.0 {
-                                entries.push((c_idx as u32, combined));
-                            }
+                            reg_f
+                        };
+                        if frac <= 0.0 {
+                            continue;
+                        }
+                        let geom_w = if use_cell_area {
+                            quad.total_area
+                        } else if cos_lat {
+                            (quad.center_lat * DEG2RAD).cos().max(0.0)
+                        } else {
+                            1.0
+                        };
+                        let combined = frac * cell_user_w[bit] * geom_w;
+                        if combined.is_finite() && combined > 0.0 {
+                            out.push((r_idx, cell_indices_local[bit], combined));
                         }
                     }
                 }
             }
+            out
+        };
+
+        let strip_hits: Vec<Vec<(u32, u32, f64)>> = if opts.parallel && n_cells >= 4096 {
+            (0..n_tile_rows)
+                .into_par_iter()
+                .map(eval_tile_row)
+                .collect()
+        } else {
+            (0..n_tile_rows).map(eval_tile_row).collect()
+        };
+
+        let mut per_region: Vec<Vec<(u32, f64)>> = vec![Vec::new(); n_regions];
+        for hits in strip_hits {
+            for (r_idx, c_idx, w) in hits {
+                per_region[r_idx as usize].push((c_idx, w));
+            }
+        }
+        for entries in &mut per_region {
             if entries.len() > 1 && entries.windows(2).any(|w| w[0].0 >= w[1].0) {
                 entries.sort_unstable_by_key(|&(c, _)| c);
             }
-            entries
-        };
-
-        let per_region: Vec<Vec<(u32, f64)>> = if opts.parallel && n_regions >= 4 {
-            (0..n_regions)
-                .into_par_iter()
-                .map_init(
-                    || (Vec::<(f64, f64)>::new(), Vec::<(f64, f64)>::new()),
-                    |(buf_a, buf_b), reg_idx| eval_region(reg_idx, buf_a, buf_b),
-                )
-                .collect()
-        } else {
-            let mut buf_a = Vec::new();
-            let mut buf_b = Vec::new();
-            (0..n_regions)
-                .map(|reg_idx| eval_region(reg_idx, &mut buf_a, &mut buf_b))
-                .collect()
-        };
+        }
 
         let mut indptr = Vec::with_capacity(n_regions + 1);
         let mut total_nnz = 0usize;
@@ -1109,6 +1325,23 @@ impl ReductionPlan {
             cell_indices,
             weights: plan_weights,
         })
+    }
+
+    /// Returns positive finite weight sum per region (used for `min_valid_frac` coverage ratios).
+    pub fn region_total_weights(&self) -> Vec<f64> {
+        let mut totals = vec![0.0_f64; self.n_regions];
+        for r in 0..self.n_regions {
+            let start = self.indptr[r];
+            let end = self.indptr[r + 1];
+            let mut sum = 0.0_f64;
+            for &w in &self.weights[start..end] {
+                if w.is_finite() && w > 0.0 {
+                    sum += w;
+                }
+            }
+            totals[r] = sum;
+        }
+        totals
     }
 
     /// Streams `data` of shape `(leading_len, n_cells)` into pre-allocated `out` of shape
@@ -1172,12 +1405,26 @@ impl ReductionPlan {
         kind: ReductionKind,
         parallel: bool,
     ) -> Result<Vec<f64>, CoreError> {
+        self.reduce_f64_with_min_valid_frac(data, leading_len, kind, None, parallel)
+    }
+
+    /// Allocates and returns `(leading_len, n_regions)` reduction output from `f64` input
+    /// with optional `min_valid_frac` valid-weight coverage thresholding.
+    pub fn reduce_f64_with_min_valid_frac(
+        &self,
+        data: &[f64],
+        leading_len: usize,
+        kind: ReductionKind,
+        min_valid_frac: Option<f64>,
+        parallel: bool,
+    ) -> Result<Vec<f64>, CoreError> {
         kind.validate()?;
+        validate_min_valid_frac(min_valid_frac)?;
         let out_len = leading_len
             .checked_mul(self.n_regions)
             .ok_or_else(|| CoreError::InvalidGrid("output length overflow".to_string()))?;
         let mut out = vec![0.0f64; out_len];
-        self.reduce_slice_into(data, leading_len, kind, &mut out, parallel)?;
+        self.reduce_slice_into_with_options(data, leading_len, kind, min_valid_frac, &mut out, parallel)?;
         Ok(out)
     }
 
@@ -1189,13 +1436,53 @@ impl ReductionPlan {
         kind: ReductionKind,
         parallel: bool,
     ) -> Result<Vec<f64>, CoreError> {
+        self.reduce_f32_with_min_valid_frac(data, leading_len, kind, None, parallel)
+    }
+
+    /// Allocates and returns `(leading_len, n_regions)` reduction output from `f32` input
+    /// with optional `min_valid_frac` valid-weight coverage thresholding.
+    pub fn reduce_f32_with_min_valid_frac(
+        &self,
+        data: &[f32],
+        leading_len: usize,
+        kind: ReductionKind,
+        min_valid_frac: Option<f64>,
+        parallel: bool,
+    ) -> Result<Vec<f64>, CoreError> {
         kind.validate()?;
+        validate_min_valid_frac(min_valid_frac)?;
         let out_len = leading_len
             .checked_mul(self.n_regions)
             .ok_or_else(|| CoreError::InvalidGrid("output length overflow".to_string()))?;
         let mut out = vec![0.0f64; out_len];
-        self.reduce_slice_into(data, leading_len, kind, &mut out, parallel)?;
+        self.reduce_slice_into_with_options(data, leading_len, kind, min_valid_frac, &mut out, parallel)?;
         Ok(out)
+    }
+
+    /// Evaluates multiple reduction statistics in a single memory pass over `f64` input,
+    /// returning flattened `(kinds.len(), leading_len, n_regions)` output.
+    pub fn reduce_multi_f64(
+        &self,
+        data: &[f64],
+        leading_len: usize,
+        kinds: &[ReductionKind],
+        min_valid_frac: Option<f64>,
+        parallel: bool,
+    ) -> Result<Vec<f64>, CoreError> {
+        self.reduce_multi_slice(data, leading_len, kinds, min_valid_frac, parallel)
+    }
+
+    /// Evaluates multiple reduction statistics in a single memory pass over `f32` input,
+    /// returning flattened `(kinds.len(), leading_len, n_regions)` output.
+    pub fn reduce_multi_f32(
+        &self,
+        data: &[f32],
+        leading_len: usize,
+        kinds: &[ReductionKind],
+        min_valid_frac: Option<f64>,
+        parallel: bool,
+    ) -> Result<Vec<f64>, CoreError> {
+        self.reduce_multi_slice(data, leading_len, kinds, min_valid_frac, parallel)
     }
 
     fn reduce_slice_into<T: SampleFloat>(
@@ -1206,7 +1493,20 @@ impl ReductionPlan {
         out: &mut [f64],
         parallel: bool,
     ) -> Result<(), CoreError> {
+        self.reduce_slice_into_with_options(data, leading_len, kind, None, out, parallel)
+    }
+
+    fn reduce_slice_into_with_options<T: SampleFloat>(
+        &self,
+        data: &[T],
+        leading_len: usize,
+        kind: ReductionKind,
+        min_valid_frac: Option<f64>,
+        out: &mut [f64],
+        parallel: bool,
+    ) -> Result<(), CoreError> {
         kind.validate()?;
+        let mvf = validate_min_valid_frac(min_valid_frac)?;
         let expected_in = leading_len
             .checked_mul(self.n_cells)
             .ok_or_else(|| CoreError::InvalidGrid("input data length overflow".to_string()))?;
@@ -1231,17 +1531,29 @@ impl ReductionPlan {
             return Ok(());
         }
         if self.n_cells == 0 {
-            let fill = empty_region_value(kind);
+            let fill = if mvf.is_some_and(|v| v > 0.0) && !matches!(kind, ReductionKind::Count) {
+                f64::NAN
+            } else {
+                empty_region_value(kind)
+            };
             out.fill(fill);
             return Ok(());
         }
+
+        let need_mvf = mvf.is_some_and(|v| v > 0.0) && !matches!(kind, ReductionKind::Count);
+        let region_totals = if need_mvf {
+            Some(self.region_total_weights())
+        } else {
+            None
+        };
 
         let reduce_one_region = |grid: &[T], r: usize, scratch: &mut Vec<(f64, f64)>| -> f64 {
             let start = self.indptr[r];
             let end = self.indptr[r + 1];
             let cells = &self.cell_indices[start..end];
             let ws = &self.weights[start..end];
-            reduce_region_seq(grid, cells, ws, kind, scratch)
+            let total_w = region_totals.as_ref().map_or(0.0, |t| t[r]);
+            reduce_region_seq(grid, cells, ws, kind, need_mvf.then_some((mvf.unwrap_or(0.0), total_w)), scratch)
         };
 
         let reduce_one_region_par = |grid: &[T], r: usize, scratch: &mut Vec<(f64, f64)>| -> f64 {
@@ -1253,6 +1565,13 @@ impl ReductionPlan {
             }
             let cells = &self.cell_indices[start..end];
             let ws = &self.weights[start..end];
+            let total_w = region_totals.as_ref().map_or(0.0, |t| t[r]);
+            let mvf_gate = need_mvf.then_some((mvf.unwrap_or(0.0), total_w));
+            if let Some((_, tw)) = mvf_gate {
+                if tw <= 0.0 {
+                    return f64::NAN;
+                }
+            }
             match kind {
                 ReductionKind::Mean => {
                     let (num, den) = cells
@@ -1271,26 +1590,39 @@ impl ReductionPlan {
                             (n, d)
                         })
                         .reduce(|| (0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
-                    if den > 0.0 {
+                    if coverage_insufficient(den, total_w, need_mvf.then_some(mvf.unwrap_or(0.0))) {
+                        f64::NAN
+                    } else if den > 0.0 {
                         num / den
                     } else {
                         f64::NAN
                     }
                 }
-                ReductionKind::Sum => cells
-                    .par_chunks(REDUCE_REGION_PAR_CHUNK)
-                    .zip(ws.par_chunks(REDUCE_REGION_PAR_CHUNK))
-                    .map(|(c_chunk, w_chunk)| {
-                        let mut s = 0.0_f64;
-                        for (&idx, &w) in c_chunk.iter().zip(w_chunk.iter()) {
-                            let v = grid[idx as usize].to_f64();
-                            if v.is_finite() {
-                                s += v * w;
+                ReductionKind::Sum => {
+                    let (sum, vw) = cells
+                        .par_chunks(REDUCE_REGION_PAR_CHUNK)
+                        .zip(ws.par_chunks(REDUCE_REGION_PAR_CHUNK))
+                        .map(|(c_chunk, w_chunk)| {
+                            let mut s = 0.0_f64;
+                            let mut d = 0.0_f64;
+                            for (&idx, &w) in c_chunk.iter().zip(w_chunk.iter()) {
+                                let v = grid[idx as usize].to_f64();
+                                if v.is_finite() {
+                                    s += v * w;
+                                    if need_mvf && w.is_finite() && w > 0.0 {
+                                        d += w;
+                                    }
+                                }
                             }
-                        }
-                        s
-                    })
-                    .sum(),
+                            (s, d)
+                        })
+                        .reduce(|| (0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
+                    if need_mvf && coverage_insufficient(vw, total_w, mvf) {
+                        f64::NAN
+                    } else {
+                        sum
+                    }
+                }
                 ReductionKind::Count => {
                     let cnt: usize = cells
                         .par_chunks(REDUCE_REGION_PAR_CHUNK)
@@ -1318,62 +1650,82 @@ impl ReductionPlan {
                             a
                         })
                         .reduce(VarAccum::default, VarAccum::merge);
-                    if matches!(kind, ReductionKind::Std { .. }) {
+                    if need_mvf && coverage_insufficient(acc.w_sum, total_w, mvf) {
+                        f64::NAN
+                    } else if matches!(kind, ReductionKind::Std { .. }) {
                         acc.finalize_std(ddof)
                     } else {
                         acc.finalize_var(ddof)
                     }
                 }
                 ReductionKind::Min => {
-                    let m = cells
+                    let (m, vw) = cells
                         .par_chunks(REDUCE_REGION_PAR_CHUNK)
-                        .map(|c_chunk| {
+                        .zip(ws.par_chunks(REDUCE_REGION_PAR_CHUNK))
+                        .map(|(c_chunk, w_chunk)| {
                             let mut local = f64::INFINITY;
-                            for &idx in c_chunk {
+                            let mut d = 0.0_f64;
+                            for (&idx, &w) in c_chunk.iter().zip(w_chunk.iter()) {
                                 let v = grid[idx as usize].to_f64();
-                                if v.is_finite() && v < local {
-                                    local = v;
+                                if v.is_finite() {
+                                    if v < local {
+                                        local = v;
+                                    }
+                                    if need_mvf && w.is_finite() && w > 0.0 {
+                                        d += w;
+                                    }
                                 }
                             }
-                            local
+                            (local, d)
                         })
-                        .reduce(|| f64::INFINITY, f64::min);
-                    if m.is_finite() {
-                        m
-                    } else {
+                        .reduce(|| (f64::INFINITY, 0.0), |a, b| (a.0.min(b.0), a.1 + b.1));
+                    if (need_mvf && coverage_insufficient(vw, total_w, mvf)) || !m.is_finite() {
                         f64::NAN
+                    } else {
+                        m
                     }
                 }
                 ReductionKind::Max => {
-                    let m = cells
+                    let (m, vw) = cells
                         .par_chunks(REDUCE_REGION_PAR_CHUNK)
-                        .map(|c_chunk| {
+                        .zip(ws.par_chunks(REDUCE_REGION_PAR_CHUNK))
+                        .map(|(c_chunk, w_chunk)| {
                             let mut local = f64::NEG_INFINITY;
-                            for &idx in c_chunk {
+                            let mut d = 0.0_f64;
+                            for (&idx, &w) in c_chunk.iter().zip(w_chunk.iter()) {
                                 let v = grid[idx as usize].to_f64();
-                                if v.is_finite() && v > local {
-                                    local = v;
+                                if v.is_finite() {
+                                    if v > local {
+                                        local = v;
+                                    }
+                                    if need_mvf && w.is_finite() && w > 0.0 {
+                                        d += w;
+                                    }
                                 }
                             }
-                            local
+                            (local, d)
                         })
-                        .reduce(|| f64::NEG_INFINITY, f64::max);
-                    if m.is_finite() {
-                        m
-                    } else {
+                        .reduce(|| (f64::NEG_INFINITY, 0.0), |a, b| (a.0.max(b.0), a.1 + b.1));
+                    if (need_mvf && coverage_insufficient(vw, total_w, mvf)) || !m.is_finite() {
                         f64::NAN
+                    } else {
+                        m
                     }
                 }
                 ReductionKind::Quantile { q } => {
                     scratch.clear();
                     scratch.reserve(cells.len().saturating_sub(scratch.capacity()));
+                    let mut vw = 0.0_f64;
                     for (&idx, &w) in cells.iter().zip(ws.iter()) {
                         let v = grid[idx as usize].to_f64();
                         if v.is_finite() && w.is_finite() && w > 0.0 {
+                            vw += w;
                             scratch.push((v, w));
                         }
                     }
-                    if scratch.len() >= REDUCE_REGION_PAR_CHUNK {
+                    if need_mvf && coverage_insufficient(vw, total_w, mvf) {
+                        f64::NAN
+                    } else if scratch.len() >= REDUCE_REGION_PAR_CHUNK {
                         scratch.par_sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
                         compute_quantile_presorted(scratch, q)
                     } else {
@@ -1424,6 +1776,172 @@ impl ReductionPlan {
         }
 
         Ok(())
+    }
+
+    fn reduce_multi_slice<T: SampleFloat>(
+        &self,
+        data: &[T],
+        leading_len: usize,
+        kinds: &[ReductionKind],
+        min_valid_frac: Option<f64>,
+        parallel: bool,
+    ) -> Result<Vec<f64>, CoreError> {
+        for &k in kinds {
+            k.validate()?;
+        }
+        let mvf = validate_min_valid_frac(min_valid_frac)?;
+        let expected_in = leading_len
+            .checked_mul(self.n_cells)
+            .ok_or_else(|| CoreError::InvalidGrid("input data length overflow".to_string()))?;
+        if data.len() != expected_in {
+            return Err(CoreError::InvalidGrid(format!(
+                "data length ({}) does not match leading_len * n_cells ({})",
+                data.len(),
+                expected_in
+            )));
+        }
+        let n_stats = kinds.len();
+        let stride_t_r = leading_len
+            .checked_mul(self.n_regions)
+            .ok_or_else(|| CoreError::InvalidGrid("output slice length overflow".to_string()))?;
+        let out_len = n_stats
+            .checked_mul(stride_t_r)
+            .ok_or_else(|| CoreError::InvalidGrid("multi-stat output overflow".to_string()))?;
+        let mut out = vec![0.0_f64; out_len];
+        if n_stats == 0 || leading_len == 0 || self.n_regions == 0 {
+            return Ok(out);
+        }
+        if self.n_cells == 0 {
+            let gate = mvf.is_some_and(|v| v > 0.0);
+            for (s_idx, &kind) in kinds.iter().enumerate() {
+                let fill = if gate && !matches!(kind, ReductionKind::Count) {
+                    f64::NAN
+                } else {
+                    empty_region_value(kind)
+                };
+                out[s_idx * stride_t_r..(s_idx + 1) * stride_t_r].fill(fill);
+            }
+            return Ok(out);
+        }
+
+        let flags = MultiFlags::from_kinds(kinds);
+        let region_totals = self.region_total_weights();
+        let eval_slice_region = |grid: &[T],
+                                 r: usize,
+                                 scratch: &mut Vec<(f64, f64)>|
+         -> (MultiAccum, bool) {
+            let start = self.indptr[r];
+            let end = self.indptr[r + 1];
+            let cells = &self.cell_indices[start..end];
+            let ws = &self.weights[start..end];
+            let mut acc = MultiAccum::default();
+            if flags.need_samples {
+                scratch.clear();
+                for (&idx, &w) in cells.iter().zip(ws.iter()) {
+                    let v = grid[idx as usize].to_f64();
+                    acc.push(v, w, flags);
+                    if v.is_finite() && w.is_finite() && w > 0.0 {
+                        scratch.push((v, w));
+                    }
+                }
+                if scratch.len() > 1 {
+                    scratch.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                }
+                (acc, true)
+            } else {
+                for (&idx, &w) in cells.iter().zip(ws.iter()) {
+                    acc.push(grid[idx as usize].to_f64(), w, flags);
+                }
+                (acc, false)
+            }
+        };
+
+        let threads = rayon::current_num_threads();
+        let use_par = parallel && threads > 1;
+        let out_ptr = out.as_mut_ptr() as usize;
+
+        if use_par && leading_len >= 4 {
+            (0..leading_len).into_par_iter().for_each_init(
+                Vec::<(f64, f64)>::new,
+                |scratch, t| {
+                    let grid = &data[t * self.n_cells..(t + 1) * self.n_cells];
+                    let ptr = out_ptr as *mut f64;
+                    let mut tmp = vec![0.0_f64; n_stats];
+                    for (r, &total_w) in region_totals.iter().enumerate() {
+                        let (acc, has_samples) = eval_slice_region(grid, r, scratch);
+                        let samples_ref = if has_samples { scratch.as_slice() } else { &[] };
+                        finalize_multi_slice(
+                            &acc,
+                            samples_ref,
+                            kinds,
+                            total_w,
+                            mvf,
+                            1,
+                            0,
+                            &mut tmp,
+                        );
+                        let base_idx = t * self.n_regions + r;
+                        for (s_idx, &val) in tmp.iter().enumerate() {
+                            // SAFETY: Each `(t, r)` pair maps to disjoint slots `s_idx * stride_t_r + t * n_regions + r`.
+                            unsafe {
+                                *ptr.add(s_idx * stride_t_r + base_idx) = val;
+                            }
+                        }
+                    }
+                },
+            );
+        } else if use_par && self.nnz() >= REDUCE_PAR_NNZ_THRESHOLD && self.n_regions >= 2 {
+            for t in 0..leading_len {
+                let grid = &data[t * self.n_cells..(t + 1) * self.n_cells];
+                (0..self.n_regions).into_par_iter().for_each_init(
+                    Vec::<(f64, f64)>::new,
+                    |scratch, r| {
+                        let (acc, has_samples) = eval_slice_region(grid, r, scratch);
+                        let samples_ref = if has_samples { scratch.as_slice() } else { &[] };
+                        let mut tmp = vec![0.0_f64; n_stats];
+                        finalize_multi_slice(
+                            &acc,
+                            samples_ref,
+                            kinds,
+                            region_totals[r],
+                            mvf,
+                            1,
+                            0,
+                            &mut tmp,
+                        );
+                        let ptr = out_ptr as *mut f64;
+                        let base_idx = t * self.n_regions + r;
+                        for (s_idx, &val) in tmp.iter().enumerate() {
+                            // SAFETY: `r` is unique per task in `0..self.n_regions`.
+                            unsafe {
+                                *ptr.add(s_idx * stride_t_r + base_idx) = val;
+                            }
+                        }
+                    },
+                );
+            }
+        } else {
+            let mut scratch = Vec::new();
+            for t in 0..leading_len {
+                let grid = &data[t * self.n_cells..(t + 1) * self.n_cells];
+                for (r, &total_w) in region_totals.iter().enumerate() {
+                    let (acc, has_samples) = eval_slice_region(grid, r, &mut scratch);
+                    let samples_ref = if has_samples { scratch.as_slice() } else { &[] };
+                    finalize_multi_slice(
+                        &acc,
+                        samples_ref,
+                        kinds,
+                        total_w,
+                        mvf,
+                        stride_t_r,
+                        t * self.n_regions + r,
+                        &mut out,
+                    );
+                }
+            }
+        }
+
+        Ok(out)
     }
 }
 
@@ -1583,8 +2101,20 @@ fn reduce_region_seq<T: SampleFloat>(
     cells: &[u32],
     ws: &[f64],
     kind: ReductionKind,
+    mvf_gate: Option<(f64, f64)>,
     scratch: &mut Vec<(f64, f64)>,
 ) -> f64 {
+    if let Some((mvf, tw)) = mvf_gate {
+        if mvf > 0.0 && tw <= 0.0 {
+            return f64::NAN;
+        }
+    }
+    let check_cov = |vw: f64| -> bool {
+        match mvf_gate {
+            Some((mvf, tw)) => coverage_insufficient(vw, tw, Some(mvf)),
+            None => false,
+        }
+    };
     match kind {
         ReductionKind::Mean => {
             let mut num = 0.0_f64;
@@ -1596,7 +2126,9 @@ fn reduce_region_seq<T: SampleFloat>(
                     den += w;
                 }
             }
-            if den > 0.0 {
+            if check_cov(den) {
+                f64::NAN
+            } else if den > 0.0 {
                 num / den
             } else {
                 f64::NAN
@@ -1604,13 +2136,22 @@ fn reduce_region_seq<T: SampleFloat>(
         }
         ReductionKind::Sum => {
             let mut sum = 0.0_f64;
+            let mut vw = 0.0_f64;
+            let track = mvf_gate.is_some();
             for (&idx, &w) in cells.iter().zip(ws.iter()) {
                 let v = grid[idx as usize].to_f64();
                 if v.is_finite() {
                     sum += v * w;
+                    if track && w.is_finite() && w > 0.0 {
+                        vw += w;
+                    }
                 }
             }
-            sum
+            if check_cov(vw) {
+                f64::NAN
+            } else {
+                sum
+            }
         }
         ReductionKind::Count => {
             let mut cnt = 0usize;
@@ -1626,7 +2167,9 @@ fn reduce_region_seq<T: SampleFloat>(
             for (&idx, &w) in cells.iter().zip(ws.iter()) {
                 acc.push(grid[idx as usize].to_f64(), w);
             }
-            if matches!(kind, ReductionKind::Std { .. }) {
+            if check_cov(acc.w_sum) {
+                f64::NAN
+            } else if matches!(kind, ReductionKind::Std { .. }) {
                 acc.finalize_std(ddof)
             } else {
                 acc.finalize_var(ddof)
@@ -1634,41 +2177,61 @@ fn reduce_region_seq<T: SampleFloat>(
         }
         ReductionKind::Min => {
             let mut best = f64::INFINITY;
-            for &idx in cells {
+            let mut vw = 0.0_f64;
+            let track = mvf_gate.is_some();
+            for (&idx, &w) in cells.iter().zip(ws.iter()) {
                 let v = grid[idx as usize].to_f64();
-                if v.is_finite() && v < best {
-                    best = v;
+                if v.is_finite() {
+                    if v < best {
+                        best = v;
+                    }
+                    if track && w.is_finite() && w > 0.0 {
+                        vw += w;
+                    }
                 }
             }
-            if best.is_finite() {
-                best
-            } else {
+            if check_cov(vw) || !best.is_finite() {
                 f64::NAN
+            } else {
+                best
             }
         }
         ReductionKind::Max => {
             let mut best = f64::NEG_INFINITY;
-            for &idx in cells {
+            let mut vw = 0.0_f64;
+            let track = mvf_gate.is_some();
+            for (&idx, &w) in cells.iter().zip(ws.iter()) {
                 let v = grid[idx as usize].to_f64();
-                if v.is_finite() && v > best {
-                    best = v;
+                if v.is_finite() {
+                    if v > best {
+                        best = v;
+                    }
+                    if track && w.is_finite() && w > 0.0 {
+                        vw += w;
+                    }
                 }
             }
-            if best.is_finite() {
-                best
-            } else {
+            if check_cov(vw) || !best.is_finite() {
                 f64::NAN
+            } else {
+                best
             }
         }
         ReductionKind::Quantile { q } => {
             scratch.clear();
+            let mut vw = 0.0_f64;
             for (&idx, &w) in cells.iter().zip(ws.iter()) {
                 let v = grid[idx as usize].to_f64();
                 if v.is_finite() && w.is_finite() && w > 0.0 {
+                    vw += w;
                     scratch.push((v, w));
                 }
             }
-            compute_quantile_unsorted(scratch, q)
+            if check_cov(vw) {
+                f64::NAN
+            } else {
+                compute_quantile_unsorted(scratch, q)
+            }
         }
     }
 }

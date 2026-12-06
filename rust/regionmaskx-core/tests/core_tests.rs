@@ -2143,3 +2143,239 @@ fn test_rectilinear_active_regions_and_subset_into_apis() {
         }
     }
 }
+
+#[test]
+fn test_tripolar_bounds_polar_cap_and_zero_copy_curvilinear() {
+    // Build a synthetic (24, 36) tripolar-like grid with:
+    // - antimeridian seam + ±180.00002 float32-like overshoot
+    // - north fold y-jumps (> 180 deg) near 89.95°N
+    // - degenerate land-pole pinch (NaN neighbor next to finite ocean border)
+    let n_lat = 24usize;
+    let n_lon = 36usize;
+    let plane = n_lat * n_lon;
+    let mut lon = vec![0.0_f64; plane];
+    let mut lat = vec![0.0_f64; plane];
+    for r in 0..n_lat {
+        for c in 0..n_lon {
+            let idx = r * n_lon + c;
+            // Start near +170°E wrapping across ±180° seam to test antimeridian tiles
+            let base_lon = 170.0 + (c as f64) * 10.0;
+            let wrapped = ((base_lon + 180.0).rem_euclid(360.0)) - 180.0;
+            let lx = if c == 1 {
+                180.00002
+            } else if c == 2 {
+                -180.00002
+            } else {
+                wrapped
+            };
+            let mut ly = -60.0 + (r as f64) * (149.95 / ((n_lat - 1) as f64));
+            // North fold at top row r == n_lat - 1: fold across 89.95°N onto opposite hemisphere
+            let final_lon = if r == n_lat - 1 && (c % 2 == 1) {
+                ly = 89.95;
+                ((lx + 180.0 + 180.0).rem_euclid(360.0)) - 180.0
+            } else {
+                lx
+            };
+            lon[idx] = final_lon;
+            lat[idx] = ly;
+        }
+    }
+    // Land-pole pinch: NaN neighbor at (r=12, c=10) next to finite coastal cells
+    lon[12 * n_lon + 10] = f64::NAN;
+    lat[12 * n_lon + 10] = f64::NAN;
+
+    let (lon_b, lat_b) = infer_curvilinear_bounds(&lon, &lat, (n_lat, n_lon)).unwrap();
+    assert_eq!(lon_b.len(), (n_lat + 1) * (n_lon + 1));
+    // Border cell adjacent to NaN land pinch (r=12, c=11) must remain finite via extrap fallback
+    let top_border_idx = n_lat * (n_lon + 1) + 5;
+    assert!(lon_b[top_border_idx].is_finite() && lat_b[top_border_idx].is_finite());
+    // North fold top corners must stay near 89..90°N (not blown up across pole)
+    for c in 0..=n_lon {
+        let b_lat = lat_b[n_lat * (n_lon + 1) + c];
+        if b_lat.is_finite() {
+            assert!((82.0..=90.0).contains(&b_lat), "unexpected top bound lat {b_lat}");
+        }
+    }
+
+    // Regions:
+    // 0: Polar cap with >360° coastal wiggle across ±180° (PoleMode::North, >= 68..74°N)
+    // 1: Mid-latitude complementary band [-180..180] x [20..68] (Wait: simple open polar cap + box)
+    // 2: Far empty region outside grid lat [-89..-80]
+    let cap_lons = [
+        -180.0, 176.0, -176.0, -90.0, 0.0, 90.0, 176.0, 180.0,
+    ];
+    let cap_lats = [70.0, 72.0, 74.0, 70.0, 70.0, 70.0, 70.0, 70.0];
+    let mut builder = RegionArenaBuilder::new();
+    builder
+        .push_region(0, "ArcticCap", "AC", None, &[(&cap_lons, &cap_lats, vec![])])
+        .unwrap();
+    builder
+        .push_region(
+            1,
+            "MidBox",
+            "MB",
+            None,
+            &[(&[165.0, 195.0, 195.0, 165.0], &[-10.0, -10.0, 30.0, 30.0], vec![])],
+        )
+        .unwrap();
+    builder
+        .push_region(
+            2,
+            "EmptySouth",
+            "ES",
+            None,
+            &[(&[0.0, 10.0, 10.0, 0.0], &[-88.0, -88.0, -82.0, -82.0], vec![])],
+        )
+        .unwrap();
+    let regions = PreparedRegions::new(builder.build()).unwrap();
+
+    for parallel in [false, true] {
+        let opts = MaskOptions {
+            area_mode: AreaMode::Spherical,
+            parallel,
+            ..Default::default()
+        };
+
+        // 2D bool & 2-phase 3D bool parity
+        let dense_b = regions
+            .mask_curvilinear_3d_bool(&lon, &lat, (n_lat, n_lon), opts)
+            .unwrap();
+        let act_b = regions
+            .active_curvilinear_bool_regions(&lon, &lat, (n_lat, n_lon), opts)
+            .unwrap();
+        assert_eq!(act_b, vec![0, 1]);
+        let mut sub_b = vec![255u8; act_b.len() * plane];
+        regions
+            .mask_curvilinear_3d_bool_subset_into(&lon, &lat, (n_lat, n_lon), opts, &act_b, &mut sub_b)
+            .unwrap();
+        assert_eq!(sub_b, dense_b[..2 * plane]);
+
+        // Polar cap cells at r == n_lat - 2 (~83°N) must be marked inside ArcticCap (0)
+        for c in 0..n_lon {
+            assert_eq!(sub_b[(n_lat - 2) * n_lon + c], 1);
+        }
+
+        // 2-phase 3D frac parity (f32 and f64) & no >1.0 polar double counting
+        let dense_f64 = regions
+            .mask_curvilinear_3d_frac_f64(&lon_b, &lat_b, (n_lat, n_lon), opts)
+            .unwrap();
+        for &v in &dense_f64 {
+            assert!((0.0..=1.0).contains(&v));
+        }
+        let act_f64 = regions
+            .active_curvilinear_frac_f64_regions(&lon_b, &lat_b, (n_lat, n_lon), opts)
+            .unwrap();
+        assert_eq!(act_f64, vec![0, 1]);
+        let mut sub_f64 = vec![9.0_f64; act_f64.len() * plane];
+        regions
+            .mask_curvilinear_3d_frac_f64_subset_into(
+                &lon_b,
+                &lat_b,
+                (n_lat, n_lon),
+                opts,
+                &act_f64,
+                &mut sub_f64,
+            )
+            .unwrap();
+        assert_eq!(sub_f64, dense_f64[..2 * plane]);
+
+        let act_f32 = regions
+            .active_curvilinear_frac_regions(&lon_b, &lat_b, (n_lat, n_lon), opts)
+            .unwrap();
+        let mut sub_f32 = vec![9.0_f32; act_f32.len() * plane];
+        regions
+            .mask_curvilinear_3d_frac_subset_into(
+                &lon_b,
+                &lat_b,
+                (n_lat, n_lon),
+                opts,
+                &act_f32,
+                &mut sub_f32,
+            )
+            .unwrap();
+        for (a, b) in sub_f64.iter().zip(sub_f32.iter()) {
+            assert!((*a as f32 - *b).abs() <= 1e-6);
+        }
+
+        // Streaming min_frac (including 0.0 -> strictly > 0.0)
+        for mf in [0.0, 0.5] {
+            let m_i32 = regions
+                .mask_curvilinear_i32_min_frac(&lon_b, &lat_b, (n_lat, n_lon), mf, opts)
+                .unwrap();
+            let mut m_i32_into = vec![99i32; plane];
+            regions
+                .mask_curvilinear_i32_min_frac_into(
+                    &lon_b,
+                    &lat_b,
+                    (n_lat, n_lon),
+                    mf,
+                    opts,
+                    &mut m_i32_into,
+                )
+                .unwrap();
+            assert_eq!(m_i32, m_i32_into);
+
+            let dense_mf = regions
+                .mask_curvilinear_3d_bool_min_frac(&lon_b, &lat_b, (n_lat, n_lon), mf, opts)
+                .unwrap();
+            let act_mf = regions
+                .active_curvilinear_min_frac_regions(&lon_b, &lat_b, (n_lat, n_lon), mf, opts)
+                .unwrap();
+            let mut sub_mf = vec![255u8; act_mf.len() * plane];
+            regions
+                .mask_curvilinear_3d_bool_min_frac_subset_into(
+                    &lon_b,
+                    &lat_b,
+                    (n_lat, n_lon),
+                    mf,
+                    opts,
+                    &act_mf,
+                    &mut sub_mf,
+                )
+                .unwrap();
+            assert_eq!(act_mf, vec![0, 1]);
+            assert_eq!(sub_mf, dense_mf[..2 * plane]);
+            for c in 0..plane {
+                let pass0 = if mf == 0.0 {
+                    dense_f64[c] > 0.0
+                } else {
+                    dense_f64[c] >= mf - 1e-12
+                };
+                assert_eq!(dense_mf[c] != 0, pass0);
+            }
+        }
+    }
+}
+
+#[test]
+fn test_quads_bowtie_guard_and_sequential_unwrap() {
+    let mut builder = RegionArenaBuilder::new();
+    builder
+        .push_region(
+            0,
+            "All",
+            "ALL",
+            None,
+            &[(&[-180.0, 180.0, 180.0, -180.0], &[-90.0, -90.0, 90.0, 90.0], vec![])],
+        )
+        .unwrap();
+    let regions = PreparedRegions::new(builder.build()).unwrap();
+    let opts = MaskOptions {
+        area_mode: AreaMode::Planar,
+        parallel: false,
+        ..Default::default()
+    };
+
+    // Cell 0: valid antimeridian-straddling quad (179 -> -179 -> -179 -> 179)
+    // Cell 1: self-intersecting bowtie quad (0,0)->(1,1)->(1,0)->(0,1) -> rejected (0.0, no double-count)
+    let quads = [
+        179.0, 10.0, -179.0, 10.0, -179.0, 12.0, 179.0, 12.0, // valid
+        0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, // bowtie
+    ];
+    let mut out = vec![0.0_f64; 2];
+    regions
+        .mask_quads_3d_frac_f64_into(&quads, 2, opts, &mut out)
+        .unwrap();
+    assert!((out[0] - 1.0).abs() < 1e-12);
+    assert_eq!(out[1], 0.0);
+}

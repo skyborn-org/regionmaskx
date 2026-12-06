@@ -24,7 +24,7 @@
   <a href="https://github.com/skyborn-org/regionmaskx/actions/workflows/ci.yml"><img src="https://github.com/skyborn-org/regionmaskx/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/skyborn-org/regionmaskx/actions/workflows/security.yml"><img src="https://github.com/skyborn-org/regionmaskx/actions/workflows/security.yml/badge.svg" alt="Security Audit" /></a>
   <a href="https://github.com/skyborn-org/regionmaskx/actions/workflows/build-wheels.yml"><img src="https://github.com/skyborn-org/regionmaskx/actions/workflows/build-wheels.yml/badge.svg" alt="Build Wheels" /></a>
-  <a href="https://regionmaskx.readthedocs.io/en/latest/"><img src="https://img.shields.io/badge/docs-Read_the_Docs-0D9488?style=flat-square" alt="docs: Read the Docs" /></a>
+  <a href="https://regionmaskx.readthedocs.io/en/latest/"><img src="https://img.shields.io/badge/docs-Read_the_Docs-036BA0?style=flat-square" alt="docs: Read the Docs" /></a>
   <img src="https://img.shields.io/badge/macOS_%C2%B7_Linux_%C2%B7_Windows-101014?style=flat-square" alt="macOS · Linux · Windows" />
   <a href="https://github.com/skyborn-org/regionmaskx/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-475569?style=flat-square" alt="Apache-2.0" /></a>
 </p>
@@ -43,7 +43,7 @@
   <img src="https://raw.githubusercontent.com/skyborn-org/regionmaskx/main/docs/assets/regionmaskx-demo.gif" alt="regionmaskx overview — pure-Rust spatial masking, analytical fractional overlap, HEALPix quadtree, and fused zonal stats" width="100%" />
 </p>
 <p align="center">
-  <sub><i>Launch showcase reel — <a href="https://github.com/skyborn-org/regionmaskx/blob/main/docs/assets/regionmaskx-promo.mp4">watch 1080p60 MP4 with soundtrack</a></i></sub>
+  <sub><i>22.50 s launch film showcase — <a href="https://github.com/skyborn-org/regionmaskx/blob/main/docs/assets/regionmaskx-promo.mp4">watch 1080p60 MP4 with soundtrack</a></i></sub>
 </p>
 
 ---
@@ -51,7 +51,7 @@
 <a id="highlights"></a>
 ## Highlights
 
-- **Zero C/GDAL/GEOS Runtime Dependencies**: Powered by a 4-crate pure-Rust workspace (`regionmaskx-core`, `regionmaskx-defc`, `regionmaskx-registry`, `regionmaskx-py`) inside a `< 3 MiB` wheel (`cp310–cp315`, 24 cross-platform wheels), with `numpy` as the only required Python dependency and strict PEP 562 lazy imports (`~13.6 ms` cold import).
+- **Zero C/GDAL/GEOS Runtime Dependencies**: Powered by a 4-crate pure-Rust workspace (`regionmaskx-core`, `regionmaskx-defc`, `regionmaskx-registry`, `regionmaskx-py`) inside a `< 3 MiB` wheel (`cp310–cp315`, 30 cross-platform wheels including Linux `x86_64` + `aarch64`), with `numpy` as the only required Python dependency and strict PEP 562 lazy imports (`~13.6 ms` cold import).
 - **16-Dataset Offline `RMXR` v2 Region Registry**: Ships `giorgi`, `srex`, `prudence`, `climate_indices` (11 NOAA/WMO indices), `continents` (7), `htap` (15 Tier-1 receptor regions), IPCC `ar6` (`all`, `land`, `ocean`), and Natural Earth `110m`/`50m` (`v5_1_2` and `v5_0_0`) in a single `<= 1.5 MiB` `RMXR` v2 `zstd -19` pack with a per-dataset Table of Contents (TOC), BLAKE3 checksums, and sub-millisecond lazy decoding (`< 0.6 ms`).
 - **Low-Memory Masks, `min_frac` & Native `drop=True`**:
   - 2D masks default to `int16` (`-1` sentinel, `4×` smaller than `float64` + `NaN`), with `int32` auto-promotion, `dtype="str"` label arrays, and opt-in `dtype="float64"` parity.
@@ -68,7 +68,7 @@
 <a id="benchmarks"></a>
 ## Benchmarks
 
-Measured against `regionmask 0.13.0` (`xarray 2026.2.0`, `numpy 2.4.2`) in isolated child processes on a 40-core `x86_64` Linux server (median of 3 runs; full methodology in [`docs/benchmarks.md`](docs/benchmarks.md)):
+Measured against `regionmask 0.13.0` (`xarray 2026.2.0`, `numpy 2.4.2`) in isolated child processes on a 40-core `x86_64` Linux server (median of 3 runs; full methodology in [`docs/benchmarks.md`](https://github.com/skyborn-org/regionmaskx/blob/main/docs/benchmarks.md)):
 
 <p align="center">
   <picture>
@@ -80,11 +80,11 @@ Measured against `regionmask 0.13.0` (`xarray 2026.2.0`, `numpy 2.4.2`) in isola
 
 | Workload | `regionmask 0.13.0` (Time / Peak RSS) | `regionmaskx` (Time / Peak RSS) | Speedup | RSS Saving |
 | :--- | ---: | ---: | ---: | ---: |
-| CESM2LE `(600, 192, 288)` `f32` · AR6 mean (58) | `22.906 s` / `17,152.4 MiB` | **`11.06 ms`** / **`629.8 MiB`** | **`2,070×`** | **`27.2×`** |
-| CESM2LE `(600, 192, 288)` `f32` · AR6 `regional_std(ddof=1)` | `46.985 s` / `932.3 MiB` | **`23.61 ms`** / **`599.0 MiB`** | **`1,990×`** | `1.6×` |
-| CESM2LE `(600, 192, 288)` `f32` · AR6 `regional_quantile(0.9)` | `22.648 s` / `616.3 MiB` | **`84.07 ms`** / **`598.7 MiB`** | **`269×`** | `1.0×` |
+| Model ensemble `(600, 192, 288)` `f32` · AR6 mean (58) | `22.906 s` / `17,152.4 MiB` | **`11.06 ms`** / **`629.8 MiB`** | **`2,070×`** | **`27.2×`** |
+| Model ensemble `(600, 192, 288)` `f32` · AR6 `regional_std(ddof=1)` | `46.985 s` / `932.3 MiB` | **`23.61 ms`** / **`599.0 MiB`** | **`1,990×`** | `1.6×` |
+| Model ensemble `(600, 192, 288)` `f32` · AR6 `regional_quantile(0.9)` | `22.648 s` / `616.3 MiB` | **`84.07 ms`** / **`598.7 MiB`** | **`269×`** | `1.0×` |
 | `0.25° (721 × 1440)` `ar6.all` `mask_3D_frac` vs `frac_approx` | `35.769 s` / `13,273.5 MiB` | **`0.1459 s`** / **`576.1 MiB`** | **`245×`** | **`23.0×`** |
-| `0.1°` MODIS transposed `(3, 3600, 1800)` `(t, lon, lat)` · CN + IN | `4.710 s` / `2,370.2 MiB` | **`28.96 ms`** / **`462.3 MiB`** | **`163×`** | **`5.1×`** |
+| `0.1°` transposed `(3, 3600, 1800)` `(t, lon, lat)` · CN + IN | `4.710 s` / `2,370.2 MiB` | **`28.96 ms`** / **`462.3 MiB`** | **`163×`** | **`5.1×`** |
 | `0.1° (1801 × 3600)` `countries_50` (242) 2D `mask` | `1.1492 s` / `475.8 MiB` | **`20.4 ms`** / **`173.1 MiB`** | **`56×`** | `2.7×` |
 | Native HEALPix `zoom=10` (`12.58M` cells, `nside=1024`) | — | **`507 ms`** / **`182.7 MiB`** | **`0` lon/lat alloc** | Quadtree |
 
@@ -184,7 +184,7 @@ For full interactive examples and API documentation, see the [Documentation on R
     <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/skyborn-org/regionmaskx/main/docs/assets/architecture-pipeline.svg" />
     <img src="https://raw.githubusercontent.com/skyborn-org/regionmaskx/main/docs/assets/architecture-pipeline.svg" alt="Pure-Rust spatial masking and fused zonal reduction pipeline" width="100%" />
   </picture><br />
-  <sub>4-crate Rust workspace: <code>RMXR</code> v2 lazy TOC decoding, spatial engines (scanline, Sutherland–Hodgman, HEALPix quadtree), zero-copy strided / lazy Dask streaming, and GIL-released fused reductions. (<a href="ARCHITECTURE.md">ARCHITECTURE.md</a>)</sub>
+  <sub>4-crate Rust workspace: <code>RMXR</code> v2 lazy TOC decoding, spatial engines (scanline, Sutherland–Hodgman, HEALPix quadtree), zero-copy strided / lazy Dask streaming, and GIL-released fused reductions. (<a href="https://github.com/skyborn-org/regionmaskx/blob/main/ARCHITECTURE.md">ARCHITECTURE.md</a>)</sub>
 </p>
 
 ---
@@ -192,7 +192,7 @@ For full interactive examples and API documentation, see the [Documentation on R
 <a id="development"></a>
 ## Development & RAM-Disk Builds
 
-On macOS, [`tools/with_ramdisk.sh`](tools/with_ramdisk.sh) mounts a 3 GiB APFS RAM disk (`RegionmaskxRAM`) with `.metadata_never_index` and `PYTHONDONTWRITEBYTECODE=1` to avoid SSD write amplification:
+On macOS, [`tools/with_ramdisk.sh`](https://github.com/skyborn-org/regionmaskx/blob/main/tools/with_ramdisk.sh) mounts a 3 GiB APFS RAM disk (`RegionmaskxRAM`) with `.metadata_never_index` and `PYTHONDONTWRITEBYTECODE=1` to avoid SSD write amplification:
 
 ```bash
 ./tools/with_ramdisk.sh cargo test --release --workspace
@@ -200,13 +200,13 @@ On macOS, [`tools/with_ramdisk.sh`](tools/with_ramdisk.sh) mounts a 3 GiB APFS R
 ./tools/with_ramdisk.sh pytest -p no:cacheprovider
 ```
 
-See [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`ARCHITECTURE.md`](ARCHITECTURE.md) for full developer documentation.
+See [`CONTRIBUTING.md`](https://github.com/skyborn-org/regionmaskx/blob/main/CONTRIBUTING.md) and [`ARCHITECTURE.md`](https://github.com/skyborn-org/regionmaskx/blob/main/ARCHITECTURE.md) for full developer documentation.
 
 ---
 
 <a id="license-attribution"></a>
 ## License & Attribution
 
-- Code: [Apache-2.0](LICENSE)
-- Third-party boundary data attributions and upstream notices: [NOTICE](NOTICE)
-- Security policy: [SECURITY.md](SECURITY.md)
+- Code: [Apache-2.0](https://github.com/skyborn-org/regionmaskx/blob/main/LICENSE)
+- Third-party boundary data attributions and upstream notices: [NOTICE](https://github.com/skyborn-org/regionmaskx/blob/main/NOTICE)
+- Security policy: [SECURITY.md](https://github.com/skyborn-org/regionmaskx/blob/main/SECURITY.md)

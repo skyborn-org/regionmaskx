@@ -43,9 +43,25 @@ def is_xarray_object(obj: Any) -> bool:
     return type(obj).__module__.startswith("xarray")
 
 
+def _unwrap_array_data(obj: Any) -> Any:
+    """Extract `.data` from xarray objects without stripping ``np.ma.MaskedArray`` masks."""
+    return obj.data if is_xarray_object(obj) else obj
+
+
+def _coerce_weights_np(w_raw: Any) -> NDArray[Any]:
+    """Convert raw weights (including MaskedArray) to ndarray with masked weights as 0.0."""
+    if isinstance(w_raw, np.ma.MaskedArray):
+        if np.ma.is_masked(w_raw) and np.any(np.ma.getmaskarray(w_raw)):
+            return np.ascontiguousarray(
+                np.ma.filled(w_raw.astype(np.float64, copy=False), 0.0), dtype=np.float64
+            )
+        return np.asarray(np.ma.getdata(w_raw))
+    return np.asarray(w_raw)
+
+
 def is_dask_collection(obj: Any) -> bool:
     """Return True if *obj* (or its underlying data) is Dask-backed without importing dask."""
-    data = getattr(obj, "data", obj)
+    data = _unwrap_array_data(obj)
     return hasattr(data, "chunks") and hasattr(data, "dask")
 
 
@@ -71,7 +87,36 @@ class GridCoords:
 def _as_f64_contiguous(
     arr: Any, name: str, *, allow_nonfinite: bool = False
 ) -> NDArray[np.float64]:
-    out = np.asarray(arr, dtype=np.float64)
+    if isinstance(arr, (str, bytes, bytearray, dict, set, frozenset, bool, np.bool_)):
+        raise TypeError(
+            f"{name} coordinate array must be numeric array-like, got {type(arr).__name__}"
+        )
+    if isinstance(arr, np.ma.MaskedArray):
+        if np.ma.is_masked(arr) and np.any(np.ma.getmaskarray(arr)):
+            if not allow_nonfinite:
+                raise ValueError(f"{name} coordinate array contains masked values")
+            arr = arr.filled(np.nan)
+        else:
+            arr = np.ma.getdata(arr)
+    raw = np.asarray(arr)
+    if raw.dtype.kind in ("b", "S", "U", "c", "M", "m", "V"):
+        raise TypeError(
+            f"{name} coordinate array must have a real numeric dtype, got {raw.dtype}"
+        )
+    if raw.dtype.kind == "O":
+        try:
+            for item in raw.flat:
+                if isinstance(item, (str, bytes, bytearray, dict, set, frozenset, bool, np.bool_)):
+                    raise TypeError(
+                        f"{name} coordinate array must be numeric, got element of type {type(item).__name__}"
+                    )
+            out = np.asarray(raw, dtype=np.float64)
+        except (TypeError, ValueError) as exc:
+            raise TypeError(
+                f"{name} coordinate array must contain numeric values, got dtype {raw.dtype}"
+            ) from exc
+    else:
+        out = np.asarray(raw, dtype=np.float64)
     if not out.flags["C_CONTIGUOUS"]:
         out = np.ascontiguousarray(out, dtype=np.float64)
     if out.size == 0:
@@ -108,10 +153,12 @@ def _maybe_convert_radians(
 
 def _find_cf_coord(obj: Any, axis: str, std_name: str, unit_hint: str, fallbacks: tuple[str, ...]) -> Any:
     coords = obj.coords
+    proj_std_name = "projection_x_coordinate" if axis == "X" else "projection_y_coordinate"
+    valid_std_names = (std_name, proj_std_name)
     # 1. Exact CF attributes
     for _cname, cval in coords.items():
         attrs = getattr(cval, "attrs", {})
-        if attrs.get("standard_name") == std_name or attrs.get("axis") == axis:
+        if attrs.get("standard_name") in valid_std_names or attrs.get("axis") == axis:
             return cval
     # 2. CF units hint
     for _cname, cval in coords.items():
@@ -134,7 +181,7 @@ def _find_cf_coord(obj: Any, axis: str, std_name: str, unit_hint: str, fallbacks
     if data_vars is not None:
         for _vname, vval in data_vars.items():
             attrs = getattr(vval, "attrs", {})
-            if attrs.get("standard_name") == std_name or attrs.get("axis") == axis:
+            if attrs.get("standard_name") in valid_std_names or attrs.get("axis") == axis:
                 return vval
         strict_fallbacks = tuple(n for n in fallbacks if n not in ("x", "y"))
         for name in strict_fallbacks:
@@ -321,6 +368,13 @@ def extract_grid_coords(
 
     if lat is None:
         if not is_xarray_object(lon_or_obj):
+            if isinstance(
+                lon_or_obj, (str, bytes, bytearray, dict, set, frozenset, bool, np.bool_)
+            ):
+                raise TypeError(
+                    "lon must be an xarray DataArray/Dataset or numeric coordinate array, "
+                    f"got {type(lon_or_obj).__name__}"
+                )
             raise TypeError(
                 "When passing NumPy arrays, both 'lon' and 'lat' must be provided; "
                 "pass an xarray DataArray/Dataset for single-argument coordinate detection."
@@ -336,10 +390,24 @@ def extract_grid_coords(
         lon_obj = lon_or_obj
         lat_obj = lat
 
+    if (
+        is_xarray_object(lon_obj)
+        and is_xarray_object(lat_obj)
+        and getattr(lon_obj, "ndim", None) == 2
+        and getattr(lat_obj, "ndim", None) == 2
+        and tuple(lon_obj.dims) != tuple(lat_obj.dims)
+    ):
+        if set(lon_obj.dims) == set(lat_obj.dims):
+            lon_obj = lon_obj.transpose(*lat_obj.dims)
+        else:
+            raise ValueError(
+                f"Curvilinear lon dims {lon_obj.dims} do not match lat dims {lat_obj.dims}"
+            )
+
     dask_backed = is_dask_collection(lon_obj) or is_dask_collection(lat_obj)
 
-    lon_raw = _as_f64_contiguous(getattr(lon_obj, "data", lon_obj), "lon", allow_nonfinite=True)
-    lat_raw = _as_f64_contiguous(getattr(lat_obj, "data", lat_obj), "lat", allow_nonfinite=True)
+    lon_raw = _as_f64_contiguous(_unwrap_array_data(lon_obj), "lon", allow_nonfinite=True)
+    lat_raw = _as_f64_contiguous(_unwrap_array_data(lat_obj), "lat", allow_nonfinite=True)
 
     lon_vals = _maybe_convert_radians(
         lon_raw, lon_obj, getattr(lon_obj, "name", "lon") or "lon", auto_radians=auto_radians
@@ -383,10 +451,10 @@ def extract_grid_coords(
                 spatial_shape=lon_vals.shape,
             )
 
-        if not np.all(np.isfinite(lon_vals)):
-            raise ValueError("lon coordinate array contains NaN or Inf values")
-        if not np.all(np.isfinite(lat_vals)):
-            raise ValueError("lat coordinate array contains NaN or Inf values")
+        if np.any(np.isinf(lon_vals)):
+            raise ValueError("lon coordinate array contains Inf values")
+        if np.any(np.isinf(lat_vals)):
+            raise ValueError("lat coordinate array contains Inf values")
 
         lat_dim = str(lat_obj.dims[0]) if is_xarray_object(lat_obj) else "lat"
         lon_dim = str(lon_obj.dims[0]) if is_xarray_object(lon_obj) else "lon"
@@ -489,15 +557,33 @@ def validate_bounds_and_crs(
     if not wrap_lon or not region_bboxes or grid_lon.size == 0 or grid_lat.size == 0:
         return
 
-    fin_lon = grid_lon[np.isfinite(grid_lon)]
-    fin_lat = grid_lat[np.isfinite(grid_lat)]
-    if fin_lon.size == 0 or fin_lat.size == 0:
-        return
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        g_lon_min = float(np.nanmin(grid_lon))
+        g_lon_max = float(np.nanmax(grid_lon))
+        g_lat_min = float(np.nanmin(grid_lat))
+        g_lat_max = float(np.nanmax(grid_lat))
 
-    g_lon_min = float(np.min(fin_lon))
-    g_lon_max = float(np.max(fin_lon))
-    g_lat_min = float(np.min(fin_lat))
-    g_lat_max = float(np.max(fin_lat))
+    if np.isinf(g_lon_min) or np.isinf(g_lon_max):
+        fin_lon = grid_lon[np.isfinite(grid_lon)]
+        if fin_lon.size == 0:
+            return
+        g_lon_min = float(np.min(fin_lon))
+        g_lon_max = float(np.max(fin_lon))
+    if np.isinf(g_lat_min) or np.isinf(g_lat_max):
+        fin_lat = grid_lat[np.isfinite(grid_lat)]
+        if fin_lat.size == 0:
+            return
+        g_lat_min = float(np.min(fin_lat))
+        g_lat_max = float(np.max(fin_lat))
+
+    if not (
+        np.isfinite(g_lon_min)
+        and np.isfinite(g_lon_max)
+        and np.isfinite(g_lat_min)
+        and np.isfinite(g_lat_max)
+    ):
+        return
 
     if isinstance(region_bboxes, tuple):
         r_lon_min, r_lat_min, r_lon_max, r_lat_max = region_bboxes
@@ -527,7 +613,8 @@ def validate_bounds_and_crs(
             f"crs={regions_crs!r}) appear to be in a projected coordinate system outside geographic "
             f"degrees [-180, 360] x [-90, 90], while the grid is in degrees "
             f"(lon=[{g_lon_min:.2f}, {g_lon_max:.2f}], lat=[{g_lat_min:.2f}, {g_lat_max:.2f}]). "
-            f"Reproject regions to EPSG:4326 first or pass wrap_lon=False if both share the same CRS."
+            f"Reproject regions with Regions.to_crs('EPSG:4326'), pass grid_crs=... to reproject "
+            f"the grid, or pass wrap_lon=False if both share the same CRS."
         )
 
     if not grid_is_geographic and not regions_are_projected:
@@ -535,8 +622,57 @@ def validate_bounds_and_crs(
             f"Cannot apply wrap_lon=True: grid coordinates "
             f"(lon=[{g_lon_min:.2f}, {g_lon_max:.2f}], lat=[{g_lat_min:.2f}, {g_lat_max:.2f}]) "
             f"exceed geographic degree bounds [-360, 360] x [-90, 90] while region polygons are in "
-            f"geographic degrees (crs={regions_crs!r}). Reproject the grid or pass wrap_lon=False."
+            f"geographic degrees (crs={regions_crs!r}). Pass grid_crs=... to reproject the grid, "
+            f"reproject regions with Regions.to_crs(...), or pass wrap_lon=False."
         )
+
+
+def _finite_1d_scatter_2d(
+    lat_blk: np.ndarray,
+    lon_blk: np.ndarray,
+    fn: Any,
+    *,
+    sentinel: Any,
+    out_dtype: Any,
+) -> np.ndarray:
+    lat_fin = np.isfinite(lat_blk)
+    lon_fin = np.isfinite(lon_blk)
+    if bool(np.all(lat_fin)) and bool(np.all(lon_fin)):
+        return fn(lon_blk, lat_blk)
+    out = np.full((lat_blk.size, lon_blk.size), sentinel, dtype=out_dtype)
+    if not bool(np.any(lat_fin)) or not bool(np.any(lon_fin)):
+        return out
+    sub = fn(
+        np.ascontiguousarray(lon_blk[lon_fin], dtype=np.float64),
+        np.ascontiguousarray(lat_blk[lat_fin], dtype=np.float64),
+    )
+    out[np.ix_(lat_fin, lon_fin)] = sub
+    return out
+
+
+def _finite_1d_scatter_3d(
+    lat_blk: np.ndarray,
+    lon_blk: np.ndarray,
+    n_reg: int,
+    fn: Any,
+    *,
+    out_dtype: Any,
+) -> np.ndarray:
+    lat_fin = np.isfinite(lat_blk)
+    lon_fin = np.isfinite(lon_blk)
+    if bool(np.all(lat_fin)) and bool(np.all(lon_fin)):
+        return fn(lon_blk, lat_blk)
+    out = np.zeros((n_reg, lat_blk.size, lon_blk.size), dtype=out_dtype)
+    if not bool(np.any(lat_fin)) or not bool(np.any(lon_fin)):
+        return out
+    sub = fn(
+        np.ascontiguousarray(lon_blk[lon_fin], dtype=np.float64),
+        np.ascontiguousarray(lat_blk[lat_fin], dtype=np.float64),
+    )
+    ri = np.flatnonzero(lat_fin)
+    ci = np.flatnonzero(lon_fin)
+    out[:, ri[:, None], ci[None, :]] = sub
+    return out
 
 
 def dask_mask_rectilinear(
@@ -557,6 +693,7 @@ def dask_mask_rectilinear(
     str_labels: tuple[str, ...] | None = None,
     region_coords: dict[str, Any] | None = None,
     spatial_chunks: tuple[tuple[int, ...], tuple[int, ...]] | None = None,
+    attrs: dict[str, Any] | None = None,
 ) -> Any:
     """Lazily compute a 2D or 3D mask across Dask spatial chunks via ``dask.array.blockwise``."""
     import dask.array as da
@@ -585,31 +722,62 @@ def dask_mask_rectilinear(
             np_dtype: Any = lut.dtype
 
             def _chunk_2d_str(lat_blk: np.ndarray, lon_blk: np.ndarray) -> np.ndarray:
-                idx = prepared.mask_rectilinear_i32(
-                    lon_blk,
-                    lat_blk,
-                    map_numbers=False,
-                    fill_value=-1,
-                    area_mode=area_mode,
-                    edge_rule=edge_rule,
-                    wrap_lon=wrap_lon,
-                    use_overlap_resolution=use_overlap_resolution,
-                    parallel=parallel,
-                    min_frac=min_frac,
+                def _run(lo: np.ndarray, la: np.ndarray) -> np.ndarray:
+                    idx = prepared.mask_rectilinear_i32(
+                        lo,
+                        la,
+                        map_numbers=False,
+                        fill_value=-1,
+                        area_mode=area_mode,
+                        edge_rule=edge_rule,
+                        wrap_lon=wrap_lon,
+                        use_overlap_resolution=use_overlap_resolution,
+                        parallel=parallel,
+                        min_frac=min_frac,
+                    )
+                    return lut[idx]
+
+                return _finite_1d_scatter_2d(
+                    lat_blk, lon_blk, _run, sentinel="", out_dtype=np_dtype
                 )
-                return lut[idx]
 
             _chunk_fn = _chunk_2d_str
         else:
             np_dtype = {"int16": np.int16, "int32": np.int32, "float64": np.float64}[dtype]
+            sentinel_val: Any = np.nan if np_dtype is np.float64 else fill_value
 
             def _chunk_2d(lat_blk: np.ndarray, lon_blk: np.ndarray) -> np.ndarray:
-                if dtype == "int16":
-                    return prepared.mask_rectilinear_i16(
-                        lon_blk,
-                        lat_blk,
+                def _run(lo: np.ndarray, la: np.ndarray) -> np.ndarray:
+                    if dtype == "int16":
+                        return prepared.mask_rectilinear_i16(
+                            lo,
+                            la,
+                            map_numbers=map_numbers,
+                            fill_value=fill_value,
+                            area_mode=area_mode,
+                            edge_rule=edge_rule,
+                            wrap_lon=wrap_lon,
+                            use_overlap_resolution=use_overlap_resolution,
+                            parallel=parallel,
+                            min_frac=min_frac,
+                        )
+                    if dtype == "int32":
+                        return prepared.mask_rectilinear_i32(
+                            lo,
+                            la,
+                            map_numbers=map_numbers,
+                            fill_value=fill_value,
+                            area_mode=area_mode,
+                            edge_rule=edge_rule,
+                            wrap_lon=wrap_lon,
+                            use_overlap_resolution=use_overlap_resolution,
+                            parallel=parallel,
+                            min_frac=min_frac,
+                        )
+                    return prepared.mask_rectilinear_f64(
+                        lo,
+                        la,
                         map_numbers=map_numbers,
-                        fill_value=fill_value,
                         area_mode=area_mode,
                         edge_rule=edge_rule,
                         wrap_lon=wrap_lon,
@@ -617,29 +785,9 @@ def dask_mask_rectilinear(
                         parallel=parallel,
                         min_frac=min_frac,
                     )
-                if dtype == "int32":
-                    return prepared.mask_rectilinear_i32(
-                        lon_blk,
-                        lat_blk,
-                        map_numbers=map_numbers,
-                        fill_value=fill_value,
-                        area_mode=area_mode,
-                        edge_rule=edge_rule,
-                        wrap_lon=wrap_lon,
-                        use_overlap_resolution=use_overlap_resolution,
-                        parallel=parallel,
-                        min_frac=min_frac,
-                    )
-                return prepared.mask_rectilinear_f64(
-                    lon_blk,
-                    lat_blk,
-                    map_numbers=map_numbers,
-                    area_mode=area_mode,
-                    edge_rule=edge_rule,
-                    wrap_lon=wrap_lon,
-                    use_overlap_resolution=use_overlap_resolution,
-                    parallel=parallel,
-                    min_frac=min_frac,
+
+                return _finite_1d_scatter_2d(
+                    lat_blk, lon_blk, _run, sentinel=sentinel_val, out_dtype=np_dtype
                 )
 
             _chunk_fn = _chunk_2d
@@ -659,6 +807,7 @@ def dask_mask_rectilinear(
             dims=(lat_dim, lon_dim),
             coords={lat_dim: lat_da, lon_dim: lon_da},
             name="mask",
+            attrs=dict(attrs or {}),
         )
 
     n_reg = len(prepared)
@@ -670,36 +819,39 @@ def dask_mask_rectilinear(
         out_dtype = np.float32
 
     def _chunk_3d(lat_blk: np.ndarray, lon_blk: np.ndarray) -> np.ndarray:
-        if mode == "3d_bool":
-            return prepared.mask_rectilinear_3d_bool(
-                lon_blk,
-                lat_blk,
+        def _run(lo: np.ndarray, la: np.ndarray) -> np.ndarray:
+            if mode == "3d_bool":
+                return prepared.mask_rectilinear_3d_bool(
+                    lo,
+                    la,
+                    area_mode=area_mode,
+                    edge_rule=edge_rule,
+                    wrap_lon=wrap_lon,
+                    use_overlap_resolution=use_overlap_resolution,
+                    parallel=parallel,
+                    min_frac=min_frac,
+                )
+            if out_dtype is np.float64:
+                return prepared.mask_rectilinear_3d_frac_f64(
+                    lo,
+                    la,
+                    area_mode=area_mode,
+                    edge_rule=edge_rule,
+                    wrap_lon=wrap_lon,
+                    use_overlap_resolution=use_overlap_resolution,
+                    parallel=parallel,
+                )
+            return prepared.mask_rectilinear_3d_frac(
+                lo,
+                la,
                 area_mode=area_mode,
                 edge_rule=edge_rule,
                 wrap_lon=wrap_lon,
                 use_overlap_resolution=use_overlap_resolution,
                 parallel=parallel,
-                min_frac=min_frac,
             )
-        if out_dtype is np.float64:
-            return prepared.mask_rectilinear_3d_frac_f64(
-                lon_blk,
-                lat_blk,
-                area_mode=area_mode,
-                edge_rule=edge_rule,
-                wrap_lon=wrap_lon,
-                use_overlap_resolution=use_overlap_resolution,
-                parallel=parallel,
-            )
-        return prepared.mask_rectilinear_3d_frac(
-            lon_blk,
-            lat_blk,
-            area_mode=area_mode,
-            edge_rule=edge_rule,
-            wrap_lon=wrap_lon,
-            use_overlap_resolution=use_overlap_resolution,
-            parallel=parallel,
-        )
+
+        return _finite_1d_scatter_3d(lat_blk, lon_blk, n_reg, _run, out_dtype=out_dtype)
 
     out_da = da.blockwise(
         _chunk_3d,
@@ -713,6 +865,209 @@ def dask_mask_rectilinear(
         meta=np.empty((0, 0, 0), dtype=out_dtype),
     )
     coords: dict[str, Any] = {lat_dim: lat_da, lon_dim: lon_da}
+    if region_coords:
+        coords.update(region_coords)
+    return xr.DataArray(
+        out_da,
+        dims=("region", lat_dim, lon_dim),
+        coords=coords,
+        name="mask",
+    )
+
+
+def dask_mask_curvilinear(
+    prepared: Any,
+    grid: GridCoords,
+    *,
+    mode: str,
+    map_numbers: bool = True,
+    fill_value: int = -1,
+    dtype: str = "int16",
+    area_mode: str = "spherical",
+    edge_rule: str = "regionmask",
+    wrap_lon: bool = True,
+    use_overlap_resolution: bool = True,
+    parallel: bool = True,
+    min_frac: float | None = None,
+    str_labels: tuple[str, ...] | None = None,
+    region_coords: dict[str, Any] | None = None,
+    spatial_chunks: tuple[tuple[int, ...], tuple[int, ...]] | None = None,
+    attrs: dict[str, Any] | None = None,
+) -> Any:
+    """Lazily compute a 2D or 3D mask across Dask curvilinear ``(y, x)`` chunks."""
+    import dask.array as da
+    import xarray as xr
+
+    n_lat, n_lon = grid.lon.shape
+    if spatial_chunks is not None:
+        lat_c, lon_c = spatial_chunks
+    else:
+        lat_c = (n_lat,)
+        lon_c = (n_lon,)
+
+    idx_r = da.from_array(np.arange(n_lat, dtype=np.int64), chunks=(lat_c,))
+    idx_c = da.from_array(np.arange(n_lon, dtype=np.int64), chunks=(lon_c,))
+    lat_dim, lon_dim = grid.dims
+
+    def _slice_coords(r_blk: np.ndarray, c_blk: np.ndarray) -> tuple[np.ndarray, np.ndarray, slice, slice]:
+        r0 = int(r_blk[0])
+        r1 = r0 + int(r_blk.size)
+        c0 = int(c_blk[0])
+        c1 = c0 + int(c_blk.size)
+        if min_frac is None and mode != "3d_frac":
+            lo = np.ascontiguousarray(grid.lon[r0:r1, c0:c1], dtype=np.float64)
+            la = np.ascontiguousarray(grid.lat[r0:r1, c0:c1], dtype=np.float64)
+            return lo, la, slice(None), slice(None)
+        r0_p = max(0, r0 - 1)
+        r1_p = min(n_lat, r1 + 1)
+        c0_p = max(0, c0 - 1)
+        c1_p = min(n_lon, c1 + 1)
+        lo = np.ascontiguousarray(grid.lon[r0_p:r1_p, c0_p:c1_p], dtype=np.float64)
+        la = np.ascontiguousarray(grid.lat[r0_p:r1_p, c0_p:c1_p], dtype=np.float64)
+        return lo, la, slice(r0 - r0_p, r1 - r0_p), slice(c0 - c0_p, c1 - c0_p)
+
+    if mode == "2d":
+        if dtype == "str":
+            lut = np.asarray([*(str_labels or ()), ""], dtype=np.str_)
+            np_dtype: Any = lut.dtype
+
+            def _curv_2d_str(r_blk: np.ndarray, c_blk: np.ndarray) -> np.ndarray:
+                lo, la, rs, cs = _slice_coords(r_blk, c_blk)
+                idx = prepared.mask_curvilinear_i32(
+                    lo,
+                    la,
+                    map_numbers=False,
+                    fill_value=-1,
+                    area_mode=area_mode,
+                    edge_rule=edge_rule,
+                    wrap_lon=wrap_lon,
+                    use_overlap_resolution=use_overlap_resolution,
+                    parallel=parallel,
+                    min_frac=min_frac,
+                )
+                return lut[idx[rs, cs]]
+
+            _chunk_fn = _curv_2d_str
+        else:
+            np_dtype = {"int16": np.int16, "int32": np.int32, "float64": np.float64}[dtype]
+
+            def _curv_2d(r_blk: np.ndarray, c_blk: np.ndarray) -> np.ndarray:
+                lo, la, rs, cs = _slice_coords(r_blk, c_blk)
+                if dtype == "int16":
+                    res = prepared.mask_curvilinear_i16(
+                        lo,
+                        la,
+                        map_numbers=map_numbers,
+                        fill_value=fill_value,
+                        area_mode=area_mode,
+                        edge_rule=edge_rule,
+                        wrap_lon=wrap_lon,
+                        use_overlap_resolution=use_overlap_resolution,
+                        parallel=parallel,
+                        min_frac=min_frac,
+                    )
+                elif dtype == "int32":
+                    res = prepared.mask_curvilinear_i32(
+                        lo,
+                        la,
+                        map_numbers=map_numbers,
+                        fill_value=fill_value,
+                        area_mode=area_mode,
+                        edge_rule=edge_rule,
+                        wrap_lon=wrap_lon,
+                        use_overlap_resolution=use_overlap_resolution,
+                        parallel=parallel,
+                        min_frac=min_frac,
+                    )
+                else:
+                    res = prepared.mask_curvilinear_f64(
+                        lo,
+                        la,
+                        map_numbers=map_numbers,
+                        area_mode=area_mode,
+                        edge_rule=edge_rule,
+                        wrap_lon=wrap_lon,
+                        use_overlap_resolution=use_overlap_resolution,
+                        parallel=parallel,
+                        min_frac=min_frac,
+                    )
+                return res[rs, cs]
+
+            _chunk_fn = _curv_2d
+
+        out_da = da.blockwise(
+            _chunk_fn,
+            "ij",
+            idx_r,
+            "i",
+            idx_c,
+            "j",
+            dtype=np_dtype,
+            meta=np.empty((0, 0), dtype=np_dtype),
+        )
+        return xr.DataArray(
+            out_da,
+            dims=(lat_dim, lon_dim),
+            coords=dict(grid.coords),
+            name="mask",
+            attrs=dict(attrs or {}),
+        )
+
+    n_reg = len(prepared)
+    if mode == "3d_bool":
+        out_dtype: Any = np.bool_
+    elif dtype in ("float64", np.float64, float):
+        out_dtype = np.float64
+    else:
+        out_dtype = np.float32
+
+    def _curv_3d(r_blk: np.ndarray, c_blk: np.ndarray) -> np.ndarray:
+        lo, la, rs, cs = _slice_coords(r_blk, c_blk)
+        if mode == "3d_bool":
+            res = prepared.mask_curvilinear_3d_bool(
+                lo,
+                la,
+                area_mode=area_mode,
+                edge_rule=edge_rule,
+                wrap_lon=wrap_lon,
+                use_overlap_resolution=use_overlap_resolution,
+                parallel=parallel,
+                min_frac=min_frac,
+            )
+        elif out_dtype is np.float64:
+            res = prepared.mask_curvilinear_3d_frac_f64(
+                lo,
+                la,
+                area_mode=area_mode,
+                edge_rule=edge_rule,
+                wrap_lon=wrap_lon,
+                use_overlap_resolution=use_overlap_resolution,
+                parallel=parallel,
+            )
+        else:
+            res = prepared.mask_curvilinear_3d_frac(
+                lo,
+                la,
+                area_mode=area_mode,
+                edge_rule=edge_rule,
+                wrap_lon=wrap_lon,
+                use_overlap_resolution=use_overlap_resolution,
+                parallel=parallel,
+            )
+        return res[:, rs, cs]
+
+    out_da = da.blockwise(
+        _curv_3d,
+        "kij",
+        idx_r,
+        "i",
+        idx_c,
+        "j",
+        new_axes={"k": n_reg},
+        dtype=out_dtype,
+        meta=np.empty((0, 0, 0), dtype=out_dtype),
+    )
+    coords = dict(grid.coords)
     if region_coords:
         coords.update(region_coords)
     return xr.DataArray(
@@ -1025,6 +1380,31 @@ def _nanmax_no_warn(arr: np.ndarray, axis: Any = None, keepdims: bool = False) -
         return np.nanmax(arr, axis=axis, keepdims=keepdims)
 
 
+def _coerce_block_float(blk: Any) -> np.ndarray:
+    """Convert a Dask chunk (including MaskedArray) to float32/float64 with masked entries as NaN."""
+    if isinstance(blk, np.ma.MaskedArray):
+        dt = np.float32 if blk.dtype == np.float32 else np.float64
+        if np.ma.is_masked(blk) and np.any(np.ma.getmaskarray(blk)):
+            return np.ascontiguousarray(np.ma.filled(blk.astype(dt, copy=False), np.nan), dtype=dt)
+        arr = np.asarray(np.ma.getdata(blk))
+        return arr if arr.dtype in (np.float32, np.float64) else arr.astype(np.float64, copy=False)
+    arr = np.asarray(blk)
+    if arr.dtype not in (np.float32, np.float64):
+        arr = arr.astype(np.float64, copy=False)
+    return arr
+
+
+def _validate_min_valid_frac(min_valid_frac: float | None) -> float | None:
+    if min_valid_frac is None:
+        return None
+    if isinstance(min_valid_frac, bool) or not isinstance(min_valid_frac, (int, float)):
+        raise TypeError("min_valid_frac must be a float in [0.0, 1.0]")
+    val = float(min_valid_frac)
+    if not np.isfinite(val) or not (0.0 <= val <= 1.0):
+        raise ValueError("min_valid_frac must be in [0.0, 1.0]")
+    return val
+
+
 def dask_reduce(
     prepared: Any,
     da_ordered: Any,
@@ -1033,6 +1413,7 @@ def dask_reduce(
     kind: str,
     weights: Any = None,
     cos_lat: bool = False,
+    use_cell_area: bool = False,
     fractional: bool = False,
     area_mode: str = "spherical",
     edge_rule: str = "regionmask",
@@ -1041,6 +1422,7 @@ def dask_reduce(
     parallel: bool = True,
     ddof: int = 0,
     q: float | None = None,
+    min_valid_frac: float | None = None,
     region_coords: dict[str, Any] | None = None,
     rs_plan: Any | None = None,
     chunk_cache: dict[tuple[Any, ...], Any] | None = None,
@@ -1053,6 +1435,7 @@ def dask_reduce(
     import dask.array as da
     import xarray as xr
 
+    mvf = _validate_min_valid_frac(min_valid_frac)
     dask_arr = da_ordered.data
     n_reg = len(prepared) if prepared is not None else rs_plan.n_regions
     if grid.kind in ("unstructured", "healpix"):
@@ -1067,9 +1450,12 @@ def dask_reduce(
     spatial_chunks = dask_arr.chunks[n_lead:]
     single_spatial_chunk = all(len(c) == 1 for c in spatial_chunks)
 
-    # Non-associative global-sample statistics (`var`, `std`, `quantile`) lazily merge spatial
+    # Non-associative global-sample statistics (`var`, `std`, `quantile`) and
+    # valid-weight coverage thresholding (`min_valid_frac`) lazily merge spatial
     # chunks into a single spatial chunk while preserving full laziness along leading dims.
-    if not single_spatial_chunk and kind in ("var", "std", "quantile"):
+    if not single_spatial_chunk and (
+        kind in ("var", "std", "quantile") or mvf is not None
+    ):
         dask_arr = dask_arr.rechunk({ax: -1 for ax in range(n_lead, da_ordered.ndim)})
         spatial_chunks = dask_arr.chunks[n_lead:]
         single_spatial_chunk = True
@@ -1113,7 +1499,7 @@ def dask_reduce(
                     lat_blk,
                     weights=w_blk,
                     cos_lat=cos_lat,
-                    use_cell_area=True,
+                    use_cell_area=use_cell_area,
                     area_mode=area_mode,
                     edge_rule=edge_rule,
                     wrap_lon=wrap_lon,
@@ -1147,16 +1533,23 @@ def dask_reduce(
         if grid.kind == "nd" and grid.spatial_shape is not None and arr.ndim > n_lead + 1:
             lead_shape = arr.shape[:n_lead]
             arr = arr.reshape(*lead_shape, -1)
-        return plan.reduce(arr, kind=kind, ddof=ddof, q=q, parallel=parallel)
+        return plan.reduce(
+            arr,
+            kind=kind,
+            ddof=ddof,
+            q=q,
+            min_valid_frac=mvf,
+            parallel=parallel,
+        )
 
     if single_spatial_chunk:
-        w_raw = getattr(weights, "data", weights) if weights is not None else None
+        w_raw = _unwrap_array_data(weights) if weights is not None else None
         w_is_dask = rs_plan is None and w_raw is not None and is_dask_collection(w_raw)
         if not w_is_dask:
             if rs_plan is None:
                 w_np: NDArray[Any] | None = None
                 if w_raw is not None:
-                    w_np = np.asarray(w_raw)
+                    w_np = _coerce_weights_np(w_raw)
                     if grid.kind == "nd" and w_np.ndim > 1:
                         w_np = np.ascontiguousarray(w_np.ravel())
                 rs_plan = _compile_plan(grid.lon, grid.lat, w_np, grid.healpix_cell_ids)
@@ -1164,9 +1557,7 @@ def dask_reduce(
             reg_ax = n_lead
 
             def _single_chunk_worker(blk: np.ndarray) -> np.ndarray:
-                arr = np.asarray(blk)
-                if arr.dtype not in (np.float32, np.float64):
-                    arr = arr.astype(np.float64, copy=False)
+                arr = _coerce_block_float(blk)
                 return _run_plan_reduce(rs_plan, arr)
 
             out_da = da.blockwise(
@@ -1204,9 +1595,7 @@ def dask_reduce(
                         if plan_holder[0] is None:
                             plan_holder[0] = compiled
                         plan = plan_holder[0]
-                arr = np.asarray(blk)
-                if arr.dtype not in (np.float32, np.float64):
-                    arr = arr.astype(np.float64, copy=False)
+                arr = _coerce_block_float(blk)
                 return _run_plan_reduce(plan, arr)
 
             out_da = da.blockwise(
@@ -1226,11 +1615,11 @@ def dask_reduce(
     ):
         # Exact full-grid cell-edge fractional overlap sliced lazily per (lat, lon) chunk
         # so non-uniform grids and size-1 chunks remain bit-identical to eager reduction.
-        w_raw_frac = getattr(weights, "data", weights) if weights is not None else None
+        w_raw_frac = _unwrap_array_data(weights) if weights is not None else None
         w_is_dask_frac = rs_plan is None and w_raw_frac is not None and is_dask_collection(w_raw_frac)
         if rs_plan is None and not w_is_dask_frac:
             w_np_frac: NDArray[Any] | None = (
-                np.asarray(w_raw_frac) if w_raw_frac is not None else None
+                _coerce_weights_np(w_raw_frac) if w_raw_frac is not None else None
             )
             rs_plan = _compile_plan(grid.lon, grid.lat, w_np_frac)
 
@@ -1276,9 +1665,7 @@ def dask_reduce(
             new_axes_frac = {reg_ax: n_reg}
 
         def _finish_frac_block(plan: Any, data_blk: np.ndarray) -> np.ndarray:
-            arr = np.asarray(data_blk)
-            if arr.dtype not in (np.float32, np.float64):
-                arr = arr.astype(np.float64, copy=False)
+            arr = _coerce_block_float(data_blk)
             lead_blk_shape = arr.shape[:n_lead]
             if kind == "mean":
                 res = plan.partial_mean(arr, parallel=parallel)
@@ -1467,9 +1854,7 @@ def dask_reduce(
                     key = tuple(bounds)
 
                 plan = _get_chunk_plan(key, w_blk)
-                arr = np.asarray(data_blk)
-                if arr.dtype not in (np.float32, np.float64):
-                    arr = arr.astype(np.float64, copy=False)
+                arr = _coerce_block_float(data_blk)
                 lead_blk_shape = arr.shape[:n_lead]
                 if grid.kind == "nd" and arr.ndim > n_lead + 1:
                     arr = arr.reshape(*lead_blk_shape, -1)
@@ -1491,7 +1876,7 @@ def dask_reduce(
 
         has_weights = weights is not None
         if has_weights:
-            w_raw = getattr(weights, "data", weights)
+            w_raw = _unwrap_array_data(weights)
             if is_dask_collection(w_raw):
                 if w_raw.ndim == 1:
                     w_dask = w_raw.rechunk((spatial_chunks[0],))
@@ -1500,7 +1885,7 @@ def dask_reduce(
                     w_dask = w_raw.rechunk(spatial_chunks)
                     w_ind = spatial_sum_axes
             else:
-                w_arr = np.asarray(w_raw)
+                w_arr = _coerce_weights_np(w_raw)
                 if w_arr.ndim == 1:
                     w_dask = da.from_array(w_arr, chunks=(spatial_chunks[0],))
                     w_ind = (n_lead,)
@@ -1575,3 +1960,215 @@ def dask_reduce(
         name=getattr(da_ordered, "name", None),
         attrs=dict(getattr(da_ordered, "attrs", {})),
     )
+
+
+def dask_reduce_multi(
+    prepared: Any,
+    da_ordered: Any,
+    grid: GridCoords,
+    *,
+    kinds: list[str] | tuple[str, ...],
+    stat_names: list[str] | tuple[str, ...] | None = None,
+    weights: Any = None,
+    cos_lat: bool = False,
+    use_cell_area: bool = False,
+    fractional: bool = False,
+    area_mode: str = "spherical",
+    edge_rule: str = "regionmask",
+    wrap_lon: bool = True,
+    use_overlap_resolution: bool = True,
+    parallel: bool = True,
+    ddof: int = 0,
+    min_valid_frac: float | None = None,
+    region_coords: dict[str, Any] | None = None,
+    rs_plan: Any | None = None,
+) -> Any:
+    """Single-pass lazy multi-statistic regional reduction over Dask-backed DataArrays."""
+    import dask.array as da
+    import xarray as xr
+
+    kind_list = [str(k) for k in kinds]
+    if not kind_list:
+        raise ValueError("kinds must contain at least one reduction statistic")
+    name_list = [str(s) for s in stat_names] if stat_names is not None else list(kind_list)
+    if len(name_list) != len(kind_list):
+        raise ValueError("stat_names must match length of kinds")
+    mvf = _validate_min_valid_frac(min_valid_frac)
+
+    dask_arr = da_ordered.data
+    n_reg = len(prepared) if prepared is not None else rs_plan.n_regions
+    if grid.kind in ("unstructured", "healpix"):
+        sdim = 1
+    elif grid.kind == "nd" and grid.spatial_shape is not None:
+        sdim = len(grid.spatial_shape)
+    else:
+        sdim = 2
+    n_lead = da_ordered.ndim - sdim
+    lead_dims = tuple(da_ordered.dims[:n_lead])
+    lead_axes = tuple(range(n_lead))
+    spatial_chunks = dask_arr.chunks[n_lead:]
+    if not all(len(c) == 1 for c in spatial_chunks):
+        dask_arr = dask_arr.rechunk({ax: -1 for ax in range(n_lead, da_ordered.ndim)})
+
+    def _compile_plan(
+        lon_blk: NDArray[np.float64] | None,
+        lat_blk: NDArray[np.float64] | None,
+        w_blk: NDArray[Any] | None,
+        hp_ids_blk: NDArray[np.uint64] | None = None,
+    ) -> Any:
+        if grid.kind == "healpix":
+            assert grid.healpix_nside is not None
+            return prepared.compile_healpix_plan(
+                grid.healpix_nside,
+                nest=grid.healpix_nest,
+                cell_ids=hp_ids_blk,
+                weights=w_blk,
+                cos_lat=cos_lat,
+                edge_rule=edge_rule,
+                use_overlap_resolution=use_overlap_resolution,
+                parallel=parallel,
+            )
+        assert lon_blk is not None and lat_blk is not None
+        if grid.kind == "rectilinear":
+            return prepared.compile_rectilinear_plan(
+                lon_blk,
+                lat_blk,
+                weights=w_blk,
+                fractional=fractional,
+                cos_lat=cos_lat,
+                area_mode=area_mode,
+                edge_rule=edge_rule,
+                wrap_lon=wrap_lon,
+                use_overlap_resolution=use_overlap_resolution,
+                parallel=parallel,
+            )
+        if grid.kind == "curvilinear":
+            if fractional:
+                return prepared.compile_curvilinear_frac_plan(
+                    lon_blk,
+                    lat_blk,
+                    weights=w_blk,
+                    cos_lat=cos_lat,
+                    use_cell_area=use_cell_area,
+                    area_mode=area_mode,
+                    edge_rule=edge_rule,
+                    wrap_lon=wrap_lon,
+                    use_overlap_resolution=use_overlap_resolution,
+                    parallel=parallel,
+                )
+            return prepared.compile_curvilinear_plan(
+                lon_blk,
+                lat_blk,
+                weights=w_blk,
+                cos_lat=cos_lat,
+                area_mode=area_mode,
+                edge_rule=edge_rule,
+                wrap_lon=wrap_lon,
+                use_overlap_resolution=use_overlap_resolution,
+                parallel=parallel,
+            )
+        return prepared.compile_unstructured_plan(
+            lon_blk,
+            lat_blk,
+            weights=w_blk,
+            cos_lat=cos_lat,
+            area_mode=area_mode,
+            edge_rule=edge_rule,
+            wrap_lon=wrap_lon,
+            use_overlap_resolution=use_overlap_resolution,
+            parallel=parallel,
+        )
+
+    def _run_multi(plan: Any, arr: np.ndarray) -> np.ndarray:
+        if grid.kind == "nd" and grid.spatial_shape is not None and arr.ndim > n_lead + 1:
+            lead_shape = arr.shape[:n_lead]
+            arr = arr.reshape(*lead_shape, -1)
+        return plan.reduce_multi(
+            arr,
+            kind_list,
+            ddof=ddof,
+            min_valid_frac=mvf,
+            parallel=parallel,
+        )
+
+    stat_ax = n_lead + sdim + 10
+    reg_ax = stat_ax + 1
+    out_ind = (stat_ax, *lead_axes, reg_ax)
+    n_stats = len(kind_list)
+
+    w_raw = _unwrap_array_data(weights) if weights is not None else None
+    w_is_dask = rs_plan is None and w_raw is not None and is_dask_collection(w_raw)
+    if not w_is_dask:
+        if rs_plan is None:
+            w_np: NDArray[Any] | None = None
+            if w_raw is not None:
+                w_np = _coerce_weights_np(w_raw)
+                if grid.kind == "nd" and w_np.ndim > 1:
+                    w_np = np.ascontiguousarray(w_np.ravel())
+            rs_plan = _compile_plan(grid.lon, grid.lat, w_np, grid.healpix_cell_ids)
+
+        def _multi_worker(blk: np.ndarray) -> np.ndarray:
+            return _run_multi(rs_plan, _coerce_block_float(blk))
+
+        out_da = da.blockwise(
+            _multi_worker,
+            out_ind,
+            dask_arr,
+            tuple(range(da_ordered.ndim)),
+            new_axes={stat_ax: n_stats, reg_ax: n_reg},
+            concatenate=True,
+            dtype=np.float64,
+            meta=np.empty((0,) * len(out_ind), dtype=np.float64),
+        )
+    else:
+        w_single = w_raw.rechunk(-1)
+        if w_single.ndim == 1 and (sdim == 1 or grid.kind == "rectilinear"):
+            w_ind: tuple[int, ...] = (n_lead,)
+        elif w_single.ndim == sdim:
+            w_ind = tuple(range(n_lead, n_lead + sdim))
+        else:
+            w_ind = tuple(range(n_lead + sdim + 20, n_lead + sdim + 20 + w_single.ndim))
+        plan_holder: list[Any] = [None]
+        plan_lock = threading.Lock()
+
+        def _multi_worker_w(blk: np.ndarray, w_blk: np.ndarray) -> np.ndarray:
+            with plan_lock:
+                plan = plan_holder[0]
+            if plan is None:
+                w_arr = np.asarray(w_blk)
+                if grid.kind == "nd" and w_arr.ndim > 1:
+                    w_arr = np.ascontiguousarray(w_arr.ravel())
+                compiled = _compile_plan(grid.lon, grid.lat, w_arr, grid.healpix_cell_ids)
+                with plan_lock:
+                    if plan_holder[0] is None:
+                        plan_holder[0] = compiled
+                    plan = plan_holder[0]
+            return _run_multi(plan, _coerce_block_float(blk))
+
+        out_da = da.blockwise(
+            _multi_worker_w,
+            out_ind,
+            dask_arr,
+            tuple(range(da_ordered.ndim)),
+            w_single,
+            w_ind,
+            new_axes={stat_ax: n_stats, reg_ax: n_reg},
+            concatenate=True,
+            dtype=np.float64,
+            meta=np.empty((0,) * len(out_ind), dtype=np.float64),
+        )
+
+    lead_coords = {
+        cname: cval
+        for cname, cval in da_ordered.coords.items()
+        if all(d in lead_dims for d in cval.dims)
+    }
+    if region_coords:
+        lead_coords.update(region_coords)
+    dims = (*lead_dims, "region")
+    attrs = dict(getattr(da_ordered, "attrs", {}))
+    data_vars = {
+        name: (dims, out_da[idx], attrs)
+        for idx, name in enumerate(name_list)
+    }
+    return xr.Dataset(data_vars=data_vars, coords=lead_coords)

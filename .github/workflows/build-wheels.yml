@@ -82,9 +82,21 @@ jobs:
 
   build_linux:
     needs: [preflight]
-    name: Build Linux wheels (manylinux2014 x86_64)
-    runs-on: ubuntu-latest
+    name: Build Linux wheels (${{ matrix.arch }})
+    runs-on: ${{ matrix.runs-on }}
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runs-on: ubuntu-latest
+            image: quay.io/pypa/manylinux2014_x86_64:latest
+            wheel_glob: "*manylinux2014_x86_64*.whl"
+          - arch: aarch64
+            runs-on: ubuntu-24.04-arm
+            image: quay.io/pypa/manylinux2014_aarch64:latest
+            wheel_glob: "*manylinux2014_aarch64*.whl"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -94,7 +106,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          IMAGE="quay.io/pypa/manylinux2014_x86_64:latest"
+          IMAGE="${{ matrix.image }}"
           docker pull "$IMAGE"
           docker run --rm \
             -e FULL_MATRIX="${{ env.FULL_MATRIX }}" \
@@ -127,6 +139,8 @@ jobs:
           python-version: "3.12"
 
       - name: Smoke test Linux wheel
+        env:
+          WHEEL_GLOB: ${{ matrix.wheel_glob }}
         run: |
           set -euo pipefail
           python -B -m pip install --upgrade pip numpy
@@ -140,11 +154,12 @@ jobs:
               else {"cp312"}
           )
           allow = re.compile(
-              r"^(regionmaskx/[^/]+\.(py|pyi)|regionmaskx/py\.typed|regionmaskx/_regionmaskx_rs[^/]*|regionmaskx-[^/]+\.dist-info/.+)$"
+              r"^(regionmaskx/(?:[^/]+/)*[^/]+\.(py|pyi)|regionmaskx/py\.typed|regionmaskx/_regionmaskx_rs[^/]*|regionmaskx-[^/]+\.dist-info/.+)$"
           )
+          wheel_glob = os.environ["WHEEL_GLOB"]
           built_tags = set()
           for whl in whls:
-              assert fnmatch.fnmatch(whl.name, "*manylinux2014_x86_64*.whl"), f"Unexpected wheel tag: {whl.name}"
+              assert fnmatch.fnmatch(whl.name, wheel_glob), f"Unexpected wheel tag: {whl.name}"
               assert whl.stat().st_size <= 3145728, f"Wheel exceeds 3.0 MiB: {whl.name} ({whl.stat().st_size} bytes)"
               built_tags.add(whl.name.split("-")[2])
               with zipfile.ZipFile(whl) as zf:
@@ -158,7 +173,8 @@ jobs:
           )
           print(f"Linux wheel allowlist & parity verified ({len(whls)} wheels)")
           PY
-          WHL=$(find dist -name '*-cp312-*manylinux2014_x86_64*.whl' | head -n 1)
+          WHL=$(find dist -name "*-cp312-*${WHEEL_GLOB#\*manylinux2014}" | head -n 1)
+          [ -n "$WHL" ] || WHL=$(find dist -name '*-cp312-*manylinux2014*.whl' | head -n 1)
           python -B -m pip install --no-deps "$WHL"
           SO=$(python -B -c 'import regionmaskx._regionmaskx_rs as m; print(m.__file__)')
           if ldd "$SO" | grep -iE "lib(gdal|geos|proj|sqlite|curl|zstd)"; then
@@ -187,7 +203,7 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: wheels-linux-x86_64
+          name: wheels-linux-${{ matrix.arch }}
           path: dist/*.whl
           if-no-files-found: error
 
@@ -251,7 +267,7 @@ jobs:
           target = os.environ["TARGET"]
           plat_glob = "*macosx_*_arm64*.whl" if target.startswith("aarch64-") else "*macosx_*_x86_64*.whl"
           allow = re.compile(
-              r"^(regionmaskx/[^/]+\.(py|pyi)|regionmaskx/py\.typed|regionmaskx/_regionmaskx_rs[^/]*|regionmaskx-[^/]+\.dist-info/.+)$"
+              r"^(regionmaskx/(?:[^/]+/)*[^/]+\.(py|pyi)|regionmaskx/py\.typed|regionmaskx/_regionmaskx_rs[^/]*|regionmaskx-[^/]+\.dist-info/.+)$"
           )
           built_tags = set()
           for whl in whls:
@@ -345,7 +361,7 @@ jobs:
               else {"cp312"}
           )
           allow = re.compile(
-              r"^(regionmaskx/[^/]+\.(py|pyi)|regionmaskx/py\.typed|regionmaskx/_regionmaskx_rs[^/]*|regionmaskx-[^/]+\.dist-info/.+)$"
+              r"^(regionmaskx/(?:[^/]+/)*[^/]+\.(py|pyi)|regionmaskx/py\.typed|regionmaskx/_regionmaskx_rs[^/]*|regionmaskx-[^/]+\.dist-info/.+)$"
           )
           built_tags = set()
           for whl in whls:
@@ -409,7 +425,7 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Verify full 24-wheel cross-platform matrix parity
+      - name: Verify full 30-wheel cross-platform matrix parity
         shell: bash
         run: |
           set -euo pipefail
@@ -419,6 +435,7 @@ jobs:
           expected_tags = {"cp310", "cp311", "cp312", "cp313", "cp314", "cp315"}
           platforms = {
               "linux_x86_64": "*manylinux2014_x86_64*.whl",
+              "linux_aarch64": "*manylinux2014_aarch64*.whl",
               "macos_arm64": "*macosx_*_arm64*.whl",
               "macos_x86_64": "*macosx_*_x86_64*.whl",
               "win_amd64": "*win_amd64.whl",
@@ -429,8 +446,8 @@ jobs:
               assert tags == expected_tags and len(matched) == len(expected_tags), (
                   f"Publish matrix mismatch for {plat}: expected {sorted(expected_tags)}, got {sorted(tags)} ({len(matched)} files)"
               )
-          assert len(whls) == 24, f"Expected 24 wheels, found {len(whls)}"
-          print("Publish matrix parity verified (24 wheels across 4 platforms x cp310-cp315)")
+          assert len(whls) == 30, f"Expected 30 wheels, found {len(whls)}"
+          print("Publish matrix parity verified (30 wheels across 5 platforms x cp310-cp315)")
           PY
 
       - uses: pypa/gh-action-pypi-publish@release/v1

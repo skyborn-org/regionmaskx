@@ -449,40 +449,109 @@ pub fn infer_curvilinear_bounds(
         (lon[idx], lat[idx])
     };
 
+    let is_geo_lat = lat
+        .iter()
+        .all(|&y| !y.is_finite() || (-90.0..=90.0).contains(&y));
+    let deg2rad = PI / 180.0;
+
     #[inline]
-    fn avg_finite(pts: &[(f64, f64)]) -> (f64, f64) {
+    fn to_unit_vec(lon_deg: f64, lat_deg: f64, deg2rad: f64) -> [f64; 3] {
+        let phi = lat_deg.clamp(-90.0, 90.0) * deg2rad;
+        let lam = lon_deg * deg2rad;
+        let cphi = phi.cos();
+        [cphi * lam.cos(), cphi * lam.sin(), phi.sin()]
+    }
+
+    #[inline]
+    fn from_unit_vec(v: [f64; 3], ref_lon: Option<f64>, deg2rad: f64) -> Option<(f64, f64)> {
+        let norm2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+        if !norm2.is_finite() || norm2 < 1e-24 {
+            return None;
+        }
+        let inv = 1.0 / norm2.sqrt();
+        let vx = v[0] * inv;
+        let vy = v[1] * inv;
+        let vz = (v[2] * inv).clamp(-1.0, 1.0);
+        let lat_out = vz.asin() / deg2rad;
+        let lon_out = if vx * vx + vy * vy < 1e-24 {
+            ref_lon.unwrap_or(0.0)
+        } else {
+            let raw = vy.atan2(vx) / deg2rad;
+            match ref_lon {
+                Some(r) => r + wrap_delta_lon_180(raw - r),
+                None => raw,
+            }
+        };
+        Some((lon_out, lat_out))
+    }
+
+    let avg_finite = |pts: &[(f64, f64)]| -> (f64, f64) {
         let mut x0 = 0.0;
         let mut dx_sum = 0.0;
         let mut y_sum = 0.0;
+        let mut max_dlon = 0.0_f64;
+        let mut max_abs_lat = 0.0_f64;
         let mut cnt = 0usize;
         for &(x, y) in pts {
             if x.is_finite() && y.is_finite() {
                 if cnt == 0 {
                     x0 = x;
                 } else {
-                    dx_sum += wrap_delta_lon_180(x - x0);
+                    let dl = wrap_delta_lon_180(x - x0);
+                    dx_sum += dl;
+                    max_dlon = max_dlon.max(dl.abs());
                 }
+                max_abs_lat = max_abs_lat.max(y.abs());
                 y_sum += y;
                 cnt += 1;
             }
         }
         if cnt == 0 {
-            (f64::NAN, f64::NAN)
-        } else {
-            let k = cnt as f64;
-            (x0 + dx_sum / k, y_sum / k)
-        }
-    }
-
-    #[inline]
-    fn extrap(near: (f64, f64), far: (f64, f64)) -> (f64, f64) {
-        if !near.0.is_finite() || !near.1.is_finite() || !far.0.is_finite() || !far.1.is_finite() {
             return (f64::NAN, f64::NAN);
         }
+        if cnt > 1 && is_geo_lat && (max_dlon > 90.0 || max_abs_lat > 80.0) {
+            let mut sx = 0.0;
+            let mut sy = 0.0;
+            let mut sz = 0.0;
+            for &(x, y) in pts {
+                if x.is_finite() && y.is_finite() {
+                    let u = to_unit_vec(x, y, deg2rad);
+                    sx += u[0];
+                    sy += u[1];
+                    sz += u[2];
+                }
+            }
+            if let Some(res) = from_unit_vec([sx, sy, sz], Some(x0), deg2rad) {
+                return res;
+            }
+        }
+        let k = cnt as f64;
+        (x0 + dx_sum / k, y_sum / k)
+    };
+
+    let extrap = |near: (f64, f64), far: (f64, f64)| -> (f64, f64) {
+        if !near.0.is_finite() || !near.1.is_finite() {
+            return (f64::NAN, f64::NAN);
+        }
+        if !far.0.is_finite() || !far.1.is_finite() {
+            return near;
+        }
         let dlon = wrap_delta_lon_180(far.0 - near.0);
+        if is_geo_lat && (dlon.abs() > 90.0 || near.1.abs() > 80.0 || far.1.abs() > 80.0) {
+            let u_near = to_unit_vec(near.0, near.1, deg2rad);
+            let u_far = to_unit_vec(far.0, far.1, deg2rad);
+            let u = [
+                1.5 * u_near[0] - 0.5 * u_far[0],
+                1.5 * u_near[1] - 0.5 * u_far[1],
+                1.5 * u_near[2] - 0.5 * u_far[2],
+            ];
+            if let Some(res) = from_unit_vec(u, Some(near.0), deg2rad) {
+                return res;
+            }
+        }
         let dlat = far.1 - near.1;
         (near.0 - 0.5 * dlon, near.1 - 0.5 * dlat)
-    }
+    };
 
     if n_lat == 1 && n_lon == 1 {
         let (x, y) = cell(0, 0);
@@ -602,16 +671,37 @@ pub fn infer_curvilinear_bounds(
             && p_diag.0.is_finite()
             && p_diag.1.is_finite()
         {
-            lon_b[dst] = p_diag.0
-                + wrap_delta_lon_180(p_row.0 - p_diag.0)
-                + wrap_delta_lon_180(p_col.0 - p_diag.0);
+            let dl_row = wrap_delta_lon_180(p_row.0 - p_diag.0);
+            let dl_col = wrap_delta_lon_180(p_col.0 - p_diag.0);
+            if is_geo_lat
+                && (dl_row.abs() > 90.0
+                    || dl_col.abs() > 90.0
+                    || p_row.1.abs() > 80.0
+                    || p_col.1.abs() > 80.0
+                    || p_diag.1.abs() > 80.0)
+            {
+                let u_row = to_unit_vec(p_row.0, p_row.1, deg2rad);
+                let u_col = to_unit_vec(p_col.0, p_col.1, deg2rad);
+                let u_diag = to_unit_vec(p_diag.0, p_diag.1, deg2rad);
+                if let Some((cx, cy)) = from_unit_vec(
+                    [
+                        u_row[0] + u_col[0] - u_diag[0],
+                        u_row[1] + u_col[1] - u_diag[1],
+                        u_row[2] + u_col[2] - u_diag[2],
+                    ],
+                    Some(p_diag.0),
+                    deg2rad,
+                ) {
+                    lon_b[dst] = cx;
+                    lat_b[dst] = cy;
+                    continue;
+                }
+            }
+            lon_b[dst] = p_diag.0 + dl_row + dl_col;
             lat_b[dst] = p_row.1 + p_col.1 - p_diag.1;
         }
     }
 
-    let is_geo_lat = lat
-        .iter()
-        .all(|&y| !y.is_finite() || (-90.0..=90.0).contains(&y));
     if is_geo_lat {
         for y in &mut lat_b {
             if y.is_finite() {

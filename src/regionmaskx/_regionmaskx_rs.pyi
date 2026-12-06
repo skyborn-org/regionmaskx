@@ -83,12 +83,23 @@ class ReductionPlan:
     def cell_indices(self) -> NDArray[np.uint32]: ...
     @property
     def weights(self) -> NDArray[np.float64]: ...
+    @property
+    def region_total_weights(self) -> NDArray[np.float64]: ...
     def reduce(
         self,
         data: NDArray[np.float32] | NDArray[np.float64],
         kind: str = "mean",
         ddof: int = 0,
         q: float | None = None,
+        min_valid_frac: float | None = None,
+        parallel: bool = True,
+    ) -> NDArray[np.float64]: ...
+    def reduce_multi(
+        self,
+        data: NDArray[np.float32] | NDArray[np.float64],
+        kinds: list[str],
+        ddof: int = 0,
+        min_valid_frac: float | None = None,
         parallel: bool = True,
     ) -> NDArray[np.float64]: ...
     def partial_mean(
@@ -510,6 +521,7 @@ class PreparedRegions:
         use_overlap_resolution: bool = True,
         ddof: int = 0,
         q: float | None = None,
+        min_valid_frac: float | None = None,
         parallel: bool = True,
     ) -> NDArray[np.float64]: ...
     def reduce_unstructured(
@@ -525,6 +537,7 @@ class PreparedRegions:
         use_overlap_resolution: bool = True,
         ddof: int = 0,
         q: float | None = None,
+        min_valid_frac: float | None = None,
         parallel: bool = True,
     ) -> NDArray[np.float64]: ...
     def reduce_curvilinear(
@@ -540,6 +553,7 @@ class PreparedRegions:
         use_overlap_resolution: bool = True,
         ddof: int = 0,
         q: float | None = None,
+        min_valid_frac: float | None = None,
         parallel: bool = True,
     ) -> NDArray[np.float64]: ...
     def compile_rectilinear_plan(
@@ -619,6 +633,7 @@ class PreparedRegions:
         use_overlap_resolution: bool = True,
         ddof: int = 0,
         q: float | None = None,
+        min_valid_frac: float | None = None,
         parallel: bool = True,
     ) -> NDArray[np.float64]: ...
 
