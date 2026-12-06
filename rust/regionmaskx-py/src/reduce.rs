@@ -3,7 +3,7 @@
 
 use rayon::prelude::*;
 use regionmaskx_core::reduce::{
-    finalize_multi_slice, reduce_cell_samples, MultiAccum, MultiFlags, VarAccum,
+    finalize_multi_slice, reduce_cell_samples, MomentAccum, MultiAccum, MultiFlags, VarAccum,
 };
 use regionmaskx_core::{
     CoreError, MaskOptions, PreparedRegions, ReductionKind, ReductionPlan, SampleFloat,
@@ -37,6 +37,15 @@ pub trait PySampleFloat: SampleFloat {
         leading_len: usize,
         parallel: bool,
     ) -> Result<Vec<f64>, CoreError>;
+
+    fn reduce_plan_arg_extrema(
+        plan: &ReductionPlan,
+        data: &[Self],
+        leading_len: usize,
+        is_max: bool,
+        min_valid_frac: Option<f64>,
+        parallel: bool,
+    ) -> Result<(Vec<f64>, Vec<i64>), CoreError>;
 }
 
 impl PySampleFloat for f64 {
@@ -73,6 +82,18 @@ impl PySampleFloat for f64 {
     ) -> Result<Vec<f64>, CoreError> {
         reduce_plan_partial_mean_slice(plan, data, leading_len, parallel)
     }
+
+    #[inline]
+    fn reduce_plan_arg_extrema(
+        plan: &ReductionPlan,
+        data: &[Self],
+        leading_len: usize,
+        is_max: bool,
+        min_valid_frac: Option<f64>,
+        parallel: bool,
+    ) -> Result<(Vec<f64>, Vec<i64>), CoreError> {
+        plan.reduce_arg_extrema_f64(data, leading_len, is_max, min_valid_frac, parallel)
+    }
 }
 
 impl PySampleFloat for f32 {
@@ -108,6 +129,18 @@ impl PySampleFloat for f32 {
         parallel: bool,
     ) -> Result<Vec<f64>, CoreError> {
         reduce_plan_partial_mean_slice(plan, data, leading_len, parallel)
+    }
+
+    #[inline]
+    fn reduce_plan_arg_extrema(
+        plan: &ReductionPlan,
+        data: &[Self],
+        leading_len: usize,
+        is_max: bool,
+        min_valid_frac: Option<f64>,
+        parallel: bool,
+    ) -> Result<(Vec<f64>, Vec<i64>), CoreError> {
+        plan.reduce_arg_extrema_f32(data, leading_len, is_max, min_valid_frac, parallel)
     }
 }
 
@@ -177,6 +210,42 @@ fn cov_bad(valid_w: f64, total_w: f64, mvf: Option<f64>) -> bool {
 }
 
 #[inline]
+fn pick_min_pair(a_val: f64, a_idx: i64, b_val: f64, b_idx: i64) -> (f64, i64) {
+    if a_val < b_val {
+        return (a_val, a_idx);
+    }
+    if b_val < a_val {
+        return (b_val, b_idx);
+    }
+    let idx = if a_idx < 0 {
+        b_idx
+    } else if b_idx < 0 {
+        a_idx
+    } else {
+        a_idx.min(b_idx)
+    };
+    (a_val, idx)
+}
+
+#[inline]
+fn pick_max_pair(a_val: f64, a_idx: i64, b_val: f64, b_idx: i64) -> (f64, i64) {
+    if a_val > b_val {
+        return (a_val, a_idx);
+    }
+    if b_val > a_val {
+        return (b_val, b_idx);
+    }
+    let idx = if a_idx < 0 {
+        b_idx
+    } else if b_idx < 0 {
+        a_idx
+    } else {
+        a_idx.min(b_idx)
+    };
+    (a_val, idx)
+}
+
+#[inline]
 fn finalize_reduction(
     val_acc: f64,
     w_acc: f64,
@@ -204,7 +273,144 @@ fn finalize_reduction(
             }
         }
         ReductionKind::Count => count as f64,
-        _ => f64::NAN,
+        ReductionKind::WeightSum => w_acc,
+        ReductionKind::Std { .. }
+        | ReductionKind::Var { .. }
+        | ReductionKind::Min
+        | ReductionKind::Max
+        | ReductionKind::Quantile { .. }
+        | ReductionKind::Skew
+        | ReductionKind::Kurtosis
+        | ReductionKind::ArgMin
+        | ReductionKind::ArgMax => f64::NAN,
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn reduce_region_arg_extrema_strided<T: SampleFloat>(
+    plan: &ReductionPlan,
+    base_ptr: SendConstPtr<T>,
+    lead_off: isize,
+    spatial_offsets: &[isize],
+    r: usize,
+    is_max: bool,
+    total_w: f64,
+    mvf: Option<f64>,
+) -> (f64, i64) {
+    let start = plan.indptr[r];
+    let end = plan.indptr[r + 1];
+    let need_mvf = mvf.is_some_and(|v| v > 0.0);
+    if need_mvf && total_w <= 0.0 {
+        return (f64::NAN, -1);
+    }
+    let init_val = if is_max {
+        f64::NEG_INFINITY
+    } else {
+        f64::INFINITY
+    };
+    let mut best = init_val;
+    let mut best_idx = -1_i64;
+    let mut vw = 0.0_f64;
+    for ((&sp_off, &cidx), &w) in spatial_offsets[start..end]
+        .iter()
+        .zip(&plan.cell_indices[start..end])
+        .zip(&plan.weights[start..end])
+    {
+        let v = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
+        if v.is_finite() {
+            let ci = cidx as i64;
+            let better = if is_max { v > best } else { v < best };
+            if better || (v == best && (best_idx < 0 || ci < best_idx)) {
+                best = v;
+                best_idx = ci;
+            }
+            if need_mvf && w.is_finite() && w > 0.0 {
+                vw += w;
+            }
+        }
+    }
+    if cov_bad(vw, total_w, mvf) || !best.is_finite() || best_idx < 0 {
+        (f64::NAN, -1)
+    } else {
+        (best, best_idx)
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn reduce_region_arg_extrema_strided_par<T: SampleFloat>(
+    plan: &ReductionPlan,
+    base_ptr: SendConstPtr<T>,
+    lead_off: isize,
+    spatial_offsets: &[isize],
+    r: usize,
+    is_max: bool,
+    total_w: f64,
+    mvf: Option<f64>,
+) -> (f64, i64) {
+    let start = plan.indptr[r];
+    let end = plan.indptr[r + 1];
+    if end - start < INTRA_REGION_CHUNK * 2 {
+        return reduce_region_arg_extrema_strided(
+            plan,
+            base_ptr,
+            lead_off,
+            spatial_offsets,
+            r,
+            is_max,
+            total_w,
+            mvf,
+        );
+    }
+    let need_mvf = mvf.is_some_and(|v| v > 0.0);
+    if need_mvf && total_w <= 0.0 {
+        return (f64::NAN, -1);
+    }
+    let init_val = if is_max {
+        f64::NEG_INFINITY
+    } else {
+        f64::INFINITY
+    };
+    let ((best, best_idx), vw) = spatial_offsets[start..end]
+        .par_chunks(INTRA_REGION_CHUNK)
+        .zip(plan.cell_indices[start..end].par_chunks(INTRA_REGION_CHUNK))
+        .zip(plan.weights[start..end].par_chunks(INTRA_REGION_CHUNK))
+        .map(|((sp_c, c_c), w_c)| {
+            let mut local = init_val;
+            let mut local_idx = -1_i64;
+            let mut d = 0.0_f64;
+            for ((&sp_off, &cidx), &w) in sp_c.iter().zip(c_c.iter()).zip(w_c.iter()) {
+                let v = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
+                if v.is_finite() {
+                    let ci = cidx as i64;
+                    let better = if is_max { v > local } else { v < local };
+                    if better || (v == local && (local_idx < 0 || ci < local_idx)) {
+                        local = v;
+                        local_idx = ci;
+                    }
+                    if need_mvf && w.is_finite() && w > 0.0 {
+                        d += w;
+                    }
+                }
+            }
+            ((local, local_idx), d)
+        })
+        .reduce(
+            || ((init_val, -1_i64), 0.0),
+            |a, b| {
+                let pair = if is_max {
+                    pick_max_pair((a.0).0, (a.0).1, (b.0).0, (b.0).1)
+                } else {
+                    pick_min_pair((a.0).0, (a.0).1, (b.0).0, (b.0).1)
+                };
+                (pair, a.1 + b.1)
+            },
+        );
+    if cov_bad(vw, total_w, mvf) || !best.is_finite() || best_idx < 0 {
+        (f64::NAN, -1)
+    } else {
+        (best, best_idx)
     }
 }
 
@@ -336,6 +542,68 @@ fn reduce_region_kind_strided<T: SampleFloat>(
                 f64::NAN
             } else {
                 reduce_cell_samples(scratch, kind).unwrap_or(f64::NAN)
+            }
+        }
+        ReductionKind::Skew | ReductionKind::Kurtosis => {
+            let mut acc = MomentAccum::default();
+            for (&sp_off, &w) in sp_slice.iter().zip(w_slice.iter()) {
+                let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
+                acc.push(x, w);
+            }
+            if cov_bad(acc.w_sum, total_w, mvf) {
+                f64::NAN
+            } else if matches!(kind, ReductionKind::Skew) {
+                acc.finalize_skew()
+            } else {
+                acc.finalize_kurtosis()
+            }
+        }
+        ReductionKind::ArgMin => {
+            let (_, idx) = reduce_region_arg_extrema_strided(
+                plan,
+                base_ptr,
+                lead_off,
+                spatial_offsets,
+                r,
+                false,
+                total_w,
+                mvf,
+            );
+            if idx < 0 {
+                f64::NAN
+            } else {
+                idx as f64
+            }
+        }
+        ReductionKind::ArgMax => {
+            let (_, idx) = reduce_region_arg_extrema_strided(
+                plan,
+                base_ptr,
+                lead_off,
+                spatial_offsets,
+                r,
+                true,
+                total_w,
+                mvf,
+            );
+            if idx < 0 {
+                f64::NAN
+            } else {
+                idx as f64
+            }
+        }
+        ReductionKind::WeightSum => {
+            let mut vw = 0.0_f64;
+            for (&sp_off, &w) in sp_slice.iter().zip(w_slice.iter()) {
+                let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
+                if x.is_finite() && w.is_finite() && w > 0.0 {
+                    vw += w;
+                }
+            }
+            if cov_bad(vw, total_w, mvf) {
+                f64::NAN
+            } else {
+                vw
             }
         }
     }
@@ -504,6 +772,82 @@ fn reduce_region_kind_strided_par<T: SampleFloat>(
             mvf,
             scratch,
         ),
+        ReductionKind::Skew | ReductionKind::Kurtosis => {
+            let acc = spatial_offsets[start..end]
+                .par_chunks(INTRA_REGION_CHUNK)
+                .zip(plan.weights[start..end].par_chunks(INTRA_REGION_CHUNK))
+                .map(|(sp_c, w_c)| {
+                    let mut local = MomentAccum::default();
+                    for (&sp_off, &w) in sp_c.iter().zip(w_c.iter()) {
+                        let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
+                        local.push(x, w);
+                    }
+                    local
+                })
+                .reduce(MomentAccum::default, MomentAccum::merge);
+            if cov_bad(acc.w_sum, total_w, mvf) {
+                f64::NAN
+            } else if matches!(kind, ReductionKind::Skew) {
+                acc.finalize_skew()
+            } else {
+                acc.finalize_kurtosis()
+            }
+        }
+        ReductionKind::ArgMin => {
+            let (_, idx) = reduce_region_arg_extrema_strided_par(
+                plan,
+                base_ptr,
+                lead_off,
+                spatial_offsets,
+                r,
+                false,
+                total_w,
+                mvf,
+            );
+            if idx < 0 {
+                f64::NAN
+            } else {
+                idx as f64
+            }
+        }
+        ReductionKind::ArgMax => {
+            let (_, idx) = reduce_region_arg_extrema_strided_par(
+                plan,
+                base_ptr,
+                lead_off,
+                spatial_offsets,
+                r,
+                true,
+                total_w,
+                mvf,
+            );
+            if idx < 0 {
+                f64::NAN
+            } else {
+                idx as f64
+            }
+        }
+        ReductionKind::WeightSum => {
+            let vw: f64 = spatial_offsets[start..end]
+                .par_chunks(INTRA_REGION_CHUNK)
+                .zip(plan.weights[start..end].par_chunks(INTRA_REGION_CHUNK))
+                .map(|(sp_c, w_c)| {
+                    let mut d = 0.0_f64;
+                    for (&sp_off, &w) in sp_c.iter().zip(w_c.iter()) {
+                        let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
+                        if x.is_finite() && w.is_finite() && w > 0.0 {
+                            d += w;
+                        }
+                    }
+                    d
+                })
+                .sum();
+            if cov_bad(vw, total_w, mvf) {
+                f64::NAN
+            } else {
+                vw
+            }
+        }
     }
 }
 
@@ -645,12 +989,13 @@ pub unsafe fn reduce_plan_multi_strided<T: SampleFloat>(
         let mut acc = MultiAccum::default();
         if flags.need_samples {
             scratch.clear();
-            for (&sp_off, &w) in spatial_offsets[start..end]
+            for ((&sp_off, &cell_idx), &w) in spatial_offsets[start..end]
                 .iter()
+                .zip(&plan.cell_indices[start..end])
                 .zip(&plan.weights[start..end])
             {
                 let v = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
-                acc.push(v, w, flags);
+                acc.push_at(v, w, cell_idx, flags);
                 if v.is_finite() && w.is_finite() && w > 0.0 {
                     scratch.push((v, w));
                 }
@@ -659,12 +1004,13 @@ pub unsafe fn reduce_plan_multi_strided<T: SampleFloat>(
                 scratch.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
             }
         } else {
-            for (&sp_off, &w) in spatial_offsets[start..end]
+            for ((&sp_off, &cell_idx), &w) in spatial_offsets[start..end]
                 .iter()
+                .zip(&plan.cell_indices[start..end])
                 .zip(&plan.weights[start..end])
             {
                 let v = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
-                acc.push(v, w, flags);
+                acc.push_at(v, w, cell_idx, flags);
             }
         }
         acc
@@ -763,6 +1109,127 @@ pub unsafe fn reduce_plan_multi_strided<T: SampleFloat>(
     }
 
     out
+}
+
+/// Computes regional extrema `(values, flat_indices)` directly over a non-contiguous/strided
+/// `(..., n_cells)` NumPy view with deterministic smallest-`cell_idx` tie-breaking.
+///
+/// # Safety
+/// Same invariants as [`reduce_plan_strided`].
+pub unsafe fn reduce_plan_arg_extrema_strided<T: SampleFloat>(
+    plan: &ReductionPlan,
+    base_ptr: SendConstPtr<T>,
+    leading_offsets: &[isize],
+    spatial_offsets: &[isize],
+    is_max: bool,
+    min_valid_frac: Option<f64>,
+    parallel: bool,
+) -> (Vec<f64>, Vec<i64>) {
+    let leading_len = leading_offsets.len();
+    let n_regions = plan.n_regions;
+    let out_len = leading_len * n_regions;
+    let mut vals = vec![f64::NAN; out_len];
+    let mut idxs = vec![-1_i64; out_len];
+    if leading_len == 0 || n_regions == 0 || plan.n_cells == 0 {
+        return (vals, idxs);
+    }
+
+    let need_mvf = min_valid_frac.is_some_and(|v| v > 0.0);
+    let totals = if need_mvf {
+        plan.region_total_weights()
+    } else {
+        vec![0.0_f64; n_regions]
+    };
+    let mvf = if need_mvf { min_valid_frac } else { None };
+    let threads = rayon::current_num_threads();
+    let use_par = parallel && threads > 1;
+
+    if use_par && leading_len >= threads.max(4) {
+        vals.par_chunks_mut(n_regions)
+            .zip(idxs.par_chunks_mut(n_regions))
+            .zip(leading_offsets.par_iter())
+            .for_each(|((val_row, idx_row), &lead_off)| {
+                for r in 0..n_regions {
+                    let (v, i) = reduce_region_arg_extrema_strided(
+                        plan,
+                        base_ptr,
+                        lead_off,
+                        spatial_offsets,
+                        r,
+                        is_max,
+                        totals[r],
+                        mvf,
+                    );
+                    val_row[r] = v;
+                    idx_row[r] = i;
+                }
+            });
+    } else if use_par && plan.nnz() >= REDUCE_PAR_THRESHOLD {
+        if n_regions >= 2 * threads {
+            for (lead_idx, &lead_off) in leading_offsets.iter().enumerate() {
+                let val_row = &mut vals[lead_idx * n_regions..(lead_idx + 1) * n_regions];
+                let idx_row = &mut idxs[lead_idx * n_regions..(lead_idx + 1) * n_regions];
+                val_row
+                    .par_iter_mut()
+                    .zip(idx_row.par_iter_mut())
+                    .enumerate()
+                    .for_each(|(r, (vdst, idst))| {
+                        let (v, i) = reduce_region_arg_extrema_strided(
+                            plan,
+                            base_ptr,
+                            lead_off,
+                            spatial_offsets,
+                            r,
+                            is_max,
+                            totals[r],
+                            mvf,
+                        );
+                        *vdst = v;
+                        *idst = i;
+                    });
+            }
+        } else {
+            for (lead_idx, &lead_off) in leading_offsets.iter().enumerate() {
+                let val_row = &mut vals[lead_idx * n_regions..(lead_idx + 1) * n_regions];
+                let idx_row = &mut idxs[lead_idx * n_regions..(lead_idx + 1) * n_regions];
+                for r in 0..n_regions {
+                    let (v, i) = reduce_region_arg_extrema_strided_par(
+                        plan,
+                        base_ptr,
+                        lead_off,
+                        spatial_offsets,
+                        r,
+                        is_max,
+                        totals[r],
+                        mvf,
+                    );
+                    val_row[r] = v;
+                    idx_row[r] = i;
+                }
+            }
+        }
+    } else {
+        for (lead_idx, &lead_off) in leading_offsets.iter().enumerate() {
+            let val_row = &mut vals[lead_idx * n_regions..(lead_idx + 1) * n_regions];
+            let idx_row = &mut idxs[lead_idx * n_regions..(lead_idx + 1) * n_regions];
+            for r in 0..n_regions {
+                let (v, i) = reduce_region_arg_extrema_strided(
+                    plan,
+                    base_ptr,
+                    lead_off,
+                    spatial_offsets,
+                    r,
+                    is_max,
+                    totals[r],
+                    mvf,
+                );
+                val_row[r] = v;
+                idx_row[r] = i;
+            }
+        }
+    }
+
+    (vals, idxs)
 }
 
 /// Computes packed `(leading_len, 2, n_regions)` partial `(weighted_sum, weight_sum)` statistics

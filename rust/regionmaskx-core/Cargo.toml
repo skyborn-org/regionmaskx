@@ -5,9 +5,16 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Pure-Rust high-speed geospatial region masking, analytical fractional overlap, and fused regional reduction core"
+homepage = "https://regionmaskx.readthedocs.io/en/latest/"
+documentation = "https://docs.rs/regionmaskx-core"
+readme = "../../README.md"
+description = "Pure-Rust high-speed geospatial region masking, analytical fractional overlap, HEALPix quadtree rasterization, and fused regional reduction core"
+keywords = ["geospatial", "gis", "climate", "healpix", "rasterization"]
+categories = ["science::geospatial", "algorithms", "data-structures"]
+exclude = ["*.pyc", "__pycache__", ".DS_Store"]
 
 [dependencies]
 thiserror = { workspace = true }
 rayon = { workspace = true }
 rstar = { workspace = true }
+blake3 = { workspace = true }

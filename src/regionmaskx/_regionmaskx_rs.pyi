@@ -67,6 +67,24 @@ class ReductionPlan:
         weights: NDArray[np.float32] | NDArray[np.float64] | None = None,
         cos_lat: bool = False,
     ) -> ReductionPlan: ...
+    @classmethod
+    def from_bitpacked_mask(
+        cls,
+        packed: NDArray[np.uint8],
+        n_regions: int,
+        grid_kind: str = "rectilinear",
+        lat: NDArray[np.float32] | NDArray[np.float64] | None = None,
+        weights: NDArray[np.float32] | NDArray[np.float64] | None = None,
+        cos_lat: bool = False,
+    ) -> ReductionPlan: ...
+    def to_rmxp_bytes(self, meta_json: str | bytes = "{}") -> bytes: ...
+    @classmethod
+    def from_rmxp_bytes(
+        cls,
+        data: bytes | bytearray | memoryview | Any,
+        grid_kind: str = "unknown",
+        grid_shape: Sequence[int] | None = None,
+    ) -> tuple[ReductionPlan, str]: ...
     @property
     def n_regions(self) -> int: ...
     @property
@@ -107,6 +125,13 @@ class ReductionPlan:
         data: NDArray[np.float32] | NDArray[np.float64],
         parallel: bool = True,
     ) -> NDArray[np.float64]: ...
+    def reduce_arg_extrema(
+        self,
+        data: NDArray[np.float32] | NDArray[np.float64],
+        is_max: bool = True,
+        min_valid_frac: float | None = None,
+        parallel: bool = True,
+    ) -> tuple[NDArray[np.float64], NDArray[np.int64]]: ...
     def slice_rectilinear(
         self,
         row_start: int,
@@ -185,6 +210,28 @@ class PreparedRegions:
         iso_col: str | None = None,
         gcj02: bool = False,
     ) -> tuple[PreparedRegions, dict[str, list[str | None]]]: ...
+    @classmethod
+    def from_fgb(
+        cls,
+        path: str,
+        bbox: tuple[float, float, float, float] | Sequence[float] | None = None,
+        number_col: str | None = None,
+        name_col: str | None = None,
+        abbrev_col: str | None = None,
+        iso_col: str | None = None,
+        gcj02: bool = False,
+    ) -> tuple[PreparedRegions, str | None, dict[str, list[str | None]]]: ...
+    @classmethod
+    def from_geoarrow(
+        cls,
+        obj: Any,
+        geom_col: str | None = None,
+        number_col: str | None = None,
+        name_col: str | None = None,
+        abbrev_col: str | None = None,
+        iso_col: str | None = None,
+        gcj02: bool = False,
+    ) -> tuple[PreparedRegions, str | None, dict[str, list[str | None]]]: ...
     def subset(self, indices: Sequence[int]) -> PreparedRegions: ...
     def union(self, other: PreparedRegions, numbers: Sequence[int]) -> PreparedRegions: ...
     @classmethod
@@ -756,6 +803,20 @@ class PreparedRegions:
         use_overlap_resolution: bool = True,
         parallel: bool = True,
     ) -> tuple[list[int], NDArray[np.uint8]]: ...
+    def mask_points_with_distance(
+        self,
+        lons: NDArray[np.float64],
+        lats: NDArray[np.float64],
+        nearest: bool = False,
+        max_distance_km: float | None = None,
+        planar_metric: bool = False,
+        wrap_lon: bool = True,
+        edge_rule: str = "regionmask",
+        use_overlap_resolution: bool = True,
+        map_numbers: bool = True,
+        fill_value: int = -1,
+        parallel: bool = True,
+    ) -> tuple[NDArray[np.int32], NDArray[np.float64]]: ...
 
 def pack_bitmask_3d(mask: NDArray[Any]) -> NDArray[np.uint8]: ...
 def unpack_bitmask_3d(packed: NDArray[np.uint8], n_regions: int) -> NDArray[np.bool_]: ...
@@ -764,6 +825,34 @@ def bitmask_to_u64(packed: NDArray[np.uint8], n_regions: int) -> NDArray[np.uint
 def bitmask_count(packed: NDArray[np.uint8], n_regions: int) -> NDArray[np.uint16]: ...
 def bitmask_any(packed: NDArray[np.uint8], n_regions: int) -> NDArray[np.bool_]: ...
 def bitmask_to_2d_i32(packed: NDArray[np.uint8], region_numbers: Sequence[int], fill_value: int = -1) -> NDArray[np.int32]: ...
+def fill_coastal_halo_f64(
+    data: NDArray[np.float64],
+    iterations: int = 2,
+    wrap_lon: bool = True,
+    connectivity: int = 8,
+    parallel: bool = True,
+) -> NDArray[np.float64]: ...
+def fill_coastal_halo_f32(
+    data: NDArray[np.float32],
+    iterations: int = 2,
+    wrap_lon: bool = True,
+    connectivity: int = 8,
+    parallel: bool = True,
+) -> NDArray[np.float32]: ...
+def rectilinear_cell_areas_km2(
+    lon_b: NDArray[np.float64],
+    lat_b: NDArray[np.float64],
+) -> NDArray[np.float64]: ...
+def curvilinear_quad_areas_km2(
+    lon_b: NDArray[np.float64],
+    lat_b: NDArray[np.float64],
+) -> NDArray[np.float64]: ...
+def healpix_cell_area_km2(nside: int) -> float: ...
+def write_fgb_polygons(
+    features: Sequence[tuple[Any, dict[str, Any] | Sequence[tuple[str, Any]] | None]],
+    crs_epsg: int | None = 4326,
+    index_node_size: int = 16,
+) -> bytes: ...
 
 def registry_info() -> dict[str, Any]: ...
 def core_capabilities() -> dict[str, Any]: ...

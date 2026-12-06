@@ -51,7 +51,11 @@ strip = "symbols"
 
 [profile.dist]
 inherits = "release"
+opt-level = "z"
 lto = "fat"
 codegen-units = 1
 incremental = false
 strip = "symbols"
+
+[profile.dist.package.regionmaskx-core]
+opt-level = 3

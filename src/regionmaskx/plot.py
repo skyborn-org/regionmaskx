@@ -368,6 +368,22 @@ def _build_region_clip_path(region: Any) -> Any:
     return path
 
 
+def _orient_projected_geometry(geom: Any) -> Any:
+    """Ensure Shapely polygons use canonical CCW exterior / CW hole winding."""
+    from shapely.geometry import GeometryCollection, MultiPolygon, Polygon
+    from shapely.geometry.polygon import orient
+
+    if isinstance(geom, Polygon):
+        return orient(geom, sign=1.0)
+    if isinstance(geom, MultiPolygon):
+        return MultiPolygon([orient(poly, sign=1.0) for poly in geom.geoms if not poly.is_empty])
+    if isinstance(geom, GeometryCollection):
+        return GeometryCollection(
+            [_orient_projected_geometry(part) for part in geom.geoms if not part.is_empty]
+        )
+    return geom
+
+
 def _build_projected_clip_path(region: Any, proj: Any, src_crs: Any) -> Any:
     """Project *region* polygons onto Cartopy *proj* and cache the resulting Matplotlib ``Path``."""
     from matplotlib.path import Path
@@ -414,7 +430,11 @@ def _build_projected_clip_path(region: Any, proj: Any, src_crs: Any) -> Any:
     if projected is None or getattr(projected, "is_empty", False):
         path = Path(np.zeros((0, 2), dtype=np.float64), np.zeros(0, dtype=Path.code_type))
     else:
-        path = _to_path(projected)
+        oriented = _orient_projected_geometry(projected)
+        if getattr(oriented, "is_empty", False):
+            path = Path(np.zeros((0, 2), dtype=np.float64), np.zeros(0, dtype=Path.code_type))
+        else:
+            path = _to_path(oriented)
 
     if hasattr(cache_owner, "_clip_path_cache"):
         if cache is None:
@@ -422,6 +442,154 @@ def _build_projected_clip_path(region: Any, proj: Any, src_crs: Any) -> Any:
             cache_owner._clip_path_cache = cache
         cache[cache_key] = path
     return path
+
+
+def _invert_clip_path(path: Any, outer_bounds: tuple[float, float, float, float]) -> Any:
+    """Invert a CCW-exterior / CW-hole compound ``Path`` inside *outer_bounds*.
+
+    Prepends a CCW outer rectangle and appends every closed subpath with its
+    vertex ring reversed so Matplotlib's nonzero winding rule clips the region
+    interior and keeps the surrounding domain with identical float64 coastlines.
+    """
+    from matplotlib.path import Path
+
+    xmin, ymin, xmax, ymax = (float(v) for v in outer_bounds)
+    if not (np.isfinite(xmin) and np.isfinite(ymin) and np.isfinite(xmax) and np.isfinite(ymax)):
+        raise ValueError(f"outer_bounds must be finite, got {outer_bounds!r}")
+    if xmin >= xmax or ymin >= ymax:
+        raise ValueError(
+            f"outer_bounds must satisfy xmin < xmax and ymin < ymax, got {outer_bounds!r}"
+        )
+
+    outer_verts = np.array(
+        [
+            [xmin, ymin],
+            [xmax, ymin],
+            [xmax, ymax],
+            [xmin, ymax],
+            [xmin, ymin],
+        ],
+        dtype=np.float64,
+    )
+    outer_codes = np.array(
+        [Path.MOVETO, Path.LINETO, Path.LINETO, Path.LINETO, Path.CLOSEPOLY],
+        dtype=Path.code_type,
+    )
+    verts_list: list[np.ndarray] = [outer_verts]
+    codes_list: list[np.ndarray] = [outer_codes]
+
+    verts = np.asarray(path.vertices, dtype=np.float64)
+    codes = path.codes
+    if len(verts) > 0:
+        if codes is None:
+            if len(verts) >= 4 and np.allclose(verts[0], verts[-1]):
+                rev_verts = np.ascontiguousarray(verts[::-1], dtype=np.float64)
+                rev_codes = np.full(len(rev_verts), Path.LINETO, dtype=Path.code_type)
+                rev_codes[0] = Path.MOVETO
+                rev_codes[-1] = Path.CLOSEPOLY
+                verts_list.append(rev_verts)
+                codes_list.append(rev_codes)
+        else:
+            codes_arr = np.asarray(codes, dtype=Path.code_type)
+            moveto_idx = np.flatnonzero(codes_arr == Path.MOVETO)
+            for pos, start in enumerate(moveto_idx):
+                end = int(moveto_idx[pos + 1]) if pos + 1 < len(moveto_idx) else len(verts)
+                sub_verts = verts[int(start) : end]
+                sub_codes = codes_arr[int(start) : end]
+                while len(sub_codes) > 0 and sub_codes[-1] == Path.STOP:
+                    sub_verts = sub_verts[:-1]
+                    sub_codes = sub_codes[:-1]
+                if len(sub_codes) < 3 or sub_codes[-1] != Path.CLOSEPOLY:
+                    continue
+                if len(sub_verts) >= 4 and np.array_equal(sub_verts[0], sub_verts[-1]):
+                    rev_verts = np.ascontiguousarray(sub_verts[::-1], dtype=np.float64)
+                else:
+                    ring = sub_verts[:-1]
+                    if len(ring) >= 2 and np.allclose(ring[0], ring[-1]):
+                        ring = ring[:-1]
+                    if len(ring) < 3:
+                        continue
+                    rev_core = ring[::-1]
+                    rev_verts = np.vstack((rev_core, rev_core[0:1])).astype(
+                        np.float64, copy=False
+                    )
+                rev_codes = np.full(len(rev_verts), Path.LINETO, dtype=Path.code_type)
+                rev_codes[0] = Path.MOVETO
+                rev_codes[-1] = Path.CLOSEPOLY
+                verts_list.append(rev_verts)
+                codes_list.append(rev_codes)
+
+    return Path(np.vstack(verts_list), np.concatenate(codes_list))
+
+
+def _expand_bounds(
+    xmin: float, ymin: float, xmax: float, ymax: float, frac: float = 0.10
+) -> tuple[float, float, float, float]:
+    dx = xmax - xmin
+    dy = ymax - ymin
+    pad_x = frac * dx if dx > 0.0 else 1.0
+    pad_y = frac * dy if dy > 0.0 else 1.0
+    return (xmin - pad_x, ymin - pad_y, xmax + pad_x, ymax + pad_y)
+
+
+def _merge_path_extents(
+    path: Any,
+    xmin: float,
+    ymin: float,
+    xmax: float,
+    ymax: float,
+) -> tuple[float, float, float, float]:
+    verts = np.asarray(path.vertices, dtype=np.float64)
+    if verts.size == 0:
+        return (xmin, ymin, xmax, ymax)
+    finite_mask = np.all(np.isfinite(verts), axis=1)
+    if not np.any(finite_mask):
+        return (xmin, ymin, xmax, ymax)
+    fv = verts[finite_mask]
+    vx0, vy0 = np.min(fv, axis=0)
+    vx1, vy1 = np.max(fv, axis=0)
+    return (min(xmin, float(vx0)), min(ymin, float(vy0)), max(xmax, float(vx1)), max(ymax, float(vy1)))
+
+
+def _compute_inverted_outer_bounds(
+    ax: Any,
+    clip_path: Any,
+    *,
+    is_geo_projected: bool,
+    include_ax_limits: bool,
+) -> tuple[float, float, float, float]:
+    if is_geo_projected:
+        px0, px1 = sorted(float(v) for v in ax.projection.x_limits)
+        py0, py1 = sorted(float(v) for v in ax.projection.y_limits)
+        if not (np.isfinite(px0) and np.isfinite(px1) and np.isfinite(py0) and np.isfinite(py1)):
+            px0, px1, py0, py1 = -1e7, 1e7, -1e7, 1e7
+        xmin, ymin, xmax, ymax = _expand_bounds(px0, py0, px1, py1, 0.10)
+        if include_ax_limits:
+            ax_x0, ax_x1 = sorted(float(v) for v in ax.get_xlim())
+            ax_y0, ax_y1 = sorted(float(v) for v in ax.get_ylim())
+            if np.isfinite(ax_x0) and np.isfinite(ax_x1):
+                xmin = min(xmin, ax_x0)
+                xmax = max(xmax, ax_x1)
+            if np.isfinite(ax_y0) and np.isfinite(ax_y1):
+                ymin = min(ymin, ax_y0)
+                ymax = max(ymax, ax_y1)
+        mx0, my0, mx1, my1 = _merge_path_extents(clip_path, xmin, ymin, xmax, ymax)
+        if mx0 < xmin or mx1 > xmax or my0 < ymin or my1 > ymax:
+            return _expand_bounds(mx0, my0, mx1, my1, 0.10)
+        return (mx0, my0, mx1, my1)
+
+    xmin, ymin, xmax, ymax = -720.0, -180.0, 720.0, 180.0
+    if include_ax_limits:
+        ax_x0, ax_x1 = sorted(float(v) for v in ax.get_xlim())
+        ax_y0, ax_y1 = sorted(float(v) for v in ax.get_ylim())
+        if np.isfinite(ax_x0) and np.isfinite(ax_x1):
+            xmin = min(xmin, ax_x0)
+            xmax = max(xmax, ax_x1)
+        if np.isfinite(ax_y0) and np.isfinite(ax_y1):
+            ymin = min(ymin, ax_y0)
+            ymax = max(ymax, ax_y1)
+    mx0, my0, mx1, my1 = _merge_path_extents(clip_path, xmin, ymin, xmax, ymax)
+    return _expand_bounds(mx0, my0, mx1, my1, 0.10)
 
 
 def _iter_clippable_targets(artist: Any) -> list[Any]:
@@ -439,9 +607,17 @@ def _iter_clippable_targets(artist: Any) -> list[Any]:
     )
 
 
-def clip_by_region(artist: Any, region: Any, *, transform: Any = None) -> Any:
+def clip_by_region(
+    artist: Any,
+    region: Any,
+    *,
+    transform: Any = None,
+    invert: bool = False,
+) -> Any:
     """Clip a Matplotlib/Cartopy artist (``contourf``, ``pcolormesh``, ``imshow``, ``quiver``, ``scatter``, collections) to *region*.
 
+    Set ``invert=True`` to clip *outside* *region* (e.g., masking land over ocean
+    fields or ocean over land fields) with zero-gap complementary coastlines.
     Uses lazy imports for Matplotlib/Cartopy and caches constructed ``Path`` geometries.
     """
     targets = _iter_clippable_targets(artist)
@@ -459,15 +635,395 @@ def clip_by_region(artist: Any, region: Any, *, transform: Any = None) -> Any:
             src_crs = transform if transform is not None else ccrs.PlateCarree()
             clip_path = _build_projected_clip_path(region, ax.projection, src_crs)
             clip_transform = ax.transData
+            is_geo_projected = True
+            include_ax_limits = True
         else:
             clip_path = _build_region_clip_path(region)
             clip_transform = transform
+            is_geo_projected = False
+            include_ax_limits = transform is ax.transData
     else:
         clip_path = _build_region_clip_path(region)
         clip_transform = transform if transform is not None else ax.transData
+        is_geo_projected = False
+        include_ax_limits = transform is None or transform is ax.transData
+
+    if invert:
+        outer_bounds = _compute_inverted_outer_bounds(
+            ax,
+            clip_path,
+            is_geo_projected=is_geo_projected,
+            include_ax_limits=include_ax_limits,
+        )
+        clip_path = _invert_clip_path(clip_path, outer_bounds)
 
     for target in targets:
         if hasattr(target, "set_clip_on"):
             target.set_clip_on(True)
         target.set_clip_path(clip_path, transform=clip_transform)
     return artist
+
+
+def _try_import_xarray_lazy() -> Any | None:
+    try:
+        import xarray as xr
+
+        return xr
+    except ImportError:
+        return None
+
+
+def _normalize_halo_array(raw: Any) -> tuple[np.ndarray, bool]:
+    """Convert numeric ndarray/MaskedArray to C-contiguous ``float32`` or ``float64``."""
+    is_masked = isinstance(raw, np.ma.MaskedArray)
+    if is_masked:
+        dt = raw.dtype
+    else:
+        raw = np.asarray(raw)
+        dt = raw.dtype
+
+    if dt == np.float32:
+        is_f32 = True
+        target_dtype: Any = np.float32
+        nan_fill: Any = np.float32(np.nan)
+    elif np.issubdtype(dt, np.floating) or np.issubdtype(dt, np.integer):
+        is_f32 = False
+        target_dtype = np.float64
+        nan_fill = np.nan
+    else:
+        raise TypeError(
+            f"fill_coastal_halo requires a real numeric dtype (float or int), got {dt}"
+        )
+
+    if is_masked:
+        if np.ma.is_masked(raw) and np.any(np.ma.getmaskarray(raw)):
+            arr = np.ma.filled(raw.astype(target_dtype, copy=False), nan_fill)
+        else:
+            arr = np.asarray(np.ma.getdata(raw), dtype=target_dtype)
+    else:
+        arr = np.asarray(raw, dtype=target_dtype)
+
+    return np.ascontiguousarray(arr, dtype=target_dtype), is_f32
+
+
+def _run_coastal_halo_kernel(
+    arr: np.ndarray,
+    *,
+    is_f32: bool,
+    iterations: int,
+    wrap_lon: bool,
+    connectivity: int,
+    parallel: bool,
+) -> np.ndarray:
+    from ._regionmaskx_rs import fill_coastal_halo_f32, fill_coastal_halo_f64
+
+    if is_f32:
+        return np.asarray(
+            fill_coastal_halo_f32(arr, iterations, wrap_lon, connectivity, parallel),
+            dtype=np.float32,
+        )
+    return np.asarray(
+        fill_coastal_halo_f64(arr, iterations, wrap_lon, connectivity, parallel),
+        dtype=np.float64,
+    )
+
+
+def _infer_wrap_lon_from_coord(lon_obj: Any) -> bool:
+    if lon_obj is None or getattr(lon_obj, "ndim", 0) != 1:
+        return False
+    vals = np.asarray(lon_obj.values, dtype=np.float64)
+    finite = vals[np.isfinite(vals)]
+    if finite.size < 2:
+        return False
+    units = str(getattr(lon_obj, "attrs", {}).get("units", "")).lower()
+    if "radian" in units:
+        finite = np.rad2deg(finite)
+    return float(np.max(finite) - np.min(finite)) >= 350.0
+
+
+def _extract_spatial_dims_from_pair(lon_obj: Any, lat_obj: Any) -> tuple[str, str]:
+    lat_ndim = getattr(lat_obj, "ndim", 0)
+    lon_ndim = getattr(lon_obj, "ndim", 0)
+    if lat_ndim == 1 and lon_ndim == 1:
+        lat_dim = str(lat_obj.dims[0])
+        lon_dim = str(lon_obj.dims[0])
+    elif lat_ndim == 2 and lon_ndim == 2 and set(lat_obj.dims) == set(lon_obj.dims):
+        lat_dim = str(lat_obj.dims[0])
+        lon_dim = str(lat_obj.dims[1])
+    else:
+        raise ValueError(
+            "Cannot infer 2D (lat, lon) dimensions from coordinates with dims "
+            f"{getattr(lat_obj, 'dims', None)!r} and {getattr(lon_obj, 'dims', None)!r}"
+        )
+    if lat_dim == lon_dim:
+        raise ValueError(
+            f"fill_coastal_halo requires distinct 2D spatial dimensions, got {lat_dim!r}"
+        )
+    return (lat_dim, lon_dim)
+
+
+def _fill_coastal_halo_dataarray(
+    da: Any,
+    *,
+    iterations: int,
+    wrap_lon: bool | None,
+    connectivity: int,
+    dims: tuple[str, str] | None,
+    parallel: bool,
+    xr: Any,
+    ds_hint: Any = None,
+) -> Any:
+    from .coords import detect_coord_pair, is_dask_collection
+
+    if da.ndim < 2:
+        raise ValueError(f"fill_coastal_halo requires at least 2 dimensions, got ndim={da.ndim}")
+
+    lon_coord_obj: Any = None
+    if dims is not None:
+        lat_dim, lon_dim = dims
+        if lat_dim not in da.dims or lon_dim not in da.dims:
+            raise ValueError(
+                f"dims {dims!r} not found in DataArray dims {tuple(da.dims)!r}"
+            )
+        if wrap_lon is None:
+            if lon_dim in da.coords and getattr(da.coords[lon_dim], "ndim", 0) == 1:
+                lon_coord_obj = da.coords[lon_dim]
+            else:
+                try:
+                    cand_lon, _ = detect_coord_pair(da)
+                    if cand_lon.ndim == 1 and str(cand_lon.dims[0]) == lon_dim:
+                        lon_coord_obj = cand_lon
+                except KeyError:
+                    pass
+                if lon_coord_obj is None and ds_hint is not None:
+                    if lon_dim in ds_hint.coords:
+                        lon_coord_obj = ds_hint.coords[lon_dim]
+                    elif lon_dim in getattr(ds_hint, "data_vars", {}):
+                        lon_coord_obj = ds_hint.data_vars[lon_dim]
+    else:
+        try:
+            lon_obj, lat_obj = detect_coord_pair(da)
+        except KeyError:
+            if ds_hint is None:
+                raise
+            lon_obj, lat_obj = detect_coord_pair(ds_hint)
+        lat_dim, lon_dim = _extract_spatial_dims_from_pair(lon_obj, lat_obj)
+        if lat_dim not in da.dims or lon_dim not in da.dims:
+            raise ValueError(
+                f"Detected spatial dims {(lat_dim, lon_dim)!r} not found in DataArray dims {tuple(da.dims)!r}"
+            )
+        lon_coord_obj = lon_obj
+
+    effective_wrap_lon = _infer_wrap_lon_from_coord(lon_coord_obj) if wrap_lon is None else wrap_lon
+
+    orig_dims = tuple(da.dims)
+    leading_dims = tuple(d for d in orig_dims if d not in (lat_dim, lon_dim))
+    target_dims = (*leading_dims, lat_dim, lon_dim)
+    work_da = da.transpose(*target_dims) if target_dims != orig_dims else da
+
+    raw = work_da.compute().data if is_dask_collection(work_da) else work_da.data
+    arr, is_f32 = _normalize_halo_array(raw)
+    filled = _run_coastal_halo_kernel(
+        arr,
+        is_f32=is_f32,
+        iterations=iterations,
+        wrap_lon=effective_wrap_lon,
+        connectivity=connectivity,
+        parallel=parallel,
+    )
+
+    out = xr.DataArray(
+        filled,
+        dims=target_dims,
+        coords=work_da.coords,
+        attrs=dict(da.attrs),
+        name=da.name,
+    )
+    if target_dims != orig_dims:
+        out = out.transpose(*orig_dims)
+    return out
+
+
+def _fill_coastal_halo_dataset(
+    ds: Any,
+    *,
+    iterations: int,
+    wrap_lon: bool | None,
+    connectivity: int,
+    dims: tuple[str, str] | None,
+    parallel: bool,
+) -> Any:
+    from .coords import detect_coord_pair
+
+    xr = _try_import_xarray_lazy()
+    if xr is None:  # pragma: no cover
+        raise ImportError("xarray is required to process xarray.Dataset objects")
+
+    if not ds.data_vars:
+        return xr.Dataset({}, coords=ds.coords, attrs=dict(ds.attrs))
+
+    if dims is not None:
+        lat_dim, lon_dim = dims
+        if lat_dim not in ds.dims or lon_dim not in ds.dims:
+            raise ValueError(f"dims {dims!r} not found in Dataset dims {dict(ds.dims)!r}")
+
+    ds_coord_dims: tuple[str, str] | None = None
+    if dims is None:
+        try:
+            ds_lon, ds_lat = detect_coord_pair(ds)
+            ds_coord_dims = _extract_spatial_dims_from_pair(ds_lon, ds_lat)
+        except (KeyError, ValueError):
+            ds_coord_dims = None
+
+    out_vars: dict[Any, Any] = {}
+    processed_any = False
+    has_2d_var = False
+
+    for vname, da in ds.data_vars.items():
+        if da.ndim < 2:
+            out_vars[vname] = da
+            continue
+        has_2d_var = True
+        if dims is not None:
+            if dims[0] not in da.dims or dims[1] not in da.dims:
+                out_vars[vname] = da
+                continue
+            out_vars[vname] = _fill_coastal_halo_dataarray(
+                da,
+                iterations=iterations,
+                wrap_lon=wrap_lon,
+                connectivity=connectivity,
+                dims=dims,
+                parallel=parallel,
+                xr=xr,
+                ds_hint=ds,
+            )
+            processed_any = True
+        else:
+            var_dims: tuple[str, str] | None = None
+            explicit_hint: tuple[str, str] | None = None
+            try:
+                v_lon, v_lat = detect_coord_pair(da)
+                var_dims = _extract_spatial_dims_from_pair(v_lon, v_lat)
+            except (KeyError, ValueError):
+                if (
+                    ds_coord_dims is not None
+                    and ds_coord_dims[0] in da.dims
+                    and ds_coord_dims[1] in da.dims
+                ):
+                    var_dims = ds_coord_dims
+                    explicit_hint = ds_coord_dims
+
+            if var_dims is None or var_dims[0] not in da.dims or var_dims[1] not in da.dims:
+                out_vars[vname] = da
+                continue
+
+            out_vars[vname] = _fill_coastal_halo_dataarray(
+                da,
+                iterations=iterations,
+                wrap_lon=wrap_lon,
+                connectivity=connectivity,
+                dims=explicit_hint,
+                parallel=parallel,
+                xr=xr,
+                ds_hint=ds,
+            )
+            processed_any = True
+
+    if dims is None and has_2d_var and not processed_any and ds_coord_dims is None:
+        detect_coord_pair(ds)
+
+    return xr.Dataset(out_vars, coords=ds.coords, attrs=dict(ds.attrs))
+
+
+def fill_coastal_halo(
+    data: Any,
+    *,
+    iterations: int = 2,
+    wrap_lon: bool | None = None,
+    connectivity: int = 8,
+    dims: tuple[str, str] | None = None,
+) -> Any:
+    """Extrapolate finite coastal grid values outward into ``NaN`` / masked cells.
+
+    Applies ``iterations`` passes of 4- or 8-connected inverse-distance neighbor
+    averaging across the trailing ``(lat, lon)`` axes via the Rust halo kernel,
+    eliminating white coastal slivers when pairing masked ocean/land fields with
+    vector coastline clipping (:func:`clip_by_region`).
+    """
+    if isinstance(iterations, bool) or not isinstance(iterations, (int, np.integer)):
+        raise TypeError(f"iterations must be an integer >= 0, got {type(iterations).__name__}")
+    n_iters = int(iterations)
+    if n_iters < 0:
+        raise ValueError(f"iterations must be >= 0, got {n_iters}")
+
+    if isinstance(connectivity, bool) or not isinstance(connectivity, (int, np.integer)):
+        raise TypeError(f"connectivity must be 4 or 8, got {type(connectivity).__name__}")
+    conn = int(connectivity)
+    if conn not in (4, 8):
+        raise ValueError(f"connectivity must be 4 or 8, got {conn}")
+
+    if wrap_lon is not None and not isinstance(wrap_lon, (bool, np.bool_)):
+        raise TypeError(f"wrap_lon must be a bool or None, got {type(wrap_lon).__name__}")
+    wrap_opt: bool | None = None if wrap_lon is None else bool(wrap_lon)
+
+    dims_pair: tuple[str, str] | None = None
+    if dims is not None:
+        if (
+            isinstance(dims, (str, bytes))
+            or not isinstance(dims, Sequence)
+            or len(dims) != 2
+            or not isinstance(dims[0], str)
+            or not isinstance(dims[1], str)
+            or not dims[0]
+            or not dims[1]
+        ):
+            raise ValueError(f"dims must be a (lat_dim, lon_dim) pair of strings, got {dims!r}")
+        if dims[0] == dims[1]:
+            raise ValueError(f"dims must name two distinct dimensions, got {dims!r}")
+        dims_pair = (dims[0], dims[1])
+
+    from .coords import is_xarray_object
+    from .options import get_options
+
+    parallel = bool(get_options().get("parallel", True))
+
+    if is_xarray_object(data):
+        if hasattr(data, "data_vars"):
+            return _fill_coastal_halo_dataset(
+                data,
+                iterations=n_iters,
+                wrap_lon=wrap_opt,
+                connectivity=conn,
+                dims=dims_pair,
+                parallel=parallel,
+            )
+        xr = _try_import_xarray_lazy()
+        if xr is None:  # pragma: no cover
+            raise ImportError("xarray is required to process xarray.DataArray objects")
+        return _fill_coastal_halo_dataarray(
+            data,
+            iterations=n_iters,
+            wrap_lon=wrap_opt,
+            connectivity=conn,
+            dims=dims_pair,
+            parallel=parallel,
+            xr=xr,
+        )
+
+    is_masked = isinstance(data, np.ma.MaskedArray)
+    arr, is_f32 = _normalize_halo_array(data)
+    if arr.ndim < 2:
+        raise ValueError(f"fill_coastal_halo requires at least 2 dimensions, got ndim={arr.ndim}")
+
+    filled = _run_coastal_halo_kernel(
+        arr,
+        is_f32=is_f32,
+        iterations=n_iters,
+        wrap_lon=False if wrap_opt is None else wrap_opt,
+        connectivity=conn,
+        parallel=parallel,
+    )
+    if is_masked:
+        return np.ma.masked_invalid(filled)
+    return filled

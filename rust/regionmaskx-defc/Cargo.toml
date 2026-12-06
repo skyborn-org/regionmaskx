@@ -5,7 +5,13 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Offline compiler and RMXR v1 binary format encoder/decoder for regionmaskx built-in and custom region packs"
+homepage = "https://regionmaskx.readthedocs.io/en/latest/"
+documentation = "https://docs.rs/regionmaskx-defc"
+readme = "../../README.md"
+description = "Offline compiler and RMXR v1/v2 binary format encoder/decoder for regionmaskx built-in and custom region packs"
+keywords = ["geospatial", "gis", "geojson", "shapefile", "zstd"]
+categories = ["science::geospatial", "encoding", "compression", "command-line-utilities"]
+exclude = ["*.pyc", "__pycache__", ".DS_Store"]
 
 [[bin]]
 name = "regionmaskx-defc"

@@ -1,4 +1,4 @@
-use std::f64::consts::PI;
+use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 use regionmaskx_core::geometry::{
     infer_cell_edges, infer_pole_mode, ring_signed_area, ring_spherical_signed_area, union_bboxes,
@@ -8,11 +8,14 @@ use regionmaskx_core::healpix::{
     pixel_corners_nest, pixel_corners_ring, ring2nest, MAX_NSIDE,
 };
 use regionmaskx_core::{
-    bitpacked_any, bitpacked_count, bitpacked_to_2d_i32, bitpacked_to_u64, gcj02_to_wgs84,
-    infer_curvilinear_bounds, pack_bool_3d, polygonize_2d_mask, reduce_cell_samples,
-    unpack_bitpacked_3d, unpack_bitpacked_region, wgs84_to_gcj02, AreaMode, BBox, CoreError,
-    EdgeRule, MaskOptions, PoleMode, PolygonPart, PreparedRegions, ReductionKind, ReductionPlan,
-    RegionArena, RegionArenaBuilder, RegionRecord, RingMeta,
+    bitpacked_any, bitpacked_count, bitpacked_to_2d_i32, bitpacked_to_u64,
+    curvilinear_quad_areas_km2, fill_coastal_halo_f32, fill_coastal_halo_f64, gcj02_to_wgs84,
+    healpix_cell_area_km2, infer_curvilinear_bounds, pack_bool_3d, polygonize_2d_mask,
+    read_fgb_bytes, rectilinear_cell_areas_km2, reduce_cell_samples, unpack_bitpacked_3d,
+    unpack_bitpacked_region, wgs84_to_gcj02, write_fgb_polygons, AreaMode, BBox, CoreError,
+    EdgeRule, FgbPropValue, MaskOptions, MomentAccum, PoleMode, PolygonPart, PreparedRegions,
+    ReductionKind, ReductionPlan, RegionArena, RegionArenaBuilder, RegionRecord, RingMeta,
+    EARTH_RADIUS_KM,
 };
 
 fn build_box_regions(boxes: &[(i32, &str, BBox)]) -> PreparedRegions {
@@ -2883,4 +2886,586 @@ fn test_bitpacked_3d_masks_and_helpers_parity() {
         unpack_bitpacked_3d(&hp_bp, hp_idx.len(), 12 * 16).unwrap(),
         hp_b
     );
+}
+
+#[test]
+fn test_coastal_halo_fill_wrap_and_connectivity() {
+    // 1) 4-connectivity vs 8-connectivity on a 3x3 grid with single finite corner (0, 0) = 10.0
+    #[rustfmt::skip]
+    let grid = vec![
+        10.0, f64::NAN, f64::NAN,
+        f64::NAN, f64::NAN, f64::NAN,
+        f64::NAN, f64::NAN, f64::NAN,
+    ];
+    let c4 = fill_coastal_halo_f64(&grid, 1, 3, 3, 1, false, 4, false).unwrap();
+    assert_eq!(c4[0], 10.0);
+    assert_eq!(c4[1], 10.0); // (0, 1) filled
+    assert_eq!(c4[3], 10.0); // (1, 0) filled
+    assert!(c4[4].is_nan()); // (1, 1) diagonal stays NaN under 4-conn
+    assert!(c4[2].is_nan());
+    assert!(c4[6].is_nan());
+
+    let c8 = fill_coastal_halo_f64(&grid, 1, 3, 3, 1, false, 8, false).unwrap();
+    assert_eq!(c8[1], 10.0);
+    assert_eq!(c8[3], 10.0);
+    assert_eq!(c8[4], 10.0); // (1, 1) diagonal filled under 8-conn
+    assert!(c8[2].is_nan());
+    assert!(c8[8].is_nan());
+
+    // Multi-iteration (2 passes under 8-conn reaches entire 3x3 grid)
+    let c8_2 = fill_coastal_halo_f64(&grid, 1, 3, 3, 2, false, 8, false).unwrap();
+    assert!(c8_2.iter().all(|&v| v == 10.0));
+
+    // Zero iterations leaves array unchanged
+    let c0 = fill_coastal_halo_f64(&grid, 1, 3, 3, 0, false, 8, false).unwrap();
+    assert_eq!(c0[0], 10.0);
+    assert!(c0[1..].iter().all(|v| v.is_nan()));
+
+    // 2) Inverse-distance weighting (cardinal weight 1.0 at (0,0) vs diagonal weight 1/sqrt(2) at (1,2) around (0,1))
+    #[rustfmt::skip]
+    let w_grid = vec![
+        10.0, f64::NAN, f64::NAN,
+        f64::NAN, f64::NAN, 20.0,
+        f64::NAN, f64::NAN, f64::NAN,
+    ];
+    let w_out64 = fill_coastal_halo_f64(&w_grid, 1, 3, 3, 1, false, 8, false).unwrap();
+    let expected = (10.0 + 20.0 * FRAC_1_SQRT_2) / (1.0 + FRAC_1_SQRT_2);
+    assert!((w_out64[1] - expected).abs() < 1e-12);
+
+    // f32 parity across 2 leading slices
+    let mut w_grid_f32: Vec<f32> = w_grid.iter().map(|&v| v as f32).collect();
+    w_grid_f32.extend_from_slice(&w_grid.iter().map(|&v| v as f32).collect::<Vec<f32>>());
+    let w_out32 = fill_coastal_halo_f32(&w_grid_f32, 2, 3, 3, 1, false, 8, true).unwrap();
+    assert!((w_out32[1] - (expected as f32)).abs() < 1e-5);
+    assert!((w_out32[9 + 1] - (expected as f32)).abs() < 1e-5);
+
+    // 3) Global zonal wrap_lon=true vs wrap_lon=false on a 2x4 grid
+    #[rustfmt::skip]
+    let seam_grid = vec![
+        4.0, f64::NAN, f64::NAN, f64::NAN,
+        f64::NAN, f64::NAN, f64::NAN, f64::NAN,
+    ];
+    let wrapped = fill_coastal_halo_f64(&seam_grid, 1, 2, 4, 1, true, 4, false).unwrap();
+    assert_eq!(wrapped[1], 4.0);
+    assert_eq!(wrapped[3], 4.0); // wrapped across lon seam (c=0 -> c=3)
+    assert_eq!(wrapped[4], 4.0);
+    let unwrapped = fill_coastal_halo_f64(&seam_grid, 1, 2, 4, 1, false, 4, false).unwrap();
+    assert!(unwrapped[3].is_nan());
+
+    // Invalid connectivity errors cleanly
+    assert!(matches!(
+        fill_coastal_halo_f64(&grid, 1, 3, 3, 1, false, 6, false),
+        Err(CoreError::InvalidGrid(_))
+    ));
+}
+
+#[test]
+fn test_mask_points_and_nearest_region_coastal_snapping() {
+    let mut builder = RegionArenaBuilder::new();
+    // Region 0: [0, 10] x [0, 10] with interior hole [3, 7] x [3, 7]
+    let ext_x = [0.0, 10.0, 10.0, 0.0];
+    let ext_y = [0.0, 0.0, 10.0, 10.0];
+    let hole_x = [3.0, 7.0, 7.0, 3.0];
+    let hole_y = [3.0, 3.0, 7.0, 7.0];
+    builder
+        .push_region(0, "Shell", "SH", None, &[(&ext_x, &ext_y, vec![(&hole_x, &hole_y)])])
+        .unwrap();
+    // Region 1: [170, 179] x [0, 10] near antimeridian
+    let am_x = [170.0, 179.0, 179.0, 170.0];
+    let am_y = [0.0, 0.0, 10.0, 10.0];
+    builder
+        .push_region(1, "EastEdge", "EE", None, &[(&am_x, &am_y, vec![])])
+        .unwrap();
+    let regions = PreparedRegions::new(builder.build()).unwrap();
+
+    // Points:
+    // 0: (1.0, 1.0) inside shell -> dist=0.0
+    // 1: (10.5, 5.0) ~55.4 km east of Region 0
+    // 2: (12.0, 5.0) ~221.5 km east of Region 0
+    // 3: (5.0, 5.0) inside interior hole -> snaps to hole boundary (2 deg ~222 km)
+    // 4: (-179.5, 5.0) 1.5 deg east of Region 1 across antimeridian (~166 km)
+    // 5: (NaN, 5.0) -> (-1, NaN)
+    let lons = [1.0, 10.5, 12.0, 5.0, -179.5, f64::NAN];
+    let lats = [1.0, 5.0, 5.0, 5.0, 5.0, 5.0];
+
+    let opts_wrap = MaskOptions {
+        wrap_lon: true,
+        parallel: false,
+        ..Default::default()
+    };
+
+    // Thresholded coastal snapping (max_distance_km = 100 km)
+    let (idx_100, dist_100) = regions
+        .mask_points_i32_with_distance(&lons, &lats, false, Some(100.0), false, opts_wrap)
+        .unwrap();
+    assert_eq!(idx_100[0], 0);
+    assert_eq!(dist_100[0], 0.0);
+    assert_eq!(idx_100[1], 0);
+    assert!(dist_100[1] > 50.0 && dist_100[1] < 60.0);
+    assert_eq!(idx_100[2], -1);
+    assert!(dist_100[2].is_nan());
+    assert_eq!(idx_100[3], -1);
+    assert!(dist_100[3].is_nan());
+    assert_eq!(idx_100[4], -1);
+    assert!(dist_100[4].is_nan());
+    assert_eq!(idx_100[5], -1);
+    assert!(dist_100[5].is_nan());
+
+    // Unbounded nearest snapping (nearest=true, wrap_lon=true)
+    let (idx_near, dist_near) = regions
+        .mask_points_i32_with_distance(&lons, &lats, true, None, false, opts_wrap)
+        .unwrap();
+    assert_eq!(idx_near[0], 0);
+    assert_eq!(dist_near[0], 0.0);
+    assert_eq!(idx_near[1], 0);
+    assert_eq!(idx_near[2], 0);
+    assert!(dist_near[2] > 210.0 && dist_near[2] < 230.0);
+    assert_eq!(idx_near[3], 0); // hole interior snapped to hole boundary
+    assert!(dist_near[3] > 210.0 && dist_near[3] < 235.0);
+    assert_eq!(idx_near[4], 1); // antimeridian wrap snap to Region 1
+    assert!(dist_near[4] > 155.0 && dist_near[4] < 175.0);
+    assert_eq!(idx_near[5], -1);
+    assert!(dist_near[5].is_nan());
+
+    // Planar hole boundary check (exact Euclidean distance = 2.0) & wrap_lon=false antimeridian check
+    let (idx_planar, dist_planar) = regions
+        .mask_points_i32_with_distance(&[5.0], &[5.0], true, None, true, opts_wrap)
+        .unwrap();
+    assert_eq!(idx_planar[0], 0);
+    assert!((dist_planar[0] - 2.0).abs() < 1e-12);
+
+    let opts_nowrap = MaskOptions {
+        wrap_lon: false,
+        parallel: false,
+        ..Default::default()
+    };
+    let (idx_nowrap, dist_nowrap) = regions
+        .mask_points_i32_with_distance(&[-179.5], &[5.0], false, Some(200.0), false, opts_nowrap)
+        .unwrap();
+    assert_eq!(idx_nowrap[0], -1);
+    assert!(dist_nowrap[0].is_nan());
+}
+
+#[test]
+fn test_bitpacked_plan_and_rmxp_persistence_roundtrip() {
+    // 10 regions (> 1 byte plane) on an 8x10 rectilinear grid
+    let mut boxes = Vec::new();
+    for i in 0..10_i32 {
+        let x0 = (i % 5) as f64 * 2.0;
+        let y0 = (i / 5) as f64 * 20.0 - 20.0;
+        boxes.push((i, "R", BBox::new(x0, y0, x0 + 3.0, y0 + 25.0)));
+    }
+    let regions = build_box_regions(&boxes);
+    let lon: Vec<f64> = (0..10).map(|c| 0.5 + c as f64).collect();
+    let lat: Vec<f64> = (0..8).map(|r| -35.0 + (r as f64) * 10.0).collect();
+    let weights: Vec<f64> = (0..80).map(|k| 1.0 + (k % 5) as f64 * 0.25).collect();
+    let opts = MaskOptions {
+        use_overlap_resolution: false,
+        parallel: true,
+        ..Default::default()
+    };
+
+    let dense_bool = regions.mask_rectilinear_3d_bool(&lon, &lat, opts).unwrap();
+    let dense_bp = regions
+        .mask_rectilinear_3d_bitpacked(&lon, &lat, None, opts)
+        .unwrap();
+
+    let dense_plan = ReductionPlan::from_dense_mask_3d_bool(
+        &dense_bool,
+        10,
+        &[8, 10],
+        Some(&lat),
+        Some(&weights),
+        true,
+    )
+    .unwrap();
+    let bp_plan = ReductionPlan::from_bitpacked_mask(
+        &dense_bp,
+        10,
+        &[8, 10],
+        Some(&lat),
+        Some(&weights),
+        true,
+    )
+    .unwrap();
+    assert_eq!(bp_plan, dense_plan);
+
+    // Persistence roundtrip via RMXP v1
+    let meta = br#"{"grid_kind":"rectilinear","grid_shape":[8,10]}"#;
+    let rmxp = bp_plan.to_rmxp_bytes(meta);
+    let (rt_plan, rt_meta) = ReductionPlan::from_rmxp_bytes(&rmxp).unwrap();
+    assert_eq!(rt_plan, bp_plan);
+    assert_eq!(rt_meta, meta);
+
+    // Reduction parity on roundtripped plan
+    let data: Vec<f64> = (0..80).map(|k| (k as f64) * 0.5 - 12.0).collect();
+    let kinds = [
+        ReductionKind::Mean,
+        ReductionKind::Skew,
+        ReductionKind::Kurtosis,
+        ReductionKind::ArgMax,
+        ReductionKind::WeightSum,
+    ];
+    let r1 = bp_plan.reduce_multi_f64(&data, 1, &kinds, None, true).unwrap();
+    let r2 = rt_plan.reduce_multi_f64(&data, 1, &kinds, None, false).unwrap();
+    for (a, b) in r1.iter().zip(r2.iter()) {
+        assert!((a.is_nan() && b.is_nan()) || (a - b).abs() < 1e-12);
+    }
+
+    // Checksum / header corruption detection
+    let mut bad_payload = rmxp.clone();
+    bad_payload[45] ^= 0x01;
+    assert!(ReductionPlan::from_rmxp_bytes(&bad_payload).is_err());
+
+    let mut bad_checksum = rmxp.clone();
+    let last = bad_checksum.len() - 1;
+    bad_checksum[last] ^= 0x80;
+    assert!(ReductionPlan::from_rmxp_bytes(&bad_checksum).is_err());
+
+    let mut bad_magic = rmxp.clone();
+    bad_magic[0] = b'X';
+    assert!(ReductionPlan::from_rmxp_bytes(&bad_magic).is_err());
+
+    assert!(ReductionPlan::from_rmxp_bytes(&rmxp[..rmxp.len() - 1]).is_err());
+}
+
+#[test]
+fn test_higher_moments_arg_extrema_and_spherical_cell_areas() {
+    // 1) MomentAccum exact formula & parallel chunk merge parity
+    let xs = [1.0, 2.0, 2.0, 4.0, 10.0, f64::NAN];
+    let ws = [1.0, 2.0, 1.5, 3.0, 0.5, 10.0];
+    let mut w_sum = 0.0;
+    let mut wx_sum = 0.0;
+    for (&x, &w) in xs.iter().zip(ws.iter()) {
+        if x.is_finite() && w > 0.0 {
+            w_sum += w;
+            wx_sum += w * x;
+        }
+    }
+    let mu = wx_sum / w_sum;
+    let mut m2 = 0.0;
+    let mut m3 = 0.0;
+    let mut m4 = 0.0;
+    for (&x, &w) in xs.iter().zip(ws.iter()) {
+        if x.is_finite() && w > 0.0 {
+            let d = x - mu;
+            m2 += w * d * d;
+            m3 += w * d * d * d;
+            m4 += w * d * d * d * d;
+        }
+    }
+    let exact_skew = (m3 / w_sum) / (m2 / w_sum).powf(1.5);
+    let exact_kurt = (m4 / w_sum) / (m2 / w_sum).powi(2) - 3.0;
+
+    let mut single = MomentAccum::default();
+    for (&x, &w) in xs.iter().zip(ws.iter()) {
+        single.push(x, w);
+    }
+    assert!((single.finalize_skew() - exact_skew).abs() < 1e-12);
+    assert!((single.finalize_kurtosis() - exact_kurt).abs() < 1e-12);
+
+    let mut left = MomentAccum::default();
+    let mut right = MomentAccum::default();
+    for i in 0..2 {
+        left.push(xs[i], ws[i]);
+    }
+    for i in 2..xs.len() {
+        right.push(xs[i], ws[i]);
+    }
+    let merged = left.merge(right);
+    assert!((merged.finalize_skew() - exact_skew).abs() < 1e-12);
+    assert!((merged.finalize_kurtosis() - exact_kurt).abs() < 1e-12);
+
+    // 2) ReductionPlan Skew/Kurtosis NaN gates, ArgMin/ArgMax tie-breaking, and WeightSum
+    // R0: cells 0..5 (5 cells, ties on min=1.0 at cells 1 & 3, max=9.0 at cells 2 & 4)
+    // R1: cells 5..8 (3 cells -> Skew finite, Kurtosis NaN)
+    // R2: cells 8..10 (2 cells -> Skew NaN, Kurtosis NaN)
+    // R3: empty (0 cells)
+    let plan = ReductionPlan {
+        n_regions: 4,
+        n_cells: 10,
+        indptr: vec![0, 5, 8, 10, 10],
+        cell_indices: (0..10_u32).collect(),
+        weights: vec![1.0, 2.0, 1.5, 3.0, 0.5, 1.0, 1.0, 1.0, 1.0, 1.0],
+    };
+    let data = [5.0, 1.0, 9.0, 1.0, 9.0, 1.0, 2.0, 6.0, 3.0, 7.0];
+    let data_f32: Vec<f32> = data.iter().map(|&v| v as f32).collect();
+
+    for par in [false, true] {
+        let (min_v, min_i) = plan.reduce_arg_extrema_f64(&data, 1, false, None, par).unwrap();
+        let (max_v, max_i) = plan.reduce_arg_extrema_f64(&data, 1, true, None, par).unwrap();
+        assert_eq!(min_v[0], 1.0);
+        assert_eq!(min_i[0], 1); // tie between cell 1 and 3 -> smallest cell_idx 1
+        assert_eq!(max_v[0], 9.0);
+        assert_eq!(max_i[0], 2); // tie between cell 2 and 4 -> smallest cell_idx 2
+        assert!(min_v[3].is_nan());
+        assert_eq!(min_i[3], -1);
+        assert!(max_v[3].is_nan());
+        assert_eq!(max_i[3], -1);
+
+        let (min_v32, min_i32) = plan
+            .reduce_arg_extrema_f32(&data_f32, 1, false, None, par)
+            .unwrap();
+        assert_eq!(min_v32[0], 1.0);
+        assert_eq!(min_i32[0], 1);
+
+        let multi = plan
+            .reduce_multi_f64(
+                &data,
+                1,
+                &[
+                    ReductionKind::Skew,
+                    ReductionKind::Kurtosis,
+                    ReductionKind::ArgMin,
+                    ReductionKind::ArgMax,
+                    ReductionKind::WeightSum,
+                ],
+                None,
+                par,
+            )
+            .unwrap();
+        // R0 (5 cells): Skew & Kurtosis finite
+        assert!(multi[0].is_finite());
+        assert!(multi[4].is_finite());
+        assert_eq!(multi[2 * 4], 1.0); // ArgMin R0
+        assert_eq!(multi[3 * 4], 2.0); // ArgMax R0
+        assert!((multi[4 * 4] - 8.0).abs() < 1e-12); // WeightSum R0 = 1+2+1.5+3+0.5 = 8
+        // R1 (3 cells): Skew finite, Kurtosis NaN
+        assert!(multi[1].is_finite());
+        assert!(multi[4 + 1].is_nan());
+        // R2 (2 cells): Skew NaN, Kurtosis NaN
+        assert!(multi[2].is_nan());
+        assert!(multi[4 + 2].is_nan());
+        // R3 (empty): Skew/Kurtosis/ArgMin/ArgMax NaN, WeightSum 0.0
+        assert!(multi[3].is_nan());
+        assert!(multi[4 + 3].is_nan());
+        assert!(multi[2 * 4 + 3].is_nan());
+        assert!(multi[3 * 4 + 3].is_nan());
+        assert_eq!(multi[4 * 4 + 3], 0.0);
+    }
+
+    // Constant values -> Skew & Kurtosis NaN; min_valid_frac gate failure -> NaN
+    let const_data = [3.0; 10];
+    let sk_const = plan.reduce_f64(&const_data, 1, ReductionKind::Skew, false).unwrap();
+    let ku_const = plan
+        .reduce_f64(&const_data, 1, ReductionKind::Kurtosis, false)
+        .unwrap();
+    assert!(sk_const[0].is_nan());
+    assert!(ku_const[0].is_nan());
+
+    let mut nan_data = data;
+    nan_data[1] = f64::NAN;
+    nan_data[3] = f64::NAN; // drops 5 of 8 weight -> 3/8 = 0.375 < 0.5
+    let gated = plan
+        .reduce_f64_with_min_valid_frac(&nan_data, 1, ReductionKind::WeightSum, Some(0.5), false)
+        .unwrap();
+    assert!(gated[0].is_nan());
+
+    // Large single-region parallel vs sequential parity (nnz >= 16_384)
+    let big_n = 20_000usize;
+    let big_plan = ReductionPlan {
+        n_regions: 1,
+        n_cells: big_n,
+        indptr: vec![0, big_n],
+        cell_indices: (0..big_n as u32).collect(),
+        weights: (0..big_n).map(|i| 1.0 + (i % 7) as f64 * 0.1).collect(),
+    };
+    let big_vals: Vec<f64> = (0..big_n)
+        .map(|i| {
+            if i == 100 || i == 17_000 {
+                -50.0 // tie at 100 vs 17000 -> ArgMin must pick 100
+            } else if i == 500 || i == 18_500 {
+                99.0 // tie at 500 vs 18500 -> ArgMax must pick 500
+            } else {
+                ((i % 97) as f64) * 0.25
+            }
+        })
+        .collect();
+    for kind in [
+        ReductionKind::Skew,
+        ReductionKind::Kurtosis,
+        ReductionKind::ArgMin,
+        ReductionKind::ArgMax,
+        ReductionKind::WeightSum,
+    ] {
+        let p = big_plan.reduce_f64(&big_vals, 1, kind, true).unwrap();
+        let s = big_plan.reduce_f64(&big_vals, 1, kind, false).unwrap();
+        assert!(
+            (p[0] - s[0]).abs() <= 1e-12 * s[0].abs().max(1.0),
+            "parallel mismatch for {kind:?}: p={} s={}",
+            p[0],
+            s[0]
+        );
+    }
+    assert_eq!(
+        big_plan.reduce_f64(&big_vals, 1, ReductionKind::ArgMin, true).unwrap()[0],
+        100.0
+    );
+    assert_eq!(
+        big_plan.reduce_f64(&big_vals, 1, ReductionKind::ArgMax, true).unwrap()[0],
+        500.0
+    );
+
+    // 3) Exact spherical cell-area helpers
+    let earth_area = 4.0 * PI * EARTH_RADIUS_KM * EARTH_RADIUS_KM;
+    let lon_b: Vec<f64> = (0..=72).map(|i| -180.0 + (i as f64) * 5.0).collect();
+    let lat_b: Vec<f64> = (0..=36).map(|i| -90.0 + (i as f64) * 5.0).collect();
+    let rect_areas = rectilinear_cell_areas_km2(&lon_b, &lat_b).unwrap();
+    assert_eq!(rect_areas.len(), 36 * 72);
+    let rect_sum: f64 = rect_areas.iter().sum();
+    assert!((rect_sum - earth_area).abs() / earth_area < 1e-12);
+
+    let hp_area = healpix_cell_area_km2(16).unwrap();
+    let hp_sum = 12.0 * 16.0 * 16.0 * hp_area;
+    assert!((hp_sum - earth_area).abs() / earth_area < 1e-12);
+    assert!(healpix_cell_area_km2(0).is_err());
+
+    // Curvilinear Girard quad areas on a 1°x1° patch [0..10] x [0..10] + NaN corner handling
+    let q_lon_1d: Vec<f64> = (0..=10).map(|i| i as f64).collect();
+    let q_lat_1d: Vec<f64> = (0..=10).map(|i| i as f64).collect();
+    let q_rect = rectilinear_cell_areas_km2(&q_lon_1d, &q_lat_1d).unwrap();
+    let mut q_lon_2d = Vec::with_capacity(11 * 11);
+    let mut q_lat_2d = Vec::with_capacity(11 * 11);
+    for &y in &q_lat_1d {
+        for &x in &q_lon_1d {
+            q_lon_2d.push(x);
+            q_lat_2d.push(y);
+        }
+    }
+    let q_curvi = curvilinear_quad_areas_km2(&q_lon_2d, &q_lat_2d, 10, 10).unwrap();
+    assert_eq!(q_curvi.len(), 100);
+    for (a, b) in q_curvi.iter().zip(q_rect.iter()) {
+        assert!((*a - *b).abs() / *b < 1e-4);
+    }
+    q_lon_2d[0] = f64::NAN;
+    let q_nan = curvilinear_quad_areas_km2(&q_lon_2d, &q_lat_2d, 10, 10).unwrap();
+    assert_eq!(q_nan[0], 0.0);
+    assert!(q_nan[1] > 0.0);
+}
+
+#[test]
+fn test_fgb_write_read_and_bbox_pushdown() {
+    let mut features = Vec::new();
+    for i in 0..12_usize {
+        let col = i % 4;
+        let row = i / 4;
+        let x0 = (col as f64) * 20.0;
+        let y0 = (row as f64) * 20.0;
+        let parts = if i == 0 {
+            // Polygon with exterior + interior hole
+            vec![vec![
+                vec![
+                    (x0, y0),
+                    (x0 + 10.0, y0),
+                    (x0 + 10.0, y0 + 10.0),
+                    (x0, y0 + 10.0),
+                    (x0, y0),
+                ],
+                vec![
+                    (x0 + 3.0, y0 + 3.0),
+                    (x0 + 3.0, y0 + 7.0),
+                    (x0 + 7.0, y0 + 7.0),
+                    (x0 + 7.0, y0 + 3.0),
+                    (x0 + 3.0, y0 + 3.0),
+                ],
+            ]]
+        } else if i == 1 {
+            // MultiPolygon with 2 disjoint parts
+            vec![
+                vec![vec![
+                    (x0, y0),
+                    (x0 + 4.0, y0),
+                    (x0 + 4.0, y0 + 4.0),
+                    (x0, y0 + 4.0),
+                    (x0, y0),
+                ]],
+                vec![vec![
+                    (x0 + 6.0, y0 + 6.0),
+                    (x0 + 10.0, y0 + 6.0),
+                    (x0 + 10.0, y0 + 10.0),
+                    (x0 + 6.0, y0 + 10.0),
+                    (x0 + 6.0, y0 + 6.0),
+                ]],
+            ]
+        } else {
+            vec![vec![vec![
+                (x0, y0),
+                (x0 + 10.0, y0),
+                (x0 + 10.0, y0 + 10.0),
+                (x0, y0 + 10.0),
+                (x0, y0),
+            ]]]
+        };
+        let props = vec![
+            ("id".to_string(), i.to_string()),
+            ("name".to_string(), format!("Reg_{i}")),
+        ];
+        features.push((parts, props));
+    }
+
+    // Write with multi-level Packed Hilbert R-tree (index_node_size = 4)
+    let fgb_bytes = write_fgb_polygons(&features, Some(4326), 4).unwrap();
+
+    // Full read
+    let full = read_fgb_bytes(&fgb_bytes, None).unwrap();
+    assert_eq!(full.features_count, 12);
+    assert_eq!(full.features.len(), 12);
+    let crs = full.crs.as_ref().expect("expected EPSG:4326 CRS");
+    assert_eq!(crs.org.as_deref(), Some("EPSG"));
+    assert_eq!(crs.code, 4326);
+
+    // Verify hole and multipolygon features were preserved
+    let f0 = full
+        .features
+        .iter()
+        .find(|f| {
+            f.properties
+                .iter()
+                .any(|(k, v)| k == "id" && v == &FgbPropValue::String("0".to_string()))
+        })
+        .unwrap();
+    assert_eq!(f0.parts.len(), 1);
+    assert_eq!(f0.parts[0].len(), 2);
+
+    let f1 = full
+        .features
+        .iter()
+        .find(|f| {
+            f.properties
+                .iter()
+                .any(|(k, v)| k == "id" && v.to_string_value() == "1")
+        })
+        .unwrap();
+    assert_eq!(f1.parts.len(), 2);
+
+    // Selective bbox pushdown: feature 5 lies at col=1, row=1 -> [20..30] x [20..30]
+    let sub1 = read_fgb_bytes(&fgb_bytes, Some([21.0, 21.0, 29.0, 29.0])).unwrap();
+    assert_eq!(sub1.features.len(), 1);
+    assert!(sub1.features[0]
+        .properties
+        .iter()
+        .any(|(k, v)| k == "name" && v.to_string_value() == "Reg_5"));
+
+    // Multi-feature bbox pushdown: features 2 ([40..50]x[0..10]) & 3 ([60..70]x[0..10])
+    let sub2 = read_fgb_bytes(&fgb_bytes, Some([42.0, 2.0, 68.0, 8.0])).unwrap();
+    let mut ids: Vec<String> = sub2
+        .features
+        .iter()
+        .filter_map(|f| {
+            f.properties
+                .iter()
+                .find(|(k, _)| k == "id")
+                .map(|(_, v)| v.to_string_value())
+        })
+        .collect();
+    ids.sort();
+    assert_eq!(ids, vec!["2", "3"]);
+
+    // Disjoint bbox returns empty
+    let empty = read_fgb_bytes(&fgb_bytes, Some([200.0, 200.0, 210.0, 210.0])).unwrap();
+    assert!(empty.features.is_empty());
+
+    // Invalid inputs
+    assert!(write_fgb_polygons(&features, None, 1).is_err());
+    assert!(read_fgb_bytes(b"not_fgb!", None).is_err());
 }

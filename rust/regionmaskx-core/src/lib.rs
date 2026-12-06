@@ -2,9 +2,12 @@
 //! and fused regional reduction core for `regionmaskx`.
 
 pub mod bitpack;
+pub mod coastal;
+pub mod fgb;
 pub mod fractional;
 pub mod geometry;
 pub mod healpix;
+pub mod points;
 pub mod polygonize;
 pub mod reduce;
 pub mod scanline;
@@ -17,15 +20,25 @@ pub use bitpack::{
     bitpacked_any, bitpacked_count, bitpacked_to_2d_i32, bitpacked_to_u64, pack_bool_3d,
     unpack_bitpacked_3d, unpack_bitpacked_region,
 };
+pub use coastal::{fill_coastal_halo_f32, fill_coastal_halo_f64};
+pub use fgb::{
+    read_fgb_bytes, read_fgb_file, write_fgb_polygons, FgbColumn, FgbCrs, FgbDataset, FgbFeature,
+    FgbPropValue,
+};
 pub use fractional::validate_explicit_1d_bounds;
 pub use geometry::{
     gcj02_to_wgs84, infer_curvilinear_bounds, repair_polygon_part, repair_polygon_ring,
     union_bboxes, wgs84_to_gcj02, RegionArenaBuilder, RepairedPart,
 };
+pub use points::{
+    mask_points_i32_with_distance, planar_point_to_segment_dist, spherical_point_to_segment_km,
+    EARTH_RADIUS_KM,
+};
 pub use polygonize::{polygonize_2d_mask, polygonize_2d_mask_to_arena};
 pub use reduce::{
-    finalize_multi_slice, reduce_cell_samples, validate_min_valid_frac, MultiAccum, MultiFlags,
-    ReductionPlan, SampleFloat, VarAccum,
+    curvilinear_quad_areas_km2, finalize_multi_slice, healpix_cell_area_km2,
+    rectilinear_cell_areas_km2, reduce_cell_samples, validate_min_valid_frac, MomentAccum,
+    MultiAccum, MultiFlags, ReductionPlan, SampleFloat, VarAccum,
 };
 
 /// Area computation mode for fractional overlap and regional reductions.
@@ -87,6 +100,16 @@ pub enum ReductionKind {
     Max,
     /// Weighted or unweighted quantile (`0.0 <= q <= 1.0`, ignoring non-finite values).
     Quantile { q: f64 },
+    /// Weighted or unweighted excess-moment skewness (ignoring non-finite values).
+    Skew,
+    /// Weighted or unweighted Fisher excess kurtosis (ignoring non-finite values).
+    Kurtosis,
+    /// Flat grid cell index (`f64`-encoded integer, `NaN` when empty) of the regional minimum.
+    ArgMin,
+    /// Flat grid cell index (`f64`-encoded integer, `NaN` when empty) of the regional maximum.
+    ArgMax,
+    /// Sum of valid finite cell weights (ignoring non-finite grid values).
+    WeightSum,
 }
 
 impl ReductionKind {
@@ -1361,6 +1384,27 @@ impl PreparedRegions {
         opts: MaskOptions,
     ) -> Result<(Vec<usize>, Vec<u8>), CoreError> {
         bitpack::mask_healpix_3d_bitpacked_active(self, nside, nest, cell_ids, opts)
+    }
+
+    /// Evaluates point-in-region containment and optional nearest-boundary snapping for `(lons, lats)`.
+    pub fn mask_points_i32_with_distance(
+        &self,
+        lons: &[f64],
+        lats: &[f64],
+        nearest: bool,
+        max_distance_km: Option<f64>,
+        planar_metric: bool,
+        opts: MaskOptions,
+    ) -> Result<(Vec<i32>, Vec<f64>), CoreError> {
+        points::mask_points_i32_with_distance(
+            self,
+            lons,
+            lats,
+            nearest,
+            max_distance_km,
+            planar_metric,
+            opts,
+        )
     }
 
     /// Builds a reusable sparse reduction plan over HEALPix pixels (`nest = true|false`,

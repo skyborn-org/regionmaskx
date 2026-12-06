@@ -54,8 +54,10 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "wgs84_to_gcj02": ("regionmaskx.geo", "wgs84_to_gcj02"),
     "plot_3D_mask": ("regionmaskx.plot", "plot_3D_mask"),
     "clip_by_region": ("regionmaskx.plot", "clip_by_region"),
+    "fill_coastal_halo": ("regionmaskx.plot", "fill_coastal_halo"),
     "add_mini_axes": ("regionmaskx.plot", "add_mini_axes"),
     "add_nine_dash_line": ("regionmaskx.plot", "add_nine_dash_line"),
+    "register_xarray_accessor": ("regionmaskx.xarray", "register_xarray_accessor"),
 }
 
 
@@ -96,8 +98,10 @@ __all__ = [
     "healpix_centers",
     "plot_3D_mask",
     "clip_by_region",
+    "fill_coastal_halo",
     "add_mini_axes",
     "add_nine_dash_line",
+    "register_xarray_accessor",
     "get_options",
     "set_options",
     "gcj02_to_wgs84",

@@ -5,7 +5,13 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Embedded RMXR v1 built-in region registry and dataset lookup engine for regionmaskx"
+homepage = "https://regionmaskx.readthedocs.io/en/latest/"
+documentation = "https://docs.rs/regionmaskx-registry"
+readme = "../../README.md"
+description = "Embedded RMXR v1/v2 built-in region registry and dataset lookup engine for regionmaskx"
+keywords = ["geospatial", "gis", "climate", "natural-earth", "ipcc-ar6"]
+categories = ["science::geospatial", "data-structures", "encoding"]
+exclude = ["*.pyc", "__pycache__", ".DS_Store"]
 
 [dependencies]
 regionmaskx-defc = { workspace = true }

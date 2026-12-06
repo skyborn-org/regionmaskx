@@ -2,6 +2,7 @@
 //! `regionmaskx-core` rasterization engine and `regionmaskx-registry` built-in datasets.
 
 mod geo;
+mod geoarrow;
 mod ingest;
 mod reduce;
 
@@ -14,20 +15,26 @@ use numpy::{
     IxDyn, PyArray1, PyArray2, PyArray3, PyArrayDyn, PyArrayMethods, PyReadonlyArray1,
     PyReadonlyArray2, PyReadonlyArrayDyn, PyUntypedArrayMethods,
 };
+use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PySequence, PyString};
 use rayon::prelude::*;
 
 use regionmaskx_core::{
     bitpacked_any, bitpacked_count, bitpacked_to_2d_i32, bitpacked_to_u64,
+    curvilinear_quad_areas_km2 as core_curvilinear_quad_areas_km2,
+    fill_coastal_halo_f32 as core_fill_coastal_halo_f32,
+    fill_coastal_halo_f64 as core_fill_coastal_halo_f64,
     geometry::{infer_cell_edges, infer_curvilinear_bounds, infer_lat_edges},
     healpix::{healpix_centers as core_healpix_centers, npix as core_healpix_npix},
-    pack_bool_3d,
+    healpix_cell_area_km2 as core_healpix_cell_area_km2, pack_bool_3d,
     polygonize::polygonize_2d_mask_to_arena,
+    read_fgb_file, rectilinear_cell_areas_km2 as core_rectilinear_cell_areas_km2,
     unpack_bitpacked_3d, unpack_bitpacked_region, validate_explicit_1d_bounds,
-    validate_min_valid_frac, AreaMode, CoreError, EdgeRule, MaskOptions, PreparedRegions,
-    ReductionKind, ReductionPlan, RegionArena, SparseMask3D,
+    validate_min_valid_frac, write_fgb_polygons as core_write_fgb_polygons, AreaMode, CoreError,
+    EdgeRule, FgbCrs, FgbPropValue, MaskOptions, PreparedRegions, ReductionKind, ReductionPlan,
+    RegionArena, SparseMask3D,
 };
 use regionmaskx_defc::{
     compile_dataset, EncodedDataset, EncodedRegistryBundle, DEFAULT_QUANT_SCALE,
@@ -38,12 +45,12 @@ use crate::geo::{gcj02_to_wgs84_point, wgs84_to_gcj02_point};
 use crate::ingest::{
     arena_from_encoded_dataset, arena_from_geojson, arena_from_py_geometries, arena_from_shapefile,
     arena_from_wkb_list, arena_subset, arena_to_raw_regions, arena_union, disambiguate_arena_keys,
-    MetadataColumns,
+    push_region_parts, MetadataColumns, RawPart,
 };
 use crate::reduce::{
-    compute_leading_offsets, rectilinear_spatial_offsets, reduce_plan_multi_strided,
-    reduce_plan_partial_mean_strided, reduce_plan_strided, reduce_rectilinear_f32_slice,
-    reduce_rectilinear_f32_slice_mvf, reduce_rectilinear_f64_slice,
+    compute_leading_offsets, rectilinear_spatial_offsets, reduce_plan_arg_extrema_strided,
+    reduce_plan_multi_strided, reduce_plan_partial_mean_strided, reduce_plan_strided,
+    reduce_rectilinear_f32_slice, reduce_rectilinear_f32_slice_mvf, reduce_rectilinear_f64_slice,
     reduce_rectilinear_f64_slice_mvf, reduce_with_sparse_slice, unstructured_spatial_offsets,
     PySampleFloat, SendConstPtr,
 };
@@ -121,6 +128,11 @@ fn parse_reduction_kind(s: &str, ddof: u8, q: Option<f64>) -> PyResult<Reduction
         "min" => ReductionKind::Min,
         "max" => ReductionKind::Max,
         "median" => ReductionKind::Quantile { q: 0.5 },
+        "skew" => ReductionKind::Skew,
+        "kurtosis" => ReductionKind::Kurtosis,
+        "argmin" => ReductionKind::ArgMin,
+        "argmax" => ReductionKind::ArgMax,
+        "weight_sum" => ReductionKind::WeightSum,
         "quantile" => {
             let qv = q.ok_or_else(|| {
                 PyValueError::new_err("parameter 'q' is required when kind='quantile'")
@@ -160,7 +172,7 @@ fn parse_reduction_kind(s: &str, ddof: u8, q: Option<f64>) -> PyResult<Reduction
                 ReductionKind::Quantile { q: raw / 100.0 }
             } else {
                 return Err(PyValueError::new_err(format!(
-                    "invalid reduction kind '{s}'; expected 'mean', 'sum', 'count', 'std', 'var', 'min', 'max', 'median', or 'quantile'"
+                    "invalid reduction kind '{s}'; expected 'mean', 'sum', 'count', 'std', 'var', 'min', 'max', 'median', 'quantile', 'skew', 'kurtosis', 'argmin', 'argmax', or 'weight_sum'"
                 )));
             }
         }
@@ -179,6 +191,8 @@ fn extract_2d_f64_vec(arr: &PyReadonlyArray2<'_, f64>) -> Vec<f64> {
 
 type CurvilinearBoundsResult = ((usize, usize), Vec<f64>, Vec<f64>);
 type HealpixCentersPair<'py> = (Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>);
+type ArgExtremaOut<'py> = (Bound<'py, PyArrayDyn<f64>>, Bound<'py, PyArrayDyn<i64>>);
+type MaskPointsOut<'py> = (Bound<'py, PyArray1<i32>>, Bound<'py, PyArray1<f64>>);
 
 fn extract_curvilinear_bounds_vecs(
     lon: Option<PyReadonlyArray2<'_, f64>>,
@@ -968,6 +982,181 @@ impl PyReductionPlan {
         })
     }
 
+    #[classmethod]
+    #[pyo3(signature = (packed, n_regions, grid_kind="rectilinear", lat=None, weights=None, cos_lat=false))]
+    #[allow(clippy::too_many_arguments)]
+    fn from_bitpacked_mask(
+        _cls: &Bound<'_, pyo3::types::PyType>,
+        py: Python<'_>,
+        packed: &Bound<'_, PyAny>,
+        n_regions: usize,
+        grid_kind: &str,
+        lat: Option<&Bound<'_, PyAny>>,
+        weights: Option<&Bound<'_, PyAny>>,
+        cos_lat: bool,
+    ) -> PyResult<Self> {
+        let (spatial_shape, _plane, bytes) = extract_u8_packed_array(packed)?;
+        let lat_vec = extract_optional_f64_vec(lat, "lat")?;
+        let w_vec = extract_optional_f64_vec(weights, "weights")?;
+        let total = bytes.len();
+        let shape_c = spatial_shape.clone();
+        let plan = maybe_detach(py, total, move || {
+            ReductionPlan::from_bitpacked_mask(
+                &bytes,
+                n_regions,
+                &shape_c,
+                lat_vec.as_deref(),
+                w_vec.as_deref(),
+                cos_lat,
+            )
+        })
+        .map_err(core_err_to_py)?;
+        Ok(Self {
+            inner: Arc::new(plan),
+            grid_kind: grid_kind.to_string(),
+            grid_shape: spatial_shape,
+        })
+    }
+
+    #[pyo3(signature = (meta_json=None))]
+    fn to_rmxp_bytes<'py>(
+        &self,
+        py: Python<'py>,
+        meta_json: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let user_meta = match meta_json {
+            None => "{}".to_string(),
+            Some(obj) if obj.is_none() => "{}".to_string(),
+            Some(obj) => {
+                if let Ok(s) = obj.cast::<PyString>() {
+                    s.to_str()?.to_owned()
+                } else if let Ok(b) = obj.cast::<PyBytes>() {
+                    std::str::from_utf8(b.as_bytes())
+                        .map_err(|e| PyValueError::new_err(format!("invalid UTF-8 meta_json: {e}")))?
+                        .to_owned()
+                } else if let Ok(ba) = obj.cast::<PyByteArray>() {
+                    // SAFETY: GIL is held while reading bytearray slice without re-entering Python.
+                    let slice = unsafe { ba.as_bytes() };
+                    std::str::from_utf8(slice)
+                        .map_err(|e| PyValueError::new_err(format!("invalid UTF-8 meta_json: {e}")))?
+                        .to_owned()
+                } else {
+                    return Err(PyValueError::new_err(
+                        "meta_json must be a UTF-8 str or bytes",
+                    ));
+                }
+            }
+        };
+        let envelope = serde_json::json!({
+            "__rmxp_v": 1u32,
+            "grid_kind": self.grid_kind,
+            "grid_shape": self.grid_shape,
+            "meta": user_meta,
+        });
+        let env_bytes = serde_json::to_vec(&envelope).map_err(|e| {
+            PyValueError::new_err(format!("failed to serialize RMXP metadata: {e}"))
+        })?;
+        let pl = Arc::clone(&self.inner);
+        let work = pl.nnz().saturating_mul(12).max(env_bytes.len());
+        let out_bytes = maybe_detach(py, work, move || pl.to_rmxp_bytes(&env_bytes));
+        Ok(PyBytes::new(py, &out_bytes))
+    }
+
+    #[classmethod]
+    #[pyo3(signature = (data, grid_kind="unknown", grid_shape=None))]
+    fn from_rmxp_bytes(
+        _cls: &Bound<'_, pyo3::types::PyType>,
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        grid_kind: &str,
+        grid_shape: Option<Vec<usize>>,
+    ) -> PyResult<(Self, String)> {
+        let (plan, raw_meta) = if let Ok(b) = data.cast::<PyBytes>() {
+            let slice = b.as_bytes();
+            let len = slice.len();
+            let ptr = SendConstPtr(slice.as_ptr());
+            maybe_detach(py, len, move || {
+                let ptr = ptr;
+                // SAFETY: `b` stays alive and immutable on the stack for the duration of `maybe_detach`.
+                let s = unsafe { std::slice::from_raw_parts(ptr.0, len) };
+                ReductionPlan::from_rmxp_bytes(s)
+            })
+            .map_err(core_err_to_py)?
+        } else {
+            let buf = PyBuffer::<u8>::get(data)?;
+            let len = buf.item_count();
+            if len == 0 {
+                return Err(PyValueError::new_err(
+                    "RMXP buffer too short for header and checksum",
+                ));
+            }
+            let nn = buf.as_slice_ptr().ok_or_else(|| {
+                PyValueError::new_err("RMXP buffer must be C-contiguous uint8 bytes")
+            })?;
+            // SAFETY: `buf` pins the Python buffer protocol view until dropped below after `maybe_detach`.
+            let slice = unsafe { nn.as_ref() };
+            let ptr = SendConstPtr(slice.as_ptr());
+            let res = maybe_detach(py, len, move || {
+                let ptr = ptr;
+                // SAFETY: `buf` keeps backing memory alive and readable for the duration of `maybe_detach`.
+                let s = unsafe { std::slice::from_raw_parts(ptr.0, len) };
+                ReductionPlan::from_rmxp_bytes(s)
+            })
+            .map_err(core_err_to_py)?;
+            drop(buf);
+            res
+        };
+
+        let raw_str = String::from_utf8(raw_meta)
+            .map_err(|e| PyValueError::new_err(format!("RMXP metadata is not valid UTF-8: {e}")))?;
+
+        let mut eff_kind = grid_kind.to_string();
+        let mut eff_shape = grid_shape.unwrap_or_default();
+        let mut out_meta = raw_str.clone();
+
+        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&raw_str)
+        {
+            let is_envelope = map.get("__rmxp_v").and_then(|v| v.as_u64()) == Some(1)
+                && map.get("meta").is_some_and(|v| v.is_string());
+            if is_envelope {
+                if let Some(meta_str) = map.get("meta").and_then(|v| v.as_str()) {
+                    out_meta = meta_str.to_owned();
+                }
+            }
+            if eff_kind == "unknown" {
+                if let Some(k) = map.get("grid_kind").and_then(|v| v.as_str()) {
+                    eff_kind = k.to_owned();
+                }
+            }
+            if eff_shape.is_empty() {
+                if let Some(arr) = map.get("grid_shape").and_then(|v| v.as_array()) {
+                    let mut parsed_shape = Vec::with_capacity(arr.len());
+                    let mut all_ok = true;
+                    for item in arr {
+                        if let Some(dim) = item.as_u64().and_then(|d| usize::try_from(d).ok()) {
+                            parsed_shape.push(dim);
+                        } else {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    if all_ok {
+                        eff_shape = parsed_shape;
+                    }
+                }
+            }
+        }
+
+        Ok((
+            Self {
+                inner: Arc::new(plan),
+                grid_kind: eff_kind,
+                grid_shape: eff_shape,
+            },
+            out_meta,
+        ))
+    }
+
     #[getter]
     fn n_regions(&self) -> usize {
         self.inner.n_regions
@@ -1093,6 +1282,43 @@ impl PyReductionPlan {
                 &self.grid_shape,
                 &arr,
                 &rkinds,
+                mvf,
+                parallel,
+            );
+        }
+        Err(PyValueError::new_err(
+            "data must be a float32 or float64 NumPy array",
+        ))
+    }
+
+    #[pyo3(signature = (data, is_max=true, min_valid_frac=None, parallel=true))]
+    fn reduce_arg_extrema<'py>(
+        &self,
+        py: Python<'py>,
+        data: &Bound<'py, PyAny>,
+        is_max: bool,
+        min_valid_frac: Option<f64>,
+        parallel: bool,
+    ) -> PyResult<ArgExtremaOut<'py>> {
+        let mvf = validate_min_valid_frac(min_valid_frac).map_err(core_err_to_py)?;
+        if let Ok(arr) = data.extract::<PyReadonlyArrayDyn<'_, f64>>() {
+            return dispatch_plan_arg_extrema(
+                py,
+                &self.inner,
+                &self.grid_shape,
+                &arr,
+                is_max,
+                mvf,
+                parallel,
+            );
+        }
+        if let Ok(arr) = data.extract::<PyReadonlyArrayDyn<'_, f32>>() {
+            return dispatch_plan_arg_extrema(
+                py,
+                &self.inner,
+                &self.grid_shape,
+                &arr,
+                is_max,
                 mvf,
                 parallel,
             );
@@ -1264,6 +1490,32 @@ impl PyReductionPlan {
     }
 }
 
+fn compute_spatial_offsets(
+    plan: &ReductionPlan,
+    grid_shape: &[usize],
+    spatial_strides: &[isize],
+) -> Vec<isize> {
+    match grid_shape.len() {
+        1 => unstructured_spatial_offsets(plan, spatial_strides[0]),
+        2 => rectilinear_spatial_offsets(plan, grid_shape[1], spatial_strides[0], spatial_strides[1]),
+        nd => {
+            let mut offsets = Vec::with_capacity(plan.nnz());
+            for &cell in &plan.cell_indices {
+                let mut rem = cell as usize;
+                let mut off = 0isize;
+                for d in (0..nd).rev() {
+                    let dim = grid_shape[d];
+                    let coord = rem % dim;
+                    rem /= dim;
+                    off += (coord as isize) * spatial_strides[d];
+                }
+                offsets.push(off);
+            }
+            offsets
+        }
+    }
+}
+
 fn dispatch_plan_reduce<'py, T: PySampleFloat + numpy::Element>(
     py: Python<'py>,
     plan: &Arc<ReductionPlan>,
@@ -1307,11 +1559,7 @@ fn dispatch_plan_reduce<'py, T: PySampleFloat + numpy::Element>(
     let strides = view.strides();
     let ndim = shape.len();
     let leading_offsets = compute_leading_offsets(leading_shape, &strides[..ndim - sdim]);
-    let spatial_offsets = if sdim == 2 {
-        rectilinear_spatial_offsets(plan, grid_shape[1], strides[ndim - 2], strides[ndim - 1])
-    } else {
-        unstructured_spatial_offsets(plan, strides[ndim - 1])
-    };
+    let spatial_offsets = compute_spatial_offsets(plan, grid_shape, &strides[ndim - sdim..]);
     let base_ptr = SendConstPtr(view.as_ptr());
     let pl = Arc::clone(plan);
 
@@ -1382,11 +1630,7 @@ fn dispatch_plan_reduce_multi<'py, T: PySampleFloat + numpy::Element>(
     let strides = view.strides();
     let ndim = shape.len();
     let leading_offsets = compute_leading_offsets(leading_shape, &strides[..ndim - sdim]);
-    let spatial_offsets = if sdim == 2 {
-        rectilinear_spatial_offsets(plan, grid_shape[1], strides[ndim - 2], strides[ndim - 1])
-    } else {
-        unstructured_spatial_offsets(plan, strides[ndim - 1])
-    };
+    let spatial_offsets = compute_spatial_offsets(plan, grid_shape, &strides[ndim - sdim..]);
     let base_ptr = SendConstPtr(view.as_ptr());
     let pl = Arc::clone(plan);
     let kinds_owned = rkinds.to_vec();
@@ -1403,6 +1647,64 @@ fn dispatch_plan_reduce_multi<'py, T: PySampleFloat + numpy::Element>(
         )
     });
     PyArray1::from_vec(py, out_vec).reshape(out_shape)
+}
+
+fn dispatch_plan_arg_extrema<'py, T: PySampleFloat + numpy::Element>(
+    py: Python<'py>,
+    plan: &Arc<ReductionPlan>,
+    grid_shape: &[usize],
+    arr: &PyReadonlyArrayDyn<'py, T>,
+    is_max: bool,
+    min_valid_frac: Option<f64>,
+    parallel: bool,
+) -> PyResult<ArgExtremaOut<'py>> {
+    let shape = arr.shape().to_vec();
+    let sdim = grid_shape.len();
+    if shape.len() < sdim || &shape[shape.len() - sdim..] != grid_shape {
+        return Err(PyValueError::new_err(format!(
+            "data shape {shape:?} must end with {grid_shape:?}"
+        )));
+    }
+    let leading_shape = &shape[..shape.len() - sdim];
+    let leading_len: usize = if leading_shape.is_empty() {
+        1
+    } else {
+        leading_shape.iter().product()
+    };
+    let mut out_shape = leading_shape.to_vec();
+    out_shape.push(plan.n_regions);
+    let total_elems = arr.len();
+
+    let (vals, idxs) = if let Some(slice) = c_contiguous_slice(arr) {
+        let pl = Arc::clone(plan);
+        maybe_detach(py, total_elems, move || {
+            T::reduce_plan_arg_extrema(&pl, slice, leading_len, is_max, min_valid_frac, parallel)
+        })
+        .map_err(core_err_to_py)?
+    } else {
+        let view = arr.as_array();
+        let strides = view.strides();
+        let ndim = shape.len();
+        let leading_offsets = compute_leading_offsets(leading_shape, &strides[..ndim - sdim]);
+        let spatial_offsets = compute_spatial_offsets(plan, grid_shape, &strides[ndim - sdim..]);
+        let base_ptr = SendConstPtr(view.as_ptr());
+        let pl = Arc::clone(plan);
+        maybe_detach(py, total_elems, move || unsafe {
+            reduce_plan_arg_extrema_strided(
+                &pl,
+                base_ptr,
+                &leading_offsets,
+                &spatial_offsets,
+                is_max,
+                min_valid_frac,
+                parallel,
+            )
+        })
+    };
+
+    let val_arr = PyArray1::from_vec(py, vals).reshape(out_shape.clone())?;
+    let idx_arr = PyArray1::from_vec(py, idxs).reshape(out_shape)?;
+    Ok((val_arr, idx_arr))
 }
 
 /// CSR sparse 3D `(region, lat, lon)` mask returned by `mask_rectilinear_3d_sparse`.
@@ -1817,6 +2119,65 @@ impl PyPreparedRegions {
         let prep = Self::from_arena(arena)?;
         let mdict = metadata_cols_to_py(py, &cols)?;
         Ok((prep, mdict))
+    }
+
+    #[classmethod]
+    #[pyo3(signature = (path, bbox=None, number_col=None, name_col=None, abbrev_col=None, iso_col=None, gcj02=false))]
+    #[allow(clippy::too_many_arguments)]
+    fn from_fgb<'py>(
+        _cls: &Bound<'py, pyo3::types::PyType>,
+        py: Python<'py>,
+        path: &str,
+        bbox: Option<[f64; 4]>,
+        number_col: Option<&str>,
+        name_col: Option<&str>,
+        abbrev_col: Option<&str>,
+        iso_col: Option<&str>,
+        gcj02: bool,
+    ) -> PyResult<(Self, Option<String>, Py<PyDict>)> {
+        let p = Path::new(path).to_path_buf();
+        let num_c = number_col.map(str::to_owned);
+        let name_c = name_col.map(str::to_owned);
+        let abbr_c = abbrev_col.map(str::to_owned);
+        let iso_c = iso_col.map(str::to_owned);
+        let (arena, crs_opt, cols) = py
+            .detach(move || {
+                arena_from_fgb_path(
+                    &p,
+                    bbox,
+                    num_c.as_deref(),
+                    name_c.as_deref(),
+                    abbr_c.as_deref(),
+                    iso_c.as_deref(),
+                    gcj02,
+                )
+            })
+            .map_err(PyValueError::new_err)?;
+        let prep = Self::from_arena(arena)?;
+        let mdict = metadata_cols_to_py(py, &cols)?;
+        Ok((prep, crs_opt, mdict))
+    }
+
+    #[classmethod]
+    #[pyo3(signature = (obj, geom_col=None, number_col=None, name_col=None, abbrev_col=None, iso_col=None, gcj02=false))]
+    #[allow(clippy::too_many_arguments)]
+    fn from_geoarrow<'py>(
+        _cls: &Bound<'py, pyo3::types::PyType>,
+        py: Python<'py>,
+        obj: &Bound<'py, PyAny>,
+        geom_col: Option<&str>,
+        number_col: Option<&str>,
+        name_col: Option<&str>,
+        abbrev_col: Option<&str>,
+        iso_col: Option<&str>,
+        gcj02: bool,
+    ) -> PyResult<(Self, Option<String>, Py<PyDict>)> {
+        let (arena, crs_opt, cols) = crate::geoarrow::arena_from_geoarrow_py_with_cols(
+            py, obj, geom_col, number_col, name_col, abbrev_col, iso_col, gcj02,
+        )?;
+        let prep = Self::from_arena(arena)?;
+        let mdict = metadata_cols_to_py(py, &cols)?;
+        Ok((prep, crs_opt, mdict))
     }
 
     fn subset(&self, indices: Vec<usize>) -> PyResult<Self> {
@@ -4631,6 +4992,72 @@ impl PyPreparedRegions {
         let arr = PyArray1::from_vec(py, packed).reshape([n_bytes, n_cells])?;
         Ok((active, arr))
     }
+
+    #[pyo3(signature = (lons, lats, nearest=false, max_distance_km=None, planar_metric=false, wrap_lon=true, edge_rule="regionmask", use_overlap_resolution=true, map_numbers=true, fill_value=-1, parallel=true))]
+    #[allow(clippy::too_many_arguments)]
+    fn mask_points_with_distance<'py>(
+        &self,
+        py: Python<'py>,
+        lons: PyReadonlyArray1<'py, f64>,
+        lats: PyReadonlyArray1<'py, f64>,
+        nearest: bool,
+        max_distance_km: Option<f64>,
+        planar_metric: bool,
+        wrap_lon: bool,
+        edge_rule: &str,
+        use_overlap_resolution: bool,
+        map_numbers: bool,
+        fill_value: i32,
+        parallel: bool,
+    ) -> PyResult<MaskPointsOut<'py>> {
+        let n = lons.len();
+        if n != lats.len() {
+            return Err(PyValueError::new_err(format!(
+                "point lon ({n}) and lat ({}) lengths differ",
+                lats.len()
+            )));
+        }
+        let opts = build_mask_options(
+            "planar",
+            edge_rule,
+            wrap_lon,
+            use_overlap_resolution,
+            parallel,
+        )?;
+        let lon_owned;
+        let lon_slice = if let Ok(s) = lons.as_slice() {
+            s
+        } else {
+            lon_owned = lons.as_array().to_vec();
+            lon_owned.as_slice()
+        };
+        let lat_owned;
+        let lat_slice = if let Ok(s) = lats.as_slice() {
+            s
+        } else {
+            lat_owned = lats.as_array().to_vec();
+            lat_owned.as_slice()
+        };
+        let prep = Arc::clone(&self.inner);
+        let numbers = Arc::clone(&self.cached_numbers);
+        let (idx_vec, dist_vec) = maybe_detach(py, n, move || {
+            let (mut idxs, dists) = prep.mask_points_i32_with_distance(
+                lon_slice,
+                lat_slice,
+                nearest,
+                max_distance_km,
+                planar_metric,
+                opts,
+            )?;
+            map_indices_to_i32_inplace(&mut idxs, &numbers, map_numbers, fill_value, opts.parallel);
+            Ok::<_, CoreError>((idxs, dists))
+        })
+        .map_err(core_err_to_py)?;
+        Ok((
+            PyArray1::from_vec(py, idx_vec),
+            PyArray1::from_vec(py, dist_vec),
+        ))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5303,13 +5730,625 @@ fn core_capabilities(py: Python<'_>) -> PyResult<Py<PyDict>> {
     dict.set_item(
         "reduction_kinds",
         vec![
-            "mean", "sum", "count", "std", "var", "min", "max", "quantile",
+            "mean",
+            "sum",
+            "count",
+            "std",
+            "var",
+            "min",
+            "max",
+            "quantile",
+            "skew",
+            "kurtosis",
+            "argmin",
+            "argmax",
+            "weight_sum",
         ],
     )?;
     dict.set_item("rayon_threads", rayon::current_num_threads())?;
     let list = PyList::new(py, ["i16", "i32", "bool", "f32", "f64"])?;
     dict.set_item("dtypes", list)?;
     Ok(dict.unbind())
+}
+
+fn fgb_crs_to_string(crs: &Option<FgbCrs>) -> Option<String> {
+    let c = crs.as_ref()?;
+    if c.code > 0 {
+        let org = c
+            .org
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("EPSG");
+        return Some(format!("{org}:{}", c.code));
+    }
+    if let Some(wkt) = c.wkt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(wkt.to_owned());
+    }
+    if let Some(name) = c.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(name.to_owned());
+    }
+    None
+}
+
+fn parse_i32_str_py(s: &str) -> Option<i32> {
+    let trimmed = s.trim();
+    trimmed.parse::<i32>().ok().or_else(|| {
+        trimmed.parse::<f64>().ok().and_then(|f| {
+            if f.is_finite()
+                && f.fract() == 0.0
+                && f >= (i32::MIN as f64)
+                && f <= (i32::MAX as f64)
+            {
+                Some(f as i32)
+            } else {
+                None
+            }
+        })
+    })
+}
+
+fn fgb_prop_to_i32(val: &FgbPropValue) -> Option<i32> {
+    match val {
+        FgbPropValue::Int(i) => i32::try_from(*i).ok(),
+        FgbPropValue::Float(f) => {
+            if f.is_finite()
+                && f.fract() == 0.0
+                && *f >= (i32::MIN as f64)
+                && *f <= (i32::MAX as f64)
+            {
+                Some(*f as i32)
+            } else {
+                None
+            }
+        }
+        FgbPropValue::String(s) => parse_i32_str_py(s),
+        FgbPropValue::Bool(_) => None,
+    }
+}
+
+fn pick_fgb_str(props: &[(String, FgbPropValue)], keys: &[&str]) -> Option<String> {
+    for &k in keys {
+        for (pk, pv) in props {
+            if pk == k {
+                let s = pv.to_string_value();
+                if !s.is_empty() {
+                    return Some(s);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn pick_fgb_i32(props: &[(String, FgbPropValue)], keys: &[&str]) -> Option<i32> {
+    for &k in keys {
+        for (pk, pv) in props {
+            if pk == k {
+                if let Some(v) = fgb_prop_to_i32(pv) {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn arena_from_fgb_path(
+    path: &Path,
+    bbox: Option<[f64; 4]>,
+    number_col: Option<&str>,
+    name_col: Option<&str>,
+    abbrev_col: Option<&str>,
+    iso_col: Option<&str>,
+    convert_gcj02: bool,
+) -> Result<(RegionArena, Option<String>, MetadataColumns), String> {
+    let ds = read_fgb_file(path, bbox).map_err(|e| e.to_string())?;
+    let crs_str = fgb_crs_to_string(&ds.crs);
+
+    let mut arena = RegionArena::new();
+    let mut metadata: MetadataColumns = HashMap::new();
+    let mut col_names: Vec<String> = Vec::new();
+    for feat in &ds.features {
+        for (k, _) in &feat.properties {
+            if !metadata.contains_key(k) {
+                metadata.insert(k.clone(), Vec::new());
+                col_names.push(k.clone());
+            }
+        }
+    }
+
+    for feat in ds.features {
+        let mut raw_parts = Vec::with_capacity(feat.parts.len());
+        for poly_rings in feat.parts {
+            if poly_rings.is_empty() {
+                continue;
+            }
+            let mut rings = Vec::with_capacity(poly_rings.len());
+            for (ring_i, ring) in poly_rings.into_iter().enumerate() {
+                if ring.is_empty() {
+                    continue;
+                }
+                let mut lons = Vec::with_capacity(ring.len());
+                let mut lats = Vec::with_capacity(ring.len());
+                for (x, y) in ring {
+                    lons.push(x);
+                    lats.push(y);
+                }
+                rings.push((lons, lats, ring_i > 0));
+            }
+            if !rings.is_empty() {
+                raw_parts.push(RawPart {
+                    rings,
+                    explicit_pole: None,
+                    explicit_antimeridian: None,
+                });
+            }
+        }
+        if raw_parts.is_empty() {
+            continue;
+        }
+
+        let region_idx = arena.len();
+        let number = match number_col {
+            Some(c) => pick_fgb_i32(&feat.properties, &[c]),
+            None => pick_fgb_i32(
+                &feat.properties,
+                &[
+                    "number", "NUMBER", "id", "ID", "adcode", "ADCODE", "code", "CODE", "OBJECTID",
+                    "FID",
+                ],
+            ),
+        }
+        .unwrap_or(region_idx as i32);
+
+        let name = match name_col {
+            Some(c) => pick_fgb_str(&feat.properties, &[c]),
+            None => pick_fgb_str(
+                &feat.properties,
+                &[
+                    "name",
+                    "NAME",
+                    "Name",
+                    "ADMIN",
+                    "region_name",
+                    "NAME_EN",
+                    "NAME_LONG",
+                    "省",
+                    "市",
+                    "县",
+                    "区",
+                ],
+            ),
+        }
+        .unwrap_or_else(|| format!("Region{region_idx}"));
+
+        let abbrev = match abbrev_col {
+            Some(c) => pick_fgb_str(&feat.properties, &[c]),
+            None => pick_fgb_str(
+                &feat.properties,
+                &["abbrev", "ABBREV", "abbr", "ABBR", "ISO_A3", "iso_a3", "ADM0_A3"],
+            ),
+        }
+        .unwrap_or_else(|| format!("r{number}"));
+
+        let iso_a3 = match iso_col {
+            Some(c) => pick_fgb_str(&feat.properties, &[c]),
+            None => pick_fgb_str(&feat.properties, &["iso_a3", "ISO_A3", "ADM0_A3", "ISO3"]),
+        };
+
+        push_region_parts(
+            &mut arena,
+            number,
+            name,
+            abbrev,
+            iso_a3,
+            raw_parts,
+            convert_gcj02,
+        )?;
+
+        for col in &col_names {
+            let val = feat
+                .properties
+                .iter()
+                .find(|(k, _)| k == col)
+                .map(|(_, v)| v.to_string_value());
+            if let Some(vec) = metadata.get_mut(col) {
+                while vec.len() < region_idx {
+                    vec.push(None);
+                }
+                vec.push(val);
+            }
+        }
+    }
+
+    disambiguate_arena_keys(&mut arena);
+    let final_len = arena.len();
+    for vec in metadata.values_mut() {
+        while vec.len() < final_len {
+            vec.push(None);
+        }
+    }
+
+    Ok((arena, crs_str, metadata))
+}
+
+trait HaloPyFloat: numpy::Element + Copy + Send + Sync {
+    #[allow(clippy::too_many_arguments)]
+    fn fill_halo_core(
+        data: &[Self],
+        leading_len: usize,
+        n_lat: usize,
+        n_lon: usize,
+        iterations: usize,
+        wrap_lon: bool,
+        connectivity: u8,
+        parallel: bool,
+    ) -> Result<Vec<Self>, CoreError>;
+}
+
+impl HaloPyFloat for f64 {
+    #[allow(clippy::too_many_arguments)]
+    fn fill_halo_core(
+        data: &[Self],
+        leading_len: usize,
+        n_lat: usize,
+        n_lon: usize,
+        iterations: usize,
+        wrap_lon: bool,
+        connectivity: u8,
+        parallel: bool,
+    ) -> Result<Vec<Self>, CoreError> {
+        core_fill_coastal_halo_f64(
+            data,
+            leading_len,
+            n_lat,
+            n_lon,
+            iterations,
+            wrap_lon,
+            connectivity,
+            parallel,
+        )
+    }
+}
+
+impl HaloPyFloat for f32 {
+    #[allow(clippy::too_many_arguments)]
+    fn fill_halo_core(
+        data: &[Self],
+        leading_len: usize,
+        n_lat: usize,
+        n_lon: usize,
+        iterations: usize,
+        wrap_lon: bool,
+        connectivity: u8,
+        parallel: bool,
+    ) -> Result<Vec<Self>, CoreError> {
+        core_fill_coastal_halo_f32(
+            data,
+            leading_len,
+            n_lat,
+            n_lon,
+            iterations,
+            wrap_lon,
+            connectivity,
+            parallel,
+        )
+    }
+}
+
+fn fill_coastal_halo_py<'py, T: HaloPyFloat>(
+    py: Python<'py>,
+    data: PyReadonlyArrayDyn<'py, T>,
+    iterations: usize,
+    wrap_lon: bool,
+    connectivity: u8,
+    parallel: bool,
+) -> PyResult<Bound<'py, PyArrayDyn<T>>> {
+    let shape = data.shape().to_vec();
+    if shape.len() < 2 {
+        return Err(PyValueError::new_err(format!(
+            "fill_coastal_halo requires at least 2 dimensions (..., n_lat, n_lon), got shape {shape:?}"
+        )));
+    }
+    let n_lat = shape[shape.len() - 2];
+    let n_lon = shape[shape.len() - 1];
+    let leading_len: usize = shape[..shape.len() - 2].iter().product();
+    let owned;
+    let slice = if let Some(s) = c_contiguous_slice(&data) {
+        s
+    } else {
+        owned = data.as_array().iter().copied().collect::<Vec<T>>();
+        owned.as_slice()
+    };
+    let total = slice.len();
+    let out_vec = maybe_detach(py, total, move || {
+        T::fill_halo_core(
+            slice,
+            leading_len,
+            n_lat,
+            n_lon,
+            iterations,
+            wrap_lon,
+            connectivity,
+            parallel,
+        )
+    })
+    .map_err(core_err_to_py)?;
+    PyArray1::from_vec(py, out_vec).reshape(shape)
+}
+
+#[pyfunction]
+#[pyo3(signature = (data, iterations=2, wrap_lon=true, connectivity=8, parallel=true))]
+fn fill_coastal_halo_f64<'py>(
+    py: Python<'py>,
+    data: PyReadonlyArrayDyn<'py, f64>,
+    iterations: usize,
+    wrap_lon: bool,
+    connectivity: u8,
+    parallel: bool,
+) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
+    fill_coastal_halo_py(py, data, iterations, wrap_lon, connectivity, parallel)
+}
+
+#[pyfunction]
+#[pyo3(signature = (data, iterations=2, wrap_lon=true, connectivity=8, parallel=true))]
+fn fill_coastal_halo_f32<'py>(
+    py: Python<'py>,
+    data: PyReadonlyArrayDyn<'py, f32>,
+    iterations: usize,
+    wrap_lon: bool,
+    connectivity: u8,
+    parallel: bool,
+) -> PyResult<Bound<'py, PyArrayDyn<f32>>> {
+    fill_coastal_halo_py(py, data, iterations, wrap_lon, connectivity, parallel)
+}
+
+#[pyfunction]
+fn rectilinear_cell_areas_km2<'py>(
+    py: Python<'py>,
+    lon_b: PyReadonlyArray1<'py, f64>,
+    lat_b: PyReadonlyArray1<'py, f64>,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let lon_owned;
+    let lon_slice = if let Ok(s) = lon_b.as_slice() {
+        s
+    } else {
+        lon_owned = lon_b.as_array().to_vec();
+        lon_owned.as_slice()
+    };
+    let lat_owned;
+    let lat_slice = if let Ok(s) = lat_b.as_slice() {
+        s
+    } else {
+        lat_owned = lat_b.as_array().to_vec();
+        lat_owned.as_slice()
+    };
+    let n_lon = lon_slice.len().saturating_sub(1);
+    let n_lat = lat_slice.len().saturating_sub(1);
+    let areas = maybe_detach(py, n_lat.saturating_mul(n_lon), move || {
+        core_rectilinear_cell_areas_km2(lon_slice, lat_slice)
+    })
+    .map_err(core_err_to_py)?;
+    PyArray1::from_vec(py, areas).reshape([n_lat, n_lon])
+}
+
+#[pyfunction]
+fn curvilinear_quad_areas_km2<'py>(
+    py: Python<'py>,
+    lon_b: PyReadonlyArray2<'py, f64>,
+    lat_b: PyReadonlyArray2<'py, f64>,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let lb_shape = lon_b.shape();
+    let pb_shape = lat_b.shape();
+    if lb_shape != pb_shape {
+        return Err(PyValueError::new_err(format!(
+            "curvilinear lon_b shape {lb_shape:?} != lat_b shape {pb_shape:?}"
+        )));
+    }
+    if lb_shape[0] < 2 || lb_shape[1] < 2 {
+        return Err(PyValueError::new_err(format!(
+            "curvilinear bounds shape {lb_shape:?} must be at least (2, 2)"
+        )));
+    }
+    let n_lat = lb_shape[0] - 1;
+    let n_lon = lb_shape[1] - 1;
+    let lon_owned;
+    let lon_slice = if let Some(s) = c_contiguous_slice_2d(&lon_b) {
+        s
+    } else {
+        lon_owned = extract_2d_f64_vec(&lon_b);
+        lon_owned.as_slice()
+    };
+    let lat_owned;
+    let lat_slice = if let Some(s) = c_contiguous_slice_2d(&lat_b) {
+        s
+    } else {
+        lat_owned = extract_2d_f64_vec(&lat_b);
+        lat_owned.as_slice()
+    };
+    let areas = maybe_detach(py, n_lat.saturating_mul(n_lon), move || {
+        core_curvilinear_quad_areas_km2(lon_slice, lat_slice, n_lat, n_lon)
+    })
+    .map_err(core_err_to_py)?;
+    PyArray1::from_vec(py, areas).reshape([n_lat, n_lon])
+}
+
+#[pyfunction]
+fn healpix_cell_area_km2(nside: u64) -> PyResult<f64> {
+    core_healpix_cell_area_km2(nside).map_err(core_err_to_py)
+}
+
+fn extract_xy_pair(obj: &Bound<'_, PyAny>) -> PyResult<(f64, f64)> {
+    if let Ok(pair) = obj.extract::<(f64, f64)>() {
+        return Ok(pair);
+    }
+    let seq = obj.cast::<PySequence>().map_err(|_| {
+        PyValueError::new_err("coordinate point must be a 2-element (x, y) sequence")
+    })?;
+    if seq.len()? < 2 {
+        return Err(PyValueError::new_err(
+            "coordinate point must have at least 2 elements (x, y)",
+        ));
+    }
+    let x = seq.get_item(0)?.extract::<f64>()?;
+    let y = seq.get_item(1)?.extract::<f64>()?;
+    Ok((x, y))
+}
+
+fn extract_xy_ring(obj: &Bound<'_, PyAny>) -> PyResult<Vec<(f64, f64)>> {
+    if let Ok(arr) = obj.extract::<PyReadonlyArray2<'_, f64>>() {
+        let shape = arr.shape();
+        if shape[1] < 2 {
+            return Err(PyValueError::new_err(
+                "ring coordinate array must have shape (N, >=2)",
+            ));
+        }
+        let view = arr.as_array();
+        let mut ring = Vec::with_capacity(shape[0]);
+        for row in 0..shape[0] {
+            ring.push((view[[row, 0]], view[[row, 1]]));
+        }
+        return Ok(ring);
+    }
+    let mut ring = Vec::new();
+    for item in obj.try_iter()? {
+        ring.push(extract_xy_pair(&item?)?);
+    }
+    Ok(ring)
+}
+
+type FgbPolygonParts = Vec<Vec<Vec<(f64, f64)>>>;
+
+fn extract_fgb_parts(obj: &Bound<'_, PyAny>) -> PyResult<FgbPolygonParts> {
+    if obj.extract::<PyReadonlyArray2<'_, f64>>().is_ok() {
+        return Ok(vec![vec![extract_xy_ring(obj)?]]);
+    }
+    let items: Vec<Bound<'_, PyAny>> = obj.try_iter()?.collect::<PyResult<Vec<_>>>()?;
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Disambiguate 3-level single-part `[ring, ...]` vs 4-level multi-part `[part, ...]`.
+    if items[0].extract::<PyReadonlyArray2<'_, f64>>().is_ok() {
+        let mut rings = Vec::with_capacity(items.len());
+        for r_obj in &items {
+            rings.push(extract_xy_ring(r_obj)?);
+        }
+        return Ok(vec![rings]);
+    }
+    let mut is_ring_list = false;
+    if let Ok(mut sub_it) = items[0].try_iter() {
+        if let Some(Ok(first_elem)) = sub_it.next() {
+            if first_elem.extract::<(f64, f64)>().is_ok() {
+                is_ring_list = true;
+            } else if let Ok(seq) = first_elem.cast::<PySequence>() {
+                if seq.len().unwrap_or(0) >= 2
+                    && seq
+                        .get_item(0)
+                        .and_then(|v| v.extract::<f64>())
+                        .is_ok()
+                {
+                    is_ring_list = true;
+                }
+            }
+        }
+    }
+    if is_ring_list {
+        let mut rings = Vec::with_capacity(items.len());
+        for r_obj in &items {
+            rings.push(extract_xy_ring(r_obj)?);
+        }
+        return Ok(vec![rings]);
+    }
+    let mut parts = Vec::with_capacity(items.len());
+    for part_obj in &items {
+        let mut rings = Vec::new();
+        for r_obj in part_obj.try_iter()? {
+            rings.push(extract_xy_ring(&r_obj?)?);
+        }
+        parts.push(rings);
+    }
+    Ok(parts)
+}
+
+fn extract_fgb_attrs(obj: &Bound<'_, PyAny>) -> PyResult<Vec<(String, String)>> {
+    if obj.is_none() {
+        return Ok(Vec::new());
+    }
+    if let Ok(dict) = obj.cast::<PyDict>() {
+        let mut out = Vec::with_capacity(dict.len());
+        for (k, v) in dict.iter() {
+            if v.is_none() {
+                continue;
+            }
+            let key = k.str()?.extract::<String>()?;
+            let val = if let Ok(s) = v.cast::<PyString>() {
+                s.to_str()?.to_owned()
+            } else {
+                v.str()?.extract::<String>()?
+            };
+            out.push((key, val));
+        }
+        return Ok(out);
+    }
+    let mut out = Vec::new();
+    for item in obj.try_iter()? {
+        let item = item?;
+        let seq = item.cast::<PySequence>().map_err(|_| {
+            PyValueError::new_err("attributes must be a dict or iterable of (key, value) pairs")
+        })?;
+        if seq.len()? != 2 {
+            return Err(PyValueError::new_err("attribute pair must have length 2"));
+        }
+        let k = seq.get_item(0)?.str()?.extract::<String>()?;
+        let v = seq.get_item(1)?;
+        if v.is_none() {
+            continue;
+        }
+        let val = if let Ok(s) = v.cast::<PyString>() {
+            s.to_str()?.to_owned()
+        } else {
+            v.str()?.extract::<String>()?
+        };
+        out.push((k, val));
+    }
+    Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(signature = (features, crs_epsg=Some(4326), index_node_size=16))]
+fn write_fgb_polygons<'py>(
+    py: Python<'py>,
+    features: &Bound<'py, PyAny>,
+    crs_epsg: Option<i32>,
+    index_node_size: u16,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let mut parsed = Vec::new();
+    let mut total_pts = 0usize;
+    for item in features.try_iter()? {
+        let item = item?;
+        let seq = item.cast::<PySequence>().map_err(|_| {
+            PyValueError::new_err("each feature must be a 2-tuple (rings_per_part, attrs)")
+        })?;
+        if seq.len()? != 2 {
+            return Err(PyValueError::new_err(
+                "each feature must be a 2-tuple (rings_per_part, attrs)",
+            ));
+        }
+        let parts = extract_fgb_parts(&seq.get_item(0)?)?;
+        let attrs = extract_fgb_attrs(&seq.get_item(1)?)?;
+        for poly in &parts {
+            for ring in poly {
+                total_pts += ring.len();
+            }
+        }
+        parsed.push((parts, attrs));
+    }
+    let bytes = maybe_detach(py, total_pts, move || {
+        core_write_fgb_polygons(&parsed, crs_epsg, index_node_size)
+    })
+    .map_err(core_err_to_py)?;
+    Ok(PyBytes::new(py, &bytes))
 }
 
 #[pyfunction]
@@ -5497,6 +6536,12 @@ fn _regionmaskx_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(bitmask_count, m)?)?;
     m.add_function(wrap_pyfunction!(bitmask_any, m)?)?;
     m.add_function(wrap_pyfunction!(bitmask_to_2d_i32, m)?)?;
+    m.add_function(wrap_pyfunction!(fill_coastal_halo_f64, m)?)?;
+    m.add_function(wrap_pyfunction!(fill_coastal_halo_f32, m)?)?;
+    m.add_function(wrap_pyfunction!(rectilinear_cell_areas_km2, m)?)?;
+    m.add_function(wrap_pyfunction!(curvilinear_quad_areas_km2, m)?)?;
+    m.add_function(wrap_pyfunction!(healpix_cell_area_km2, m)?)?;
+    m.add_function(wrap_pyfunction!(write_fgb_polygons, m)?)?;
     m.add_function(wrap_pyfunction!(_validate_coord_pair_stub, m)?)?;
     Ok(())
 }
