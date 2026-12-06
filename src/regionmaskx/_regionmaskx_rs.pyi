@@ -35,6 +35,42 @@ class SparseMask3D:
         parallel: bool = True,
     ) -> NDArray[np.float64]: ...
 
+class ReductionPlan:
+    @property
+    def n_regions(self) -> int: ...
+    @property
+    def n_cells(self) -> int: ...
+    @property
+    def nnz(self) -> int: ...
+    @property
+    def grid_kind(self) -> str: ...
+    @property
+    def grid_shape(self) -> list[int]: ...
+    @property
+    def indptr(self) -> NDArray[np.uintp]: ...
+    @property
+    def cell_indices(self) -> NDArray[np.uint32]: ...
+    @property
+    def weights(self) -> NDArray[np.float64]: ...
+    def reduce(
+        self,
+        data: NDArray[np.float32] | NDArray[np.float64],
+        kind: str = "mean",
+        parallel: bool = True,
+    ) -> NDArray[np.float64]: ...
+    def partial_mean(
+        self,
+        data: NDArray[np.float32] | NDArray[np.float64],
+        parallel: bool = True,
+    ) -> NDArray[np.float64]: ...
+    def slice_rectilinear(
+        self,
+        row_start: int,
+        row_end: int,
+        col_start: int,
+        col_end: int,
+    ) -> ReductionPlan: ...
+
 class PreparedRegions:
     def __len__(self) -> int: ...
     @property
@@ -158,6 +194,26 @@ class PreparedRegions:
         use_overlap_resolution: bool = True,
         parallel: bool = True,
     ) -> SparseMask3D: ...
+    def mask_rectilinear_3d_bool_active(
+        self,
+        lon: NDArray[np.float64],
+        lat: NDArray[np.float64],
+        area_mode: str = "planar",
+        edge_rule: str = "regionmask",
+        wrap_lon: bool = True,
+        use_overlap_resolution: bool = True,
+        parallel: bool = True,
+    ) -> tuple[list[int], NDArray[np.bool_]]: ...
+    def mask_rectilinear_3d_frac_active(
+        self,
+        lon: NDArray[np.float64],
+        lat: NDArray[np.float64],
+        area_mode: str = "spherical",
+        edge_rule: str = "regionmask",
+        wrap_lon: bool = True,
+        use_overlap_resolution: bool = True,
+        parallel: bool = True,
+    ) -> tuple[list[int], NDArray[np.float32]]: ...
     def mask_curvilinear_i16(
         self,
         lon: NDArray[np.float64],
@@ -228,6 +284,26 @@ class PreparedRegions:
         use_overlap_resolution: bool = True,
         parallel: bool = True,
     ) -> NDArray[np.float64]: ...
+    def mask_curvilinear_3d_bool(
+        self,
+        lon: NDArray[np.float64],
+        lat: NDArray[np.float64],
+        area_mode: str = "planar",
+        edge_rule: str = "regionmask",
+        wrap_lon: bool = True,
+        use_overlap_resolution: bool = True,
+        parallel: bool = True,
+    ) -> NDArray[np.bool_]: ...
+    def mask_unstructured_3d_bool(
+        self,
+        lon: NDArray[np.float64],
+        lat: NDArray[np.float64],
+        area_mode: str = "planar",
+        edge_rule: str = "regionmask",
+        wrap_lon: bool = True,
+        use_overlap_resolution: bool = True,
+        parallel: bool = True,
+    ) -> NDArray[np.bool_]: ...
     def reduce_rectilinear(
         self,
         data: NDArray[np.float32] | NDArray[np.float64],
@@ -255,6 +331,56 @@ class PreparedRegions:
         use_overlap_resolution: bool = True,
         parallel: bool = True,
     ) -> NDArray[np.float64]: ...
+    def reduce_curvilinear(
+        self,
+        data: NDArray[np.float32] | NDArray[np.float64],
+        lon: NDArray[np.float64],
+        lat: NDArray[np.float64],
+        weights: NDArray[np.float32] | NDArray[np.float64] | None = None,
+        kind: str = "mean",
+        area_mode: str = "planar",
+        edge_rule: str = "regionmask",
+        wrap_lon: bool = True,
+        use_overlap_resolution: bool = True,
+        parallel: bool = True,
+    ) -> NDArray[np.float64]: ...
+    def compile_rectilinear_plan(
+        self,
+        lon: NDArray[np.float64],
+        lat: NDArray[np.float64],
+        weights: NDArray[np.float32] | NDArray[np.float64] | None = None,
+        fractional: bool = False,
+        cos_lat: bool = False,
+        area_mode: str = "spherical",
+        edge_rule: str = "regionmask",
+        wrap_lon: bool = True,
+        use_overlap_resolution: bool = True,
+        parallel: bool = True,
+    ) -> ReductionPlan: ...
+    def compile_curvilinear_plan(
+        self,
+        lon: NDArray[np.float64],
+        lat: NDArray[np.float64],
+        weights: NDArray[np.float32] | NDArray[np.float64] | None = None,
+        cos_lat: bool = False,
+        area_mode: str = "planar",
+        edge_rule: str = "regionmask",
+        wrap_lon: bool = True,
+        use_overlap_resolution: bool = True,
+        parallel: bool = True,
+    ) -> ReductionPlan: ...
+    def compile_unstructured_plan(
+        self,
+        lon: NDArray[np.float64],
+        lat: NDArray[np.float64],
+        weights: NDArray[np.float32] | NDArray[np.float64] | None = None,
+        cos_lat: bool = False,
+        area_mode: str = "planar",
+        edge_rule: str = "regionmask",
+        wrap_lon: bool = True,
+        use_overlap_resolution: bool = True,
+        parallel: bool = True,
+    ) -> ReductionPlan: ...
 
 def registry_info() -> dict[str, Any]: ...
 def core_capabilities() -> dict[str, Any]: ...

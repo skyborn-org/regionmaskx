@@ -1,16 +1,17 @@
-//! Embedded `RMXR` v1 region pack registry, overlay store, O(1) lookup indices,
+//! Embedded `RMXR` v1/v2 region pack registry, overlay store, O(1) lookup indices,
 //! and pure-Rust Shapefile/GeoJSON/WKB/`RMXR` loaders for `regionmaskx`.
 
 use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use regionmaskx_defc::{
     compile_geojson_file, compile_geojson_str, compile_shapefile, compile_wkb_records,
-    DatasetMetaIndex, EncodedDataset, EncodedRegistryBundle, FormatError, IngestOptions,
-    RegionMetaEntry, WkbRegionInput,
+    DatasetMetaIndex, EncodedDataset, EncodedRegistryBundle, EncodedRegistryToc, FormatError,
+    IngestOptions, RegionMetaEntry, TocEntry, WkbRegionInput, FORMAT_VERSION, FORMAT_VERSION_V2,
+    MAGIC,
 };
 use thiserror::Error;
 
@@ -52,19 +53,150 @@ pub struct RegistryInfo {
     pub embedded_bytes: usize,
 }
 
-/// In-memory compiled region registry loaded from `RMXR` v1 zstd bytes
-/// with O(1) hash and sorted lookup tables per dataset.
+#[derive(Debug, Clone)]
+enum BackingBytes {
+    Static(&'static [u8]),
+    Shared(Arc<[u8]>),
+}
+
+impl BackingBytes {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Static(s) => s,
+            Self::Shared(a) => a,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DatasetSlot {
+    toc: TocEntry,
+    alias_idx: Option<usize>,
+    loaded: OnceLock<Result<Arc<(EncodedDataset, DatasetMetaIndex)>, String>>,
+}
+
+/// In-memory compiled region registry loaded from `RMXR` v2 (lazy per-dataset TOC)
+/// or legacy `RMXR` v1 zstd bytes with O(1) hash and sorted lookup tables per dataset.
 #[derive(Debug, Clone)]
 pub struct RegionRegistry {
-    datasets: Vec<EncodedDataset>,
-    indices: Vec<DatasetMetaIndex>,
+    slots: Vec<DatasetSlot>,
     by_id: HashMap<String, usize>,
     aliases: HashMap<String, usize>,
+    toc: Option<EncodedRegistryToc>,
+    backing: Option<BackingBytes>,
+    format_version: u16,
+}
+
+fn build_default_aliases(by_id: &HashMap<String, usize>) -> HashMap<String, usize> {
+    let mut aliases = HashMap::new();
+    let alias_pairs = [
+        ("ar6", "ar6.all"),
+        ("natural_earth.countries_110", "natural_earth_v5_1_2.countries_110"),
+        ("natural_earth.land_110", "natural_earth_v5_1_2.land_110"),
+        ("natural_earth.countries_50", "natural_earth_v5_1_2.countries_50"),
+        ("natural_earth.land_50", "natural_earth_v5_1_2.land_50"),
+        ("natural_earth.ocean_basins_50", "natural_earth_v5_1_2.ocean_basins_50"),
+        ("natural_earth.us_states_50", "natural_earth_v5_1_2.us_states_50"),
+        ("natural_earth_v5_1_2.countries_110m", "natural_earth_v5_1_2.countries_110"),
+        ("natural_earth_v5_1_2.countries_50m", "natural_earth_v5_1_2.countries_50"),
+        ("natural_earth_v5_0_0.land_110", "natural_earth_v5_1_2.land_110"),
+    ];
+    for (alias, target) in alias_pairs {
+        if let Some(&idx) = by_id.get(target) {
+            aliases.insert(alias.to_string(), idx);
+        }
+    }
+    aliases
 }
 
 impl RegionRegistry {
-    /// Decodes an `RMXR` v1 zstd-compressed bundle into an indexed registry.
+    fn from_toc_backing(toc: EncodedRegistryToc, backing: BackingBytes) -> Self {
+        let mut by_id = HashMap::with_capacity(toc.entries.len());
+        for (idx, entry) in toc.entries.iter().enumerate() {
+            by_id.insert(entry.dataset_id.clone(), idx);
+        }
+        let slots = toc
+            .entries
+            .iter()
+            .map(|entry| {
+                let alias_idx = entry
+                    .alias_target
+                    .as_ref()
+                    .and_then(|t| by_id.get(t).copied());
+                DatasetSlot {
+                    toc: entry.clone(),
+                    alias_idx,
+                    loaded: OnceLock::new(),
+                }
+            })
+            .collect();
+        let aliases = build_default_aliases(&by_id);
+        let format_version = toc.version;
+        Self {
+            slots,
+            by_id,
+            aliases,
+            toc: Some(toc),
+            backing: Some(backing),
+            format_version,
+        }
+    }
+
+    /// Initializes a lazy registry from an owned `RMXR` v2 (or v1) byte vector.
+    /// For `RMXR` v2, parses ONLY the Table of Contents with zero dataset decompression.
+    pub fn from_vec(bytes: Vec<u8>) -> Result<Self, RegistryError> {
+        if bytes.len() >= 6 && bytes[..4] == MAGIC {
+            let ver16 = u16::from_le_bytes([bytes[4], bytes[5]]);
+            if ver16 == FORMAT_VERSION_V2 {
+                let toc = EncodedRegistryToc::from_bytes(&bytes)?;
+                return Ok(Self::from_toc_backing(
+                    toc,
+                    BackingBytes::Shared(Arc::from(bytes)),
+                ));
+            }
+        }
+        let bundle = EncodedRegistryBundle::from_zstd(&bytes)?;
+        Self::from_bundle(bundle)
+    }
+
+    /// Initializes a lazy registry from an `RMXR` v2 (or v1) byte slice.
+    /// For `RMXR` v2, parses ONLY the Table of Contents with zero dataset decompression.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, RegistryError> {
+        if bytes.len() >= 6 && bytes[..4] == MAGIC {
+            let ver16 = u16::from_le_bytes([bytes[4], bytes[5]]);
+            if ver16 == FORMAT_VERSION_V2 {
+                let toc = EncodedRegistryToc::from_bytes(bytes)?;
+                return Ok(Self::from_toc_backing(
+                    toc,
+                    BackingBytes::Shared(Arc::from(bytes)),
+                ));
+            }
+        }
+        let bundle = EncodedRegistryBundle::from_bytes(bytes)?;
+        Self::from_bundle(bundle)
+    }
+
+    /// Zero-copy initialization from a `'static` `RMXR` v2 (or v1) byte slice.
+    /// For `RMXR` v2, parses ONLY the Table of Contents in microseconds with zero decompression.
+    pub fn from_static_bytes(bytes: &'static [u8]) -> Result<Self, RegistryError> {
+        if bytes.len() >= 6 && bytes[..4] == MAGIC {
+            let ver16 = u16::from_le_bytes([bytes[4], bytes[5]]);
+            if ver16 == FORMAT_VERSION_V2 {
+                let toc = EncodedRegistryToc::from_bytes(bytes)?;
+                return Ok(Self::from_toc_backing(toc, BackingBytes::Static(bytes)));
+            }
+        }
+        let bundle = EncodedRegistryBundle::from_zstd(bytes)?;
+        Self::from_bundle(bundle)
+    }
+
+    /// Initializes a registry from `RMXR` v2 bytes (TOC-only, lazy per-dataset)
+    /// or legacy `RMXR` v1 zstd-compressed bytes.
     pub fn from_zstd(bytes: &[u8]) -> Result<Self, RegistryError> {
+        if bytes.starts_with(&MAGIC) {
+            return Self::from_bytes(bytes);
+        }
         let bundle = EncodedRegistryBundle::from_zstd(bytes)?;
         Self::from_bundle(bundle)
     }
@@ -72,44 +204,48 @@ impl RegionRegistry {
     /// Builds an indexed registry from an already-decoded [`EncodedRegistryBundle`].
     pub fn from_bundle(bundle: EncodedRegistryBundle) -> Result<Self, RegistryError> {
         let mut by_id = HashMap::with_capacity(bundle.datasets.len());
-        let mut indices = Vec::with_capacity(bundle.datasets.len());
-        for (idx, ds) in bundle.datasets.iter().enumerate() {
+        let mut slots = Vec::with_capacity(bundle.datasets.len());
+        for (idx, ds) in bundle.datasets.into_iter().enumerate() {
             ds.validate()?;
             by_id.insert(ds.header.dataset_id.clone(), idx);
-            indices.push(ds.build_index());
+            let toc = TocEntry {
+                dataset_id: ds.header.dataset_id.clone(),
+                upstream_version: ds.header.upstream_version.clone(),
+                crs: ds.header.crs.clone(),
+                quant_scale: ds.header.quant_scale,
+                region_count: ds.header.region_count,
+                blake3_digest: ds.header.blake3_digest,
+                frame_offset: 0,
+                frame_len: 0,
+                alias_target: None,
+            };
+            let index = ds.build_index();
+            let loaded = OnceLock::new();
+            let _ = loaded.set(Ok(Arc::new((ds, index))));
+            slots.push(DatasetSlot {
+                toc,
+                alias_idx: None,
+                loaded,
+            });
         }
 
-        let mut aliases = HashMap::new();
-        let alias_pairs = [
-            ("ar6", "ar6.all"),
-            ("natural_earth.countries_110", "natural_earth_v5_1_2.countries_110"),
-            ("natural_earth.land_110", "natural_earth_v5_1_2.land_110"),
-            ("natural_earth.countries_50", "natural_earth_v5_1_2.countries_50"),
-            ("natural_earth.land_50", "natural_earth_v5_1_2.land_50"),
-            ("natural_earth.ocean_basins_50", "natural_earth_v5_1_2.ocean_basins_50"),
-            ("natural_earth.us_states_50", "natural_earth_v5_1_2.us_states_50"),
-            ("natural_earth_v5_1_2.countries_110m", "natural_earth_v5_1_2.countries_110"),
-            ("natural_earth_v5_1_2.countries_50m", "natural_earth_v5_1_2.countries_50"),
-            ("natural_earth_v5_0_0.land_110", "natural_earth_v5_1_2.land_110"),
-        ];
-        for (alias, target) in alias_pairs {
-            if let Some(&idx) = by_id.get(target) {
-                aliases.insert(alias.to_string(), idx);
-            }
-        }
+        let aliases = build_default_aliases(&by_id);
 
         Ok(Self {
-            datasets: bundle.datasets,
-            indices,
+            slots,
             by_id,
             aliases,
+            toc: None,
+            backing: None,
+            format_version: FORMAT_VERSION as u16,
         })
     }
 
-    /// Returns the shared process-wide registry decoded from embedded `RMXR` assets.
+    /// Returns the shared process-wide registry backed by embedded `RMXR` assets.
+    /// When backed by `RMXR` v2, only the TOC is parsed on initialization.
     pub fn global() -> Result<&'static Self, RegistryError> {
         let res = GLOBAL_REGISTRY
-            .get_or_init(|| Self::from_zstd(EMBEDDED_ZST).map_err(|err| err.to_string()));
+            .get_or_init(|| Self::from_static_bytes(EMBEDDED_ZST).map_err(|err| err.to_string()));
         match res {
             Ok(reg) => Ok(reg),
             Err(msg) => Err(RegistryError::Init(msg.clone())),
@@ -118,10 +254,26 @@ impl RegionRegistry {
 
     /// Returns all registered canonical dataset identifiers in bundle order.
     pub fn dataset_ids(&self) -> Vec<&str> {
-        self.datasets
+        self.slots
             .iter()
-            .map(|ds| ds.header.dataset_id.as_str())
+            .map(|s| s.toc.dataset_id.as_str())
             .collect()
+    }
+
+    /// Returns TOC metadata for `dataset_id` without decompressing the dataset frame.
+    pub fn toc_entry(&self, dataset_id: &str) -> Option<&TocEntry> {
+        let idx = self.resolve_dataset_idx(dataset_id)?;
+        self.slots.get(idx).map(|s| &s.toc)
+    }
+
+    /// Returns `true` if `dataset_id` has already been decompressed and indexed in memory.
+    pub fn is_dataset_loaded(&self, dataset_id: &str) -> bool {
+        let Some(idx) = self.resolve_dataset_idx(dataset_id) else {
+            return false;
+        };
+        self.slots
+            .get(idx)
+            .is_some_and(|s| s.loaded.get().is_some())
     }
 
     fn resolve_dataset_idx(&self, dataset_id: &str) -> Option<usize> {
@@ -131,16 +283,80 @@ impl RegionRegistry {
             .or_else(|| self.aliases.get(dataset_id).copied())
     }
 
+    fn load_slot_by_idx(
+        &self,
+        idx: usize,
+    ) -> Result<&Arc<(EncodedDataset, DatasetMetaIndex)>, RegistryError> {
+        let slot = self.slots.get(idx).ok_or_else(|| {
+            RegistryError::Init(format!("dataset slot index {idx} out of bounds"))
+        })?;
+        let res = slot.loaded.get_or_init(|| {
+            if let Some(target_idx) = slot.alias_idx {
+                let target_arc = self
+                    .load_slot_by_idx(target_idx)
+                    .map_err(|err| err.to_string())?;
+                let ds = EncodedDataset {
+                    header: DatasetHeader {
+                        magic: MAGIC,
+                        version: u32::from(self.format_version),
+                        dataset_id: slot.toc.dataset_id.clone(),
+                        upstream_version: slot.toc.upstream_version.clone(),
+                        crs: slot.toc.crs.clone(),
+                        quant_scale: slot.toc.quant_scale,
+                        blake3_digest: slot.toc.blake3_digest,
+                        region_count: slot.toc.region_count,
+                    },
+                    regions: target_arc.0.regions.clone(),
+                    parts: target_arc.0.parts.clone(),
+                    rings: target_arc.0.rings.clone(),
+                };
+                let index = target_arc.1.clone();
+                return Ok(Arc::new((ds, index)));
+            }
+
+            let backing = self.backing.as_ref().ok_or_else(|| {
+                format!(
+                    "dataset `{}` has no backing bytes and was not preloaded",
+                    slot.toc.dataset_id
+                )
+            })?;
+            let toc = self
+                .toc
+                .as_ref()
+                .ok_or_else(|| "missing RMXR TOC for lazy slot".to_string())?;
+            let ds = toc
+                .decode_entry(backing.as_slice(), idx)
+                .map_err(|err| err.to_string())?;
+            let index = ds.build_index();
+            Ok(Arc::new((ds, index)))
+        });
+        match res {
+            Ok(arc) => Ok(arc),
+            Err(msg) => Err(RegistryError::Init(msg.clone())),
+        }
+    }
+
+    /// Decompresses, BLAKE3-verifies, and indexes only the requested dataset on first access.
+    pub fn load_dataset(
+        &self,
+        dataset_id: &str,
+    ) -> Result<Arc<(EncodedDataset, DatasetMetaIndex)>, RegistryError> {
+        let idx = self
+            .resolve_dataset_idx(dataset_id)
+            .ok_or_else(|| RegistryError::UnknownDataset(dataset_id.to_string()))?;
+        self.load_slot_by_idx(idx).map(Arc::clone)
+    }
+
     /// Looks up a compiled dataset by canonical `dataset_id` or registered alias.
     pub fn get_dataset(&self, dataset_id: &str) -> Option<&EncodedDataset> {
         let idx = self.resolve_dataset_idx(dataset_id)?;
-        self.datasets.get(idx)
+        self.load_slot_by_idx(idx).ok().map(|arc| &arc.0)
     }
 
     /// Looks up the precomputed O(1) metadata index for `dataset_id`.
     pub fn get_index(&self, dataset_id: &str) -> Option<&DatasetMetaIndex> {
         let idx = self.resolve_dataset_idx(dataset_id)?;
-        self.indices.get(idx)
+        self.load_slot_by_idx(idx).ok().map(|arc| &arc.1)
     }
 
     /// Resolves a dataset by checking `overlay` (or `REGIONMASKX_DATA_DIR`) first,
@@ -155,9 +371,7 @@ impl RegionRegistry {
                 return Ok(ds);
             }
         }
-        self.get_dataset(dataset_id)
-            .cloned()
-            .ok_or_else(|| RegistryError::UnknownDataset(dataset_id.to_string()))
+        self.load_dataset(dataset_id).map(|arc| arc.0.clone())
     }
 
     /// Resolves a dataset checking `REGIONMASKX_DATA_DIR` if set, otherwise returning built-in.
@@ -169,8 +383,9 @@ impl RegionRegistry {
     /// O(1) lookup of a region by numeric ID.
     pub fn lookup_by_number(&self, dataset_id: &str, number: i32) -> Option<&RegionMetaEntry> {
         let idx = self.resolve_dataset_idx(dataset_id)?;
-        let reg_pos = self.indices[idx].get_by_number(number)?;
-        self.datasets[idx].regions.get(reg_pos)
+        let loaded = self.load_slot_by_idx(idx).ok()?;
+        let reg_pos = loaded.1.get_by_number(number)?;
+        loaded.0.regions.get(reg_pos)
     }
 
     /// O(1) lookup of a region by exact abbreviation (returns `None` if absent).
@@ -178,8 +393,9 @@ impl RegionRegistry {
     /// use [`Self::lookup_all_by_abbrev`] to inspect all matches.
     pub fn lookup_by_abbrev(&self, dataset_id: &str, abbrev: &str) -> Option<&RegionMetaEntry> {
         let idx = self.resolve_dataset_idx(dataset_id)?;
-        let &reg_pos = self.indices[idx].get_all_by_abbrev(abbrev).first()?;
-        self.datasets[idx].regions.get(reg_pos)
+        let loaded = self.load_slot_by_idx(idx).ok()?;
+        let &reg_pos = loaded.1.get_all_by_abbrev(abbrev).first()?;
+        loaded.0.regions.get(reg_pos)
     }
 
     /// O(1) lookup returning all regions matching `abbrev` inside `dataset_id`.
@@ -187,25 +403,31 @@ impl RegionRegistry {
         let Some(idx) = self.resolve_dataset_idx(dataset_id) else {
             return Vec::new();
         };
-        self.indices[idx]
+        let Ok(loaded) = self.load_slot_by_idx(idx) else {
+            return Vec::new();
+        };
+        loaded
+            .1
             .get_all_by_abbrev(abbrev)
             .iter()
-            .filter_map(|&pos| self.datasets[idx].regions.get(pos))
+            .filter_map(|&pos| loaded.0.regions.get(pos))
             .collect()
     }
 
     /// O(1) lookup of a region by exact name.
     pub fn lookup_by_name(&self, dataset_id: &str, name: &str) -> Option<&RegionMetaEntry> {
         let idx = self.resolve_dataset_idx(dataset_id)?;
-        let &reg_pos = self.indices[idx].get_all_by_name(name).first()?;
-        self.datasets[idx].regions.get(reg_pos)
+        let loaded = self.load_slot_by_idx(idx).ok()?;
+        let &reg_pos = loaded.1.get_all_by_name(name).first()?;
+        loaded.0.regions.get(reg_pos)
     }
 
     /// O(1) lookup of a region by ISO 3166-1 alpha-3 code (`iso_a3`).
     pub fn lookup_by_iso_a3(&self, dataset_id: &str, iso_a3: &str) -> Option<&RegionMetaEntry> {
         let idx = self.resolve_dataset_idx(dataset_id)?;
-        let &reg_pos = self.indices[idx].get_all_by_iso_a3(iso_a3).first()?;
-        self.datasets[idx].regions.get(reg_pos)
+        let loaded = self.load_slot_by_idx(idx).ok()?;
+        let &reg_pos = loaded.1.get_all_by_iso_a3(iso_a3).first()?;
+        loaded.0.regions.get(reg_pos)
     }
 
     /// Resolves a string key across `abbrev`, `name`, `iso_a3`, or numeric string.
@@ -218,8 +440,9 @@ impl RegionRegistry {
         let idx = self
             .resolve_dataset_idx(dataset_id)
             .ok_or_else(|| RegistryError::UnknownDataset(dataset_id.to_string()))?;
-        let index = &self.indices[idx];
-        let ds = &self.datasets[idx];
+        let loaded = self.load_slot_by_idx(idx)?;
+        let ds = &loaded.0;
+        let index = &loaded.1;
 
         let mut hits: Vec<usize> = Vec::new();
         let abbrev_hits = index.get_all_by_abbrev(key);
@@ -255,11 +478,15 @@ impl RegionRegistry {
         }
     }
 
-    /// Returns high-level registry statistics.
+    /// Returns high-level registry statistics without decompressing lazy v2 datasets.
     pub fn info(&self) -> RegistryInfo {
         RegistryInfo {
-            dataset_count: self.datasets.len(),
-            total_regions: self.datasets.iter().map(|d| d.regions.len()).sum(),
+            dataset_count: self.slots.len(),
+            total_regions: self
+                .slots
+                .iter()
+                .map(|s| s.toc.region_count as usize)
+                .sum(),
             embedded_bytes: EMBEDDED_ZST.len(),
         }
     }
@@ -308,12 +535,7 @@ impl OverlayStore {
         ];
         for path in &candidates {
             if path.is_file() {
-                let bundle = from_rmx_pack(path)?;
-                if let Some(ds) = bundle
-                    .datasets
-                    .into_iter()
-                    .find(|d| d.header.dataset_id == dataset_id)
-                {
+                if let Some(ds) = load_single_dataset_from_pack(path, Some(dataset_id))? {
                     return Ok(Some(ds));
                 }
             }
@@ -327,12 +549,7 @@ impl OverlayStore {
         entries.sort();
 
         for path in entries {
-            let bundle = from_rmx_pack(&path)?;
-            if let Some(ds) = bundle
-                .datasets
-                .into_iter()
-                .find(|d| d.header.dataset_id == dataset_id)
-            {
+            if let Some(ds) = load_single_dataset_from_pack(&path, Some(dataset_id))? {
                 return Ok(Some(ds));
             }
         }
@@ -352,13 +569,49 @@ impl OverlayStore {
             .collect();
         entries.sort();
         for path in entries {
-            let bundle = from_rmx_pack(&path)?;
-            for ds in bundle.datasets {
-                ids.push(ds.header.dataset_id);
+            let bytes = fs::read(&path)?;
+            if bytes.starts_with(&MAGIC) {
+                let toc = EncodedRegistryToc::from_bytes(&bytes)?;
+                for entry in toc.entries {
+                    ids.push(entry.dataset_id);
+                }
+            } else {
+                let bundle = EncodedRegistryBundle::from_zstd(&bytes)?;
+                for ds in bundle.datasets {
+                    ids.push(ds.header.dataset_id);
+                }
             }
         }
         Ok(ids)
     }
+}
+
+fn load_single_dataset_from_pack(
+    path: &Path,
+    dataset_id: Option<&str>,
+) -> Result<Option<EncodedDataset>, RegistryError> {
+    let bytes = fs::read(path)?;
+    if bytes.starts_with(&MAGIC) {
+        let toc = EncodedRegistryToc::from_bytes(&bytes)?;
+        return match dataset_id {
+            Some(id) => Ok(toc.decode_dataset(&bytes, id)?),
+            None => {
+                if toc.entries.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(toc.decode_entry(&bytes, 0)?))
+                }
+            }
+        };
+    }
+    let bundle = EncodedRegistryBundle::from_zstd(&bytes)?;
+    Ok(match dataset_id {
+        Some(id) => bundle
+            .datasets
+            .into_iter()
+            .find(|ds| ds.header.dataset_id == id),
+        None => bundle.datasets.into_iter().next(),
+    })
 }
 
 /// Pure-Rust loader for an ESRI Shapefile (`.shp` + `.dbf`).
@@ -410,21 +663,12 @@ pub fn from_rmx_pack(path: impl AsRef<Path>) -> Result<EncodedRegistryBundle, Re
 
 /// Loads a single dataset from an external `.rmx.zst` bundle file.
 /// If `dataset_id` is `None`, returns the first dataset in the pack.
+/// For `RMXR` v2 packs, decompresses only the requested dataset frame.
 pub fn from_rmx_pack_dataset(
     path: impl AsRef<Path>,
     dataset_id: Option<&str>,
 ) -> Result<EncodedDataset, RegistryError> {
-    let bundle = from_rmx_pack(path)?;
-    match dataset_id {
-        Some(id) => bundle
-            .datasets
-            .into_iter()
-            .find(|ds| ds.header.dataset_id == id)
-            .ok_or_else(|| RegistryError::UnknownDataset(id.to_string())),
-        None => bundle
-            .datasets
-            .into_iter()
-            .next()
-            .ok_or_else(|| RegistryError::UnknownDataset("<empty pack>".to_string())),
-    }
+    let missing_label = dataset_id.unwrap_or("<empty pack>").to_string();
+    load_single_dataset_from_pack(path.as_ref(), dataset_id)?
+        .ok_or(RegistryError::UnknownDataset(missing_label))
 }

@@ -1,13 +1,13 @@
-//! Offline compiler and `RMXR` v1 binary format parser for `regionmaskx`.
+//! Offline compiler and `RMXR` v1/v2 binary format parser for `regionmaskx`.
 
 pub mod format;
 pub mod ingest;
 
 pub use format::{
     dequantize_coord, detect_part_flags, quantize_coord, validate_quant_scale, DatasetHeader,
-    DatasetMetaIndex, EncodedDataset, EncodedRegistryBundle, FormatError, PartEntry,
-    QuantizedRing, RegionMetaEntry, DEFAULT_QUANT_SCALE, FORMAT_VERSION, MAGIC,
-    PART_FLAG_ANTIMERIDIAN, PART_FLAG_POLE_NORTH, PART_FLAG_POLE_SOUTH,
+    DatasetMetaIndex, EncodedDataset, EncodedRegistryBundle, EncodedRegistryToc, FormatError,
+    PartEntry, QuantizedRing, RegionMetaEntry, TocEntry, DEFAULT_QUANT_SCALE, FORMAT_VERSION,
+    FORMAT_VERSION_V2, MAGIC, PART_FLAG_ANTIMERIDIAN, PART_FLAG_POLE_NORTH, PART_FLAG_POLE_SOUTH,
 };
 pub use ingest::{
     bundle_digest_map, compile_dataset, compile_empty_dataset, compile_geojson_file,

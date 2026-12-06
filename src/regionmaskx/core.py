@@ -13,6 +13,8 @@ from . import _regionmaskx_rs as _rs
 from .coords import (
     GridCoords,
     dask_mask_rectilinear,
+    dask_reduce,
+    detect_coord_pair,
     extract_grid_coords,
     is_dask_collection,
     is_xarray_object,
@@ -180,6 +182,296 @@ def _wrap_3d_mask_xarray(
     coords["names"] = ("region", np.asarray(names))
     dims = ("region", *grid.dims)
     return xr.DataArray(arr, dims=dims, coords=coords, name=name)
+
+
+def _order_xarray_for_grid(da: Any, grid: GridCoords) -> tuple[Any, tuple[str, ...]]:
+    if grid.kind in ("rectilinear", "curvilinear"):
+        y_dim, x_dim = grid.dims
+        if y_dim not in da.dims or x_dim not in da.dims:
+            raise ValueError(
+                f"DataArray dims {da.dims} do not contain expected spatial dims {grid.dims}"
+            )
+        lead_dims = tuple(d for d in da.dims if d not in (y_dim, x_dim))
+        if tuple(da.dims[-2:]) != (y_dim, x_dim):
+            return da.transpose(*lead_dims, y_dim, x_dim), lead_dims
+        return da, lead_dims
+
+    cell_dim = grid.dims[0]
+    if cell_dim not in da.dims:
+        raise ValueError(
+            f"DataArray dims {da.dims} do not contain expected unstructured dim {cell_dim!r}"
+        )
+    lead_dims = tuple(d for d in da.dims if d != cell_dim)
+    if da.dims[-1] != cell_dim:
+        return da.transpose(*lead_dims, cell_dim), lead_dims
+    return da, lead_dims
+
+
+def _normalize_weights_for_grid(
+    weights: Any,
+    grid: GridCoords,
+    fractional: bool,
+    area_mode: str,
+) -> tuple[Any, bool, bool, str]:
+    if isinstance(weights, str):
+        w_key = weights.lower()
+        if w_key == "cos_lat":
+            return None, True, fractional, area_mode
+        if w_key == "area":
+            if grid.kind == "rectilinear":
+                return None, True, True, "spherical"
+            return None, True, fractional, area_mode
+        raise ValueError(
+            f"Unknown weights preset {weights!r}; expected 'cos_lat', 'area', array, or None"
+        )
+    if weights is not None:
+        if is_xarray_object(weights) and grid.kind != "unstructured" and weights.ndim == 2:
+            if tuple(weights.dims) == (grid.dims[1], grid.dims[0]):
+                weights = weights.transpose(*grid.dims)
+            elif tuple(weights.dims) != grid.dims:
+                raise ValueError(
+                    f"weights dims {weights.dims} incompatible with grid dims {grid.dims}"
+                )
+        return weights, False, fractional, area_mode
+    return None, False, fractional, area_mode
+
+
+def _is_multi_spatial_chunk(da_ordered: Any, grid: GridCoords) -> bool:
+    sdim = 1 if grid.kind == "unstructured" else 2
+    chunks = getattr(getattr(da_ordered, "data", None), "chunks", None)
+    if chunks is None:
+        return False
+    return any(len(c) > 1 for c in chunks[-sdim:])
+
+
+def _finalize_drop_and_wrap(
+    regions: Regions,
+    out: NDArray[np.float64],
+    *,
+    kind: str,
+    drop: bool,
+    is_xr: bool,
+    da_ordered: Any = None,
+    lead_dims: tuple[str, ...] = (),
+    orig_data: Any = None,
+) -> Any:
+    keep_indices = list(range(len(regions)))
+    if drop:
+        if kind == "count":
+            keep_mask = np.any(out > 0, axis=tuple(range(out.ndim - 1)))
+        else:
+            keep_mask = np.any(np.isfinite(out), axis=tuple(range(out.ndim - 1)))
+        keep_indices = [i for i, k in enumerate(keep_mask) if k]
+        out = out[..., keep_indices]
+
+    if is_xr:
+        xr = _try_import_xarray()
+        lead_coords = {
+            cname: cval
+            for cname, cval in da_ordered.coords.items()
+            if all(d in lead_dims for d in cval.dims)
+        }
+        lead_coords["region"] = (
+            "region",
+            np.asarray([regions._numbers[i] for i in keep_indices], dtype=np.int64),
+        )
+        lead_coords["abbrevs"] = ("region", np.asarray([regions._abbrevs[i] for i in keep_indices]))
+        lead_coords["names"] = ("region", np.asarray([regions._names[i] for i in keep_indices]))
+        return xr.DataArray(
+            out,
+            dims=(*lead_dims, "region"),
+            coords=lead_coords,
+            name=getattr(orig_data, "name", None),
+            attrs=dict(getattr(orig_data, "attrs", {})),
+        )
+    return out
+
+
+class ReductionPlan:
+    """Reusable pre-compiled spatial reduction plan for fast repeated regional aggregations."""
+
+    __slots__ = (
+        "_regions",
+        "_rs_plan",
+        "_grid",
+        "_weights_np",
+        "_cos_lat",
+        "_fractional",
+        "_area_mode",
+        "_edge_rule",
+        "_wrap_lon",
+        "_use_overlap_resolution",
+    )
+
+    def __init__(
+        self,
+        regions: Regions,
+        rs_plan: _rs.ReductionPlan,
+        grid: GridCoords,
+        *,
+        weights_np: NDArray[Any] | None = None,
+        cos_lat: bool = False,
+        fractional: bool = False,
+        area_mode: str = "spherical",
+        edge_rule: str = "regionmask",
+        wrap_lon: bool = True,
+        use_overlap_resolution: bool = True,
+    ) -> None:
+        self._regions = regions
+        self._rs_plan = rs_plan
+        self._grid = grid
+        self._weights_np = weights_np
+        self._cos_lat = cos_lat
+        self._fractional = fractional
+        self._area_mode = area_mode
+        self._edge_rule = edge_rule
+        self._wrap_lon = wrap_lon
+        self._use_overlap_resolution = use_overlap_resolution
+
+    @property
+    def regions(self) -> Regions:
+        return self._regions
+
+    @property
+    def n_regions(self) -> int:
+        return self._rs_plan.n_regions
+
+    @property
+    def n_cells(self) -> int:
+        return self._rs_plan.n_cells
+
+    @property
+    def nnz(self) -> int:
+        return self._rs_plan.nnz
+
+    @property
+    def grid_kind(self) -> str:
+        return self._rs_plan.grid_kind
+
+    @property
+    def grid_shape(self) -> tuple[int, ...]:
+        return tuple(self._rs_plan.grid_shape)
+
+    @property
+    def indptr(self) -> NDArray[np.uintp]:
+        return self._rs_plan.indptr
+
+    @property
+    def cell_indices(self) -> NDArray[np.uint32]:
+        return self._rs_plan.cell_indices
+
+    @property
+    def weights(self) -> NDArray[np.float64]:
+        return self._rs_plan.weights
+
+    def _reduce_ordered_da(
+        self,
+        da_ordered: Any,
+        lead_dims: tuple[str, ...],
+        *,
+        orig_da: Any,
+        kind: str,
+        drop: bool,
+    ) -> Any:
+        parallel = bool(get_options()["parallel"])
+        if is_dask_collection(da_ordered):
+            if drop:
+                raise ValueError(
+                    "drop=True is not supported for lazy Dask reductions because active non-NaN "
+                    "regions depend on deferred data values; pass drop=False or call .compute() first."
+                )
+            return dask_reduce(
+                self._regions._prepared,
+                da_ordered,
+                self._grid,
+                kind=kind,
+                weights=self._weights_np,
+                cos_lat=self._cos_lat,
+                fractional=self._fractional,
+                area_mode=self._area_mode,
+                edge_rule=self._edge_rule,
+                wrap_lon=self._wrap_lon,
+                use_overlap_resolution=self._use_overlap_resolution,
+                parallel=parallel,
+                region_coords={
+                    "region": ("region", np.asarray(self._regions._numbers, dtype=np.int64)),
+                    "abbrevs": ("region", np.asarray(self._regions._abbrevs)),
+                    "names": ("region", np.asarray(self._regions._names)),
+                },
+                rs_plan=self._rs_plan,
+            )
+
+        arr_np = np.asarray(da_ordered.data)
+        if arr_np.dtype not in (np.float32, np.float64):
+            arr_np = arr_np.astype(np.float64, copy=False)
+        out = self._rs_plan.reduce(arr_np, kind=kind, parallel=parallel)
+        return _finalize_drop_and_wrap(
+            self._regions,
+            out,
+            kind=kind,
+            drop=drop,
+            is_xr=True,
+            da_ordered=da_ordered,
+            lead_dims=lead_dims,
+            orig_data=orig_da,
+        )
+
+    def _reduce(self, data: Any, *, kind: str, drop: bool = False) -> Any:
+        if is_xarray_object(data):
+            if hasattr(data, "data_vars"):
+                xr = _try_import_xarray()
+                out_vars: dict[Any, Any] = {}
+                reduced_any = False
+                for vname, da in data.data_vars.items():
+                    if all(d in da.dims for d in self._grid.dims):
+                        da_ordered, lead_dims = _order_xarray_for_grid(da, self._grid)
+                        out_vars[vname] = self._reduce_ordered_da(
+                            da_ordered, lead_dims, orig_da=da, kind=kind, drop=drop
+                        )
+                        reduced_any = True
+                    else:
+                        out_vars[vname] = da
+                if not reduced_any and len(data.data_vars) > 0:
+                    raise ValueError(
+                        f"No variables in Dataset contain plan spatial dims {self._grid.dims}"
+                    )
+                return xr.Dataset(out_vars, attrs=dict(data.attrs))
+
+            da_ordered, lead_dims = _order_xarray_for_grid(data, self._grid)
+            return self._reduce_ordered_da(
+                da_ordered, lead_dims, orig_da=data, kind=kind, drop=drop
+            )
+
+        if is_dask_collection(data):
+            raise TypeError(
+                "Pass an xarray.DataArray wrapping the Dask array (with matching dims) to reduce lazily"
+            )
+        arr_np = np.asarray(data)
+        if arr_np.dtype not in (np.float32, np.float64):
+            arr_np = arr_np.astype(np.float64, copy=False)
+        parallel = bool(get_options()["parallel"])
+        out = self._rs_plan.reduce(arr_np, kind=kind, parallel=parallel)
+        return _finalize_drop_and_wrap(
+            self._regions, out, kind=kind, drop=drop, is_xr=False
+        )
+
+    def mean(self, data: Any, drop: bool = False) -> Any:
+        """Compute NaN-safe weighted regional mean using this pre-compiled plan."""
+        return self._reduce(data, kind="mean", drop=drop)
+
+    def sum(self, data: Any, drop: bool = False) -> Any:
+        """Compute NaN-safe weighted regional sum using this pre-compiled plan."""
+        return self._reduce(data, kind="sum", drop=drop)
+
+    def count(self, data: Any, drop: bool = False) -> Any:
+        """Count valid (non-NaN) grid cells per region using this pre-compiled plan."""
+        return self._reduce(data, kind="count", drop=drop)
+
+    def __repr__(self) -> str:
+        return (
+            f"<regionmaskx.ReductionPlan kind={self.grid_kind!r} "
+            f"grid_shape={self.grid_shape} regions={self.n_regions} nnz={self.nnz}>"
+        )
 
 
 class _OneRegion:
@@ -372,6 +664,10 @@ class Regions:
     @property
     def overlap(self) -> bool | None:
         return self._overlap
+
+    @overlap.setter
+    def overlap(self, value: bool | None) -> None:
+        self._overlap = None if value is None else bool(value)
 
     @property
     def crs(self) -> str | None:
@@ -816,6 +1112,12 @@ class Regions:
         as_numpy: bool | None = None,
     ) -> Any:
         """Create a 2D integer (``int16``/``int32``, ``-1`` sentinel) or ``float64`` region mask."""
+        effective_overlap = self._overlap if overlap is None else bool(overlap)
+        if effective_overlap:
+            raise ValueError(
+                "Creating a 2D mask with overlapping regions yields ambiguous results. "
+                "Use mask_3D() instead, or pass overlap=False to force overlap resolution."
+            )
         opts = get_options()
         wrap = True if wrap_lon is None else bool(wrap_lon)
         parallel = bool(opts["parallel"])
@@ -1056,46 +1358,52 @@ class Regions:
                 parallel=parallel,
             )
 
+        keep_indices: list[int]
         if grid.kind == "rectilinear":
-            arr = self._prepared.mask_rectilinear_3d_bool(
-                grid.lon,
-                grid.lat,
-                edge_rule=edge_rule,
-                wrap_lon=wrap,
-                use_overlap_resolution=use_ov_res,
-                parallel=parallel,
-            )
-        elif grid.kind == "curvilinear":
-            idx2d = self._prepared.mask_curvilinear_i32(
-                grid.lon,
-                grid.lat,
-                map_numbers=False,
-                fill_value=-1,
-                edge_rule=edge_rule,
-                wrap_lon=wrap,
-                use_overlap_resolution=use_ov_res,
-                parallel=parallel,
-            )
-            arr = np.stack([idx2d == i for i in range(len(self))], axis=0)
+            if drop:
+                keep_indices, arr = self._prepared.mask_rectilinear_3d_bool_active(
+                    grid.lon,
+                    grid.lat,
+                    edge_rule=edge_rule,
+                    wrap_lon=wrap,
+                    use_overlap_resolution=use_ov_res,
+                    parallel=parallel,
+                )
+            else:
+                keep_indices = list(range(len(self)))
+                arr = self._prepared.mask_rectilinear_3d_bool(
+                    grid.lon,
+                    grid.lat,
+                    edge_rule=edge_rule,
+                    wrap_lon=wrap,
+                    use_overlap_resolution=use_ov_res,
+                    parallel=parallel,
+                )
         else:
-            idx1d = self._prepared.mask_unstructured_i32(
-                grid.lon,
-                grid.lat,
-                map_numbers=False,
-                fill_value=-1,
-                edge_rule=edge_rule,
-                wrap_lon=wrap,
-                use_overlap_resolution=use_ov_res,
-                parallel=parallel,
-            )
-            arr = np.stack([idx1d == i for i in range(len(self))], axis=0)
-
-        keep_indices = list(range(len(self)))
-        if drop:
-            spatial_axes = tuple(range(1, arr.ndim))
-            keep_mask = np.any(arr, axis=spatial_axes)
-            keep_indices = [i for i, k in enumerate(keep_mask) if k]
-            arr = arr[keep_indices]
+            if grid.kind == "curvilinear":
+                arr = self._prepared.mask_curvilinear_3d_bool(
+                    grid.lon,
+                    grid.lat,
+                    edge_rule=edge_rule,
+                    wrap_lon=wrap,
+                    use_overlap_resolution=use_ov_res,
+                    parallel=parallel,
+                )
+            else:
+                arr = self._prepared.mask_unstructured_3d_bool(
+                    grid.lon,
+                    grid.lat,
+                    edge_rule=edge_rule,
+                    wrap_lon=wrap,
+                    use_overlap_resolution=use_ov_res,
+                    parallel=parallel,
+                )
+            keep_indices = list(range(len(self)))
+            if drop:
+                spatial_axes = tuple(range(1, arr.ndim))
+                keep_mask = np.any(arr, axis=spatial_axes)
+                keep_indices = [i for i, k in enumerate(keep_mask) if k]
+                arr = arr[keep_indices]
 
         if as_numpy is True:
             return arr
@@ -1188,25 +1496,31 @@ class Regions:
                 parallel=parallel,
             )
 
-        arr = self._prepared.mask_rectilinear_3d_frac(
-            grid.lon,
-            grid.lat,
-            area_mode=area_mode,
-            edge_rule=edge_rule,
-            wrap_lon=wrap,
-            use_overlap_resolution=use_ov_res,
-            parallel=parallel,
-        )
+        if drop:
+            keep_indices, arr = self._prepared.mask_rectilinear_3d_frac_active(
+                grid.lon,
+                grid.lat,
+                area_mode=area_mode,
+                edge_rule=edge_rule,
+                wrap_lon=wrap,
+                use_overlap_resolution=use_ov_res,
+                parallel=parallel,
+            )
+        else:
+            keep_indices = list(range(len(self)))
+            arr = self._prepared.mask_rectilinear_3d_frac(
+                grid.lon,
+                grid.lat,
+                area_mode=area_mode,
+                edge_rule=edge_rule,
+                wrap_lon=wrap,
+                use_overlap_resolution=use_ov_res,
+                parallel=parallel,
+            )
         if dtype in ("float64", np.float64, float):
             arr = arr.astype(np.float64)
         elif dtype not in ("float32", np.float32, None):
             raise ValueError(f"Unsupported fractional mask dtype {dtype!r}")
-
-        keep_indices = list(range(len(self)))
-        if drop:
-            keep_mask = np.any(arr > 0.0, axis=(1, 2))
-            keep_indices = [i for i, k in enumerate(keep_mask) if k]
-            arr = arr[keep_indices]
 
         if as_numpy is True:
             return arr
@@ -1245,8 +1559,273 @@ class Regions:
         )
 
     # ------------------------------------------------------------------
-    # Fused Regional Reductions (`regional_mean` / `regional_sum` / `regional_count`)
+    # Fused Regional Reductions (`compile_reducer` / `regional_mean` / `regional_sum` / `regional_count`)
     # ------------------------------------------------------------------
+
+    def _compile_reducer_from_grid(
+        self,
+        grid: GridCoords,
+        *,
+        weights: Any = None,
+        fractional: bool = False,
+        area_mode: str = "spherical",
+        edge_rule: str = "regionmask",
+        wrap_lon: bool | None = None,
+        overlap: bool | None = None,
+    ) -> ReductionPlan:
+        opts = get_options()
+        wrap = True if wrap_lon is None else bool(wrap_lon)
+        parallel = bool(opts["parallel"])
+        use_ov_res = self._effective_overlap_resolution(overlap)
+        validate_bounds_and_crs(grid.lon, grid.lat, self.bounds_global, wrap, self._crs)
+
+        w_norm, cos_lat, eff_frac, eff_area_mode = _normalize_weights_for_grid(
+            weights, grid, fractional, area_mode
+        )
+        w_np: NDArray[Any] | None = None
+        if w_norm is not None:
+            w_raw = getattr(w_norm, "data", w_norm)
+            if hasattr(w_raw, "compute"):
+                w_raw = w_raw.compute()
+            w_np = np.asarray(w_raw)
+
+        if grid.kind == "rectilinear":
+            rs_plan = self._prepared.compile_rectilinear_plan(
+                grid.lon,
+                grid.lat,
+                weights=w_np,
+                fractional=eff_frac,
+                cos_lat=cos_lat,
+                area_mode=eff_area_mode,
+                edge_rule=edge_rule,
+                wrap_lon=wrap,
+                use_overlap_resolution=use_ov_res,
+                parallel=parallel,
+            )
+        elif grid.kind == "curvilinear":
+            if eff_frac:
+                raise NotImplementedError(
+                    "Analytical fractional reduction is currently supported on 1D rectilinear grids"
+                )
+            rs_plan = self._prepared.compile_curvilinear_plan(
+                grid.lon,
+                grid.lat,
+                weights=w_np,
+                cos_lat=cos_lat,
+                area_mode=eff_area_mode,
+                edge_rule=edge_rule,
+                wrap_lon=wrap,
+                use_overlap_resolution=use_ov_res,
+                parallel=parallel,
+            )
+        else:
+            if eff_frac:
+                raise NotImplementedError(
+                    "Analytical fractional reduction is currently supported on 1D rectilinear grids"
+                )
+            rs_plan = self._prepared.compile_unstructured_plan(
+                grid.lon,
+                grid.lat,
+                weights=w_np,
+                cos_lat=cos_lat,
+                area_mode=eff_area_mode,
+                edge_rule=edge_rule,
+                wrap_lon=wrap,
+                use_overlap_resolution=use_ov_res,
+                parallel=parallel,
+            )
+
+        return ReductionPlan(
+            self,
+            rs_plan,
+            grid,
+            weights_np=w_np,
+            cos_lat=cos_lat,
+            fractional=eff_frac,
+            area_mode=eff_area_mode,
+            edge_rule=edge_rule,
+            wrap_lon=wrap,
+            use_overlap_resolution=use_ov_res,
+        )
+
+    def compile_reducer(
+        self,
+        lon_or_obj: Any,
+        lat: Any = None,
+        *,
+        weights: Any = None,
+        fractional: bool = False,
+        area_mode: str = "spherical",
+        edge_rule: str = "regionmask",
+        wrap_lon: bool | None = None,
+        overlap: bool | None = None,
+        use_cf: bool | None = None,
+        unstructured: bool = False,
+    ) -> ReductionPlan:
+        """Compile a reusable :class:`ReductionPlan` for repeated regional reductions on a grid."""
+        grid = extract_grid_coords(lon_or_obj, lat, use_cf=use_cf, unstructured=unstructured)
+        return self._compile_reducer_from_grid(
+            grid,
+            weights=weights,
+            fractional=fractional,
+            area_mode=area_mode,
+            edge_rule=edge_rule,
+            wrap_lon=wrap_lon,
+            overlap=overlap,
+        )
+
+    def _reduce_dataset(
+        self,
+        ds: Any,
+        lon: Any = None,
+        lat: Any = None,
+        *,
+        kind: str,
+        weights: Any = None,
+        fractional: bool = False,
+        area_mode: str = "spherical",
+        edge_rule: str = "regionmask",
+        wrap_lon: bool = True,
+        overlap: bool | None = None,
+        use_cf: bool | None = None,
+        unstructured: bool = False,
+        drop: bool = False,
+    ) -> Any:
+        xr = _try_import_xarray()
+        if not ds.data_vars:
+            return xr.Dataset({}, attrs=dict(ds.attrs))
+
+        opts = get_options()
+        parallel = bool(opts["parallel"])
+        use_ov_res = self._effective_overlap_resolution(overlap)
+
+        out_vars: dict[Any, Any] = {}
+        # Group variables sharing identical spatial (kind, dims, lon_var_id, lat_var_id)
+        # so ONE ReductionPlan is compiled and reused across all variables in the group.
+        groups: dict[tuple[Any, ...], dict[str, Any]] = {}
+
+        explicit_grid: GridCoords | None = None
+        if lon is not None or lat is not None:
+            explicit_grid = extract_grid_coords(
+                lon, lat, use_cf=use_cf, unstructured=unstructured
+            )
+            validate_bounds_and_crs(
+                explicit_grid.lon, explicit_grid.lat, self.bounds_global, wrap_lon, self._crs
+            )
+
+        for vname, da in ds.data_vars.items():
+            if explicit_grid is not None:
+                if not all(d in da.dims for d in explicit_grid.dims):
+                    out_vars[vname] = da
+                    continue
+                gkey: tuple[Any, ...] = ("explicit",)
+                if gkey not in groups:
+                    groups[gkey] = {"grid": explicit_grid, "vars": []}
+                groups[gkey]["vars"].append((vname, da))
+            else:
+                try:
+                    lon_obj, lat_obj = detect_coord_pair(da, use_cf=use_cf)
+                except KeyError:
+                    out_vars[vname] = da
+                    continue
+
+                if lon_obj.ndim == 1 and lat_obj.ndim == 1:
+                    is_unstr = unstructured or (
+                        lon_obj.dims == lat_obj.dims
+                        and (lon_obj.name != lon_obj.dims[0] or lat_obj.name != lat_obj.dims[0])
+                    )
+                    if is_unstr:
+                        spatial_dims = tuple(str(d) for d in lon_obj.dims)
+                        gkind = "unstructured"
+                    else:
+                        spatial_dims = (str(lat_obj.dims[0]), str(lon_obj.dims[0]))
+                        gkind = "rectilinear"
+                elif lon_obj.ndim == 2 and lat_obj.ndim == 2:
+                    spatial_dims = tuple(str(d) for d in lat_obj.dims)
+                    gkind = "curvilinear"
+                else:
+                    out_vars[vname] = da
+                    continue
+
+                if not all(d in da.dims for d in spatial_dims):
+                    out_vars[vname] = da
+                    continue
+
+                lon_var = getattr(lon_obj, "variable", lon_obj)
+                lat_var = getattr(lat_obj, "variable", lat_obj)
+                gkey = (gkind, spatial_dims, id(lon_var), id(lat_var))
+                if gkey not in groups:
+                    grid = extract_grid_coords(
+                        lon_obj, lat_obj, use_cf=use_cf, unstructured=unstructured
+                    )
+                    validate_bounds_and_crs(
+                        grid.lon, grid.lat, self.bounds_global, wrap_lon, self._crs
+                    )
+                    groups[gkey] = {
+                        "grid": grid,
+                        "refs": (lon_var, lat_var),
+                        "vars": [],
+                    }
+                groups[gkey]["vars"].append((vname, da))
+
+            out_vars[vname] = None  # placeholder to preserve variable order
+
+        if not groups:
+            raise ValueError(
+                "No variables in Dataset contain matching spatial coordinates and dimensions"
+            )
+
+        reg_coords = {
+            "region": ("region", np.asarray(self._numbers, dtype=np.int64)),
+            "abbrevs": ("region", np.asarray(self._abbrevs)),
+            "names": ("region", np.asarray(self._names)),
+        }
+
+        for grp in groups.values():
+            grid = grp["grid"]
+            ordered_items = [
+                (vname, da, *_order_xarray_for_grid(da, grid)) for vname, da in grp["vars"]
+            ]
+            all_multi_dask = not drop and all(
+                is_dask_collection(da_ord) and _is_multi_spatial_chunk(da_ord, grid)
+                for _, _, da_ord, _ in ordered_items
+            )
+            if all_multi_dask:
+                w_norm, cos_lat, eff_frac, eff_area_mode = _normalize_weights_for_grid(
+                    weights, grid, fractional, area_mode
+                )
+                for vname, _, da_ord, _ in ordered_items:
+                    out_vars[vname] = dask_reduce(
+                        self._prepared,
+                        da_ord,
+                        grid,
+                        kind=kind,
+                        weights=w_norm,
+                        cos_lat=cos_lat,
+                        fractional=eff_frac,
+                        area_mode=eff_area_mode,
+                        edge_rule=edge_rule,
+                        wrap_lon=wrap_lon,
+                        use_overlap_resolution=use_ov_res,
+                        parallel=parallel,
+                        region_coords=reg_coords,
+                    )
+            else:
+                plan = self._compile_reducer_from_grid(
+                    grid,
+                    weights=weights,
+                    fractional=fractional,
+                    area_mode=area_mode,
+                    edge_rule=edge_rule,
+                    wrap_lon=wrap_lon,
+                    overlap=overlap,
+                )
+                for vname, orig_da, da_ord, lead_dims in ordered_items:
+                    out_vars[vname] = plan._reduce_ordered_da(
+                        da_ord, lead_dims, orig_da=orig_da, kind=kind, drop=drop
+                    )
+
+        return xr.Dataset(out_vars, attrs=dict(ds.attrs))
 
     def _reduce(
         self,
@@ -1262,6 +1841,7 @@ class Regions:
         wrap_lon: bool | None = True,
         overlap: bool | None = None,
         use_cf: bool | None = None,
+        unstructured: bool = False,
         drop: bool = False,
     ) -> Any:
         opts = get_options()
@@ -1271,143 +1851,154 @@ class Regions:
 
         is_xr = is_xarray_object(data)
         if is_xr:
-            xr = _try_import_xarray()
             if hasattr(data, "data_vars"):
-                # xr.Dataset: reduce each variable containing the spatial dims
-                out_vars = {}
-                for vname, da in data.data_vars.items():
-                    out_vars[vname] = self._reduce(
-                        da,
-                        lon=lon,
-                        lat=lat,
-                        kind=kind,
-                        weights=weights,
-                        fractional=fractional,
-                        area_mode=area_mode,
-                        edge_rule=edge_rule,
-                        wrap_lon=wrap,
-                        overlap=overlap,
-                        use_cf=use_cf,
-                        drop=drop,
-                    )
-                return xr.Dataset(out_vars, attrs=dict(data.attrs))
+                return self._reduce_dataset(
+                    data,
+                    lon=lon,
+                    lat=lat,
+                    kind=kind,
+                    weights=weights,
+                    fractional=fractional,
+                    area_mode=area_mode,
+                    edge_rule=edge_rule,
+                    wrap_lon=wrap,
+                    overlap=overlap,
+                    use_cf=use_cf,
+                    unstructured=unstructured,
+                    drop=drop,
+                )
 
             grid = extract_grid_coords(
                 data if (lon is None and lat is None) else lon,
                 lat,
                 use_cf=use_cf,
+                unstructured=unstructured,
             )
             validate_bounds_and_crs(grid.lon, grid.lat, self.bounds_global, wrap, self._crs)
+            da_ordered, lead_dims = _order_xarray_for_grid(data, grid)
 
-            if grid.kind == "rectilinear":
-                lat_dim, lon_dim = grid.dims
-                lead_dims = [d for d in data.dims if d not in (lat_dim, lon_dim)]
-                if tuple(data.dims[-2:]) != (lat_dim, lon_dim):
-                    da_ordered = data.transpose(*lead_dims, lat_dim, lon_dim)
-                else:
-                    da_ordered = data
-            elif grid.kind == "unstructured":
-                cell_dim = grid.dims[0]
-                lead_dims = [d for d in data.dims if d != cell_dim]
-                if data.dims[-1] != cell_dim:
-                    da_ordered = data.transpose(*lead_dims, cell_dim)
-                else:
-                    da_ordered = data
-            else:
-                raise NotImplementedError("Fused reduction on 2D curvilinear grids is not yet supported")
+            if is_dask_collection(da_ordered):
+                if drop:
+                    raise ValueError(
+                        "drop=True is not supported for lazy Dask reductions because active non-NaN "
+                        "regions depend on deferred data values; pass drop=False or call .compute() first."
+                    )
+                w_norm, cos_lat, eff_frac, eff_area_mode = _normalize_weights_for_grid(
+                    weights, grid, fractional, area_mode
+                )
+                return dask_reduce(
+                    self._prepared,
+                    da_ordered,
+                    grid,
+                    kind=kind,
+                    weights=w_norm,
+                    cos_lat=cos_lat,
+                    fractional=eff_frac,
+                    area_mode=eff_area_mode,
+                    edge_rule=edge_rule,
+                    wrap_lon=wrap,
+                    use_overlap_resolution=use_ov_res,
+                    parallel=parallel,
+                    region_coords={
+                        "region": ("region", np.asarray(self._numbers, dtype=np.int64)),
+                        "abbrevs": ("region", np.asarray(self._abbrevs)),
+                        "names": ("region", np.asarray(self._names)),
+                    },
+                )
 
-            arr_raw = da_ordered.data
-            if hasattr(arr_raw, "compute"):
-                arr_raw = arr_raw.compute()
-            arr_np = np.asarray(arr_raw)
+            arr_np = np.asarray(da_ordered.data)
         else:
             if lon is None or lat is None:
                 raise TypeError("lon and lat are required when reducing a NumPy array")
-            grid = extract_grid_coords(lon, lat, use_cf=use_cf)
+            grid = extract_grid_coords(lon, lat, use_cf=use_cf, unstructured=unstructured)
             validate_bounds_and_crs(grid.lon, grid.lat, self.bounds_global, wrap, self._crs)
             arr_np = np.asarray(data)
-            lead_dims = []
+            da_ordered = None
+            lead_dims = ()
 
         if arr_np.dtype not in (np.float32, np.float64):
             arr_np = arr_np.astype(np.float64, copy=False)
 
-        # Resolve weights shortcut ("cos_lat" / "area") or user-supplied array
+        w_norm, cos_lat, eff_frac, eff_area_mode = _normalize_weights_for_grid(
+            weights, grid, fractional, area_mode
+        )
         w_arr: NDArray[Any] | None = None
-        if isinstance(weights, str):
-            w_key = weights.lower()
-            if w_key == "cos_lat":
-                w_arr = np.cos(np.deg2rad(grid.lat))
-            elif w_key == "area":
-                w_arr = np.cos(np.deg2rad(grid.lat))
-                fractional = True
-                area_mode = "spherical"
-            else:
-                raise ValueError(
-                    f"Unknown weights preset {weights!r}; expected 'cos_lat', 'area', array, or None"
-                )
-        elif weights is not None:
-            w_raw = getattr(weights, "data", weights)
+        if w_norm is not None:
+            w_raw = getattr(w_norm, "data", w_norm)
             if hasattr(w_raw, "compute"):
                 w_raw = w_raw.compute()
             w_arr = np.asarray(w_raw)
 
-        if grid.kind == "rectilinear":
+        if cos_lat:
+            plan = self._compile_reducer_from_grid(
+                grid,
+                weights=weights,
+                fractional=eff_frac,
+                area_mode=eff_area_mode,
+                edge_rule=edge_rule,
+                wrap_lon=wrap,
+                overlap=overlap,
+            )
+            out = plan._rs_plan.reduce(arr_np, kind=kind, parallel=parallel)
+        elif grid.kind == "rectilinear":
             out = self._prepared.reduce_rectilinear(
                 arr_np,
                 grid.lon,
                 grid.lat,
                 weights=w_arr,
                 kind=kind,
-                fractional=fractional,
-                area_mode=area_mode,
+                fractional=eff_frac,
+                area_mode=eff_area_mode,
                 edge_rule=edge_rule,
                 wrap_lon=wrap,
                 use_overlap_resolution=use_ov_res,
                 parallel=parallel,
             )
-        elif grid.kind == "unstructured":
-            out = self._prepared.reduce_unstructured(
+        elif grid.kind == "curvilinear":
+            if eff_frac:
+                raise NotImplementedError(
+                    "Analytical fractional reduction is currently supported on 1D rectilinear grids"
+                )
+            out = self._prepared.reduce_curvilinear(
                 arr_np,
                 grid.lon,
                 grid.lat,
                 weights=w_arr,
                 kind=kind,
-                area_mode=area_mode,
+                area_mode=eff_area_mode,
                 edge_rule=edge_rule,
                 wrap_lon=wrap,
                 use_overlap_resolution=use_ov_res,
                 parallel=parallel,
             )
         else:
-            raise NotImplementedError("Fused reduction on 2D curvilinear grids is not yet supported")
-
-        keep_indices = list(range(len(self)))
-        if drop:
-            if kind == "count":
-                keep_mask = np.any(out > 0, axis=tuple(range(out.ndim - 1)))
-            else:
-                keep_mask = np.any(np.isfinite(out), axis=tuple(range(out.ndim - 1)))
-            keep_indices = [i for i, k in enumerate(keep_mask) if k]
-            out = out[..., keep_indices]
-
-        if is_xr:
-            xr = _try_import_xarray()
-            lead_coords = {
-                cname: cval
-                for cname, cval in da_ordered.coords.items()
-                if all(d in lead_dims for d in cval.dims)
-            }
-            lead_coords["region"] = ("region", np.asarray([self._numbers[i] for i in keep_indices], dtype=np.int64))
-            lead_coords["abbrevs"] = ("region", np.asarray([self._abbrevs[i] for i in keep_indices]))
-            lead_coords["names"] = ("region", np.asarray([self._names[i] for i in keep_indices]))
-            return xr.DataArray(
-                out,
-                dims=(*lead_dims, "region"),
-                coords=lead_coords,
-                name=getattr(data, "name", None),
-                attrs=dict(getattr(data, "attrs", {})),
+            if eff_frac:
+                raise NotImplementedError(
+                    "Analytical fractional reduction is currently supported on 1D rectilinear grids"
+                )
+            out = self._prepared.reduce_unstructured(
+                arr_np,
+                grid.lon,
+                grid.lat,
+                weights=w_arr,
+                kind=kind,
+                area_mode=eff_area_mode,
+                edge_rule=edge_rule,
+                wrap_lon=wrap,
+                use_overlap_resolution=use_ov_res,
+                parallel=parallel,
             )
-        return out
+
+        return _finalize_drop_and_wrap(
+            self,
+            out,
+            kind=kind,
+            drop=drop,
+            is_xr=is_xr,
+            da_ordered=da_ordered,
+            lead_dims=lead_dims,
+            orig_data=data,
+        )
 
     def regional_mean(
         self,
@@ -1422,6 +2013,7 @@ class Regions:
         wrap_lon: bool | None = True,
         overlap: bool | None = None,
         use_cf: bool | None = None,
+        unstructured: bool = False,
         drop: bool = False,
     ) -> Any:
         """Compute fused NaN-safe weighted regional mean without materializing ``.where()`` copies."""
@@ -1437,6 +2029,7 @@ class Regions:
             wrap_lon=wrap_lon,
             overlap=overlap,
             use_cf=use_cf,
+            unstructured=unstructured,
             drop=drop,
         )
 
@@ -1453,6 +2046,7 @@ class Regions:
         wrap_lon: bool | None = True,
         overlap: bool | None = None,
         use_cf: bool | None = None,
+        unstructured: bool = False,
         drop: bool = False,
     ) -> Any:
         """Compute fused NaN-safe weighted regional sum without materializing ``.where()`` copies."""
@@ -1468,6 +2062,7 @@ class Regions:
             wrap_lon=wrap_lon,
             overlap=overlap,
             use_cf=use_cf,
+            unstructured=unstructured,
             drop=drop,
         )
 
@@ -1481,6 +2076,7 @@ class Regions:
         wrap_lon: bool | None = True,
         overlap: bool | None = None,
         use_cf: bool | None = None,
+        unstructured: bool = False,
         drop: bool = False,
     ) -> Any:
         """Count valid (non-NaN) grid cells per region without materializing ``.where()`` copies."""
@@ -1495,6 +2091,7 @@ class Regions:
             wrap_lon=wrap_lon,
             overlap=overlap,
             use_cf=use_cf,
+            unstructured=unstructured,
             drop=drop,
         )
 

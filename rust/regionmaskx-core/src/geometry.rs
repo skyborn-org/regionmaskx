@@ -260,6 +260,12 @@ pub fn ring_crosses_antimeridian(lons: &[f64]) -> bool {
 /// Unwraps a ring's longitudes continuously so antimeridian seam jumps (`270° < |dlon| < 360°`)
 /// become smooth steps in unwrapped `(lon, lat)` space without distorting wide prime-meridian boxes.
 pub fn unwrap_ring_lons(lons: &[f64]) -> Vec<f64> {
+    unwrap_ring_lons_with_pole(lons, true)
+}
+
+/// Unwraps a ring's longitudes continuously. When `preserve_full_circle` is `false` (non-polar
+/// rings), exact `±360°` seam jumps (`+180° <-> -180°`) collapse to `0°` via `wrap_delta_lon_180`.
+pub fn unwrap_ring_lons_with_pole(lons: &[f64], preserve_full_circle: bool) -> Vec<f64> {
     if lons.is_empty() {
         return Vec::new();
     }
@@ -269,7 +275,7 @@ pub fn unwrap_ring_lons(lons: &[f64]) -> Vec<f64> {
     let mut prev_unwrapped = lons[0];
     for &raw in &lons[1..] {
         let diff = raw - prev_raw;
-        let step = if (diff.abs() - 360.0).abs() < 1e-6 {
+        let step = if preserve_full_circle && (diff.abs() - 360.0).abs() < 1e-6 {
             diff
         } else if diff.abs() > 270.0 {
             wrap_delta_lon_180(diff)

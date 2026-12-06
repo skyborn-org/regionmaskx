@@ -292,6 +292,17 @@ impl PreparedRegions {
         scanline::mask_rectilinear_3d_bool_into(self, lon, lat, opts, out)
     }
 
+    /// Computes a packed 3D `(active_region, lat, lon)` boolean (`0`/`1` `u8`) mask (`drop=True` fast-path),
+    /// returning `(active_region_indices, packed_planes)` without allocating dense planes for empty regions.
+    pub fn mask_rectilinear_3d_bool_active(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        opts: MaskOptions,
+    ) -> Result<(Vec<usize>, Vec<u8>), CoreError> {
+        scanline::mask_rectilinear_3d_bool_active(self, lon, lat, opts)
+    }
+
     /// Computes an analytical 3D `(region, lat, lon)` fractional overlap mask (`f32`).
     pub fn mask_rectilinear_3d_frac(
         &self,
@@ -311,6 +322,17 @@ impl PreparedRegions {
         out: &mut [f32],
     ) -> Result<(), CoreError> {
         fractional::mask_rectilinear_3d_frac_into(self, lon, lat, opts, out)
+    }
+
+    /// Computes a packed 3D `(active_region, lat, lon)` fractional overlap mask (`drop=True` fast-path),
+    /// returning `(active_region_indices, packed_planes)` without allocating dense planes for empty regions.
+    pub fn mask_rectilinear_3d_frac_active(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        opts: MaskOptions,
+    ) -> Result<(Vec<usize>, Vec<f32>), CoreError> {
+        fractional::mask_rectilinear_3d_frac_active(self, lon, lat, opts)
     }
 
     /// Computes a CSR sparse 3D `(region, lat, lon)` mask.
@@ -339,6 +361,31 @@ impl PreparedRegions {
         unstructured::mask_curvilinear_i32(self, lon, lat, shape, opts)
     }
 
+    /// Computes a dense 3D `(region, nlat, nlon)` boolean (`0`/`1` `u8`) mask over 2D curvilinear coordinates,
+    /// preserving all overlapping regions.
+    pub fn mask_curvilinear_3d_bool(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        shape: (usize, usize),
+        opts: MaskOptions,
+    ) -> Result<Vec<u8>, CoreError> {
+        unstructured::mask_curvilinear_3d_bool(self, lon, lat, shape, opts)
+    }
+
+    /// Computes a dense 3D `(region, nlat, nlon)` boolean (`0`/`1` `u8`) mask over 2D curvilinear coordinates
+    /// directly into caller-allocated `out`, preserving all overlapping regions.
+    pub fn mask_curvilinear_3d_bool_into(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        shape: (usize, usize),
+        opts: MaskOptions,
+        out: &mut [u8],
+    ) -> Result<(), CoreError> {
+        unstructured::mask_curvilinear_3d_bool_into(self, lon, lat, shape, opts, out)
+    }
+
     /// Computes a 1D `i32` region-index mask over unstructured `(ncells,)` coordinates.
     pub fn mask_unstructured_i32(
         &self,
@@ -347,6 +394,29 @@ impl PreparedRegions {
         opts: MaskOptions,
     ) -> Result<Vec<i32>, CoreError> {
         unstructured::mask_unstructured_i32(self, lon, lat, opts)
+    }
+
+    /// Computes a dense 2D `(region, ncells)` boolean (`0`/`1` `u8`) mask over 1D unstructured coordinates,
+    /// preserving all overlapping regions.
+    pub fn mask_unstructured_3d_bool(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        opts: MaskOptions,
+    ) -> Result<Vec<u8>, CoreError> {
+        unstructured::mask_unstructured_3d_bool(self, lon, lat, opts)
+    }
+
+    /// Computes a dense 2D `(region, ncells)` boolean (`0`/`1` `u8`) mask over 1D unstructured coordinates
+    /// directly into caller-allocated `out`, preserving all overlapping regions.
+    pub fn mask_unstructured_3d_bool_into(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        opts: MaskOptions,
+        out: &mut [u8],
+    ) -> Result<(), CoreError> {
+        unstructured::mask_unstructured_3d_bool_into(self, lon, lat, opts, out)
     }
 
     /// Executes a fused regional weighted reduction directly from raw `(leading, lat, lon)` data.

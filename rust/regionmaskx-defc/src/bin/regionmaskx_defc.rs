@@ -7,7 +7,8 @@ use std::process;
 
 use regionmaskx_defc::{
     compile_geojson_file, compile_giorgi, compile_prudence, compile_shapefile, compile_srex,
-    DatasetHeader, EncodedDataset, EncodedRegistryBundle, IngestOptions, DEFAULT_QUANT_SCALE,
+    DatasetHeader, EncodedDataset, EncodedRegistryBundle, EncodedRegistryToc, IngestOptions,
+    DEFAULT_QUANT_SCALE, FORMAT_VERSION_V2, MAGIC,
 };
 use serde::Deserialize;
 
@@ -15,6 +16,8 @@ use serde::Deserialize;
 struct BundleManifest {
     #[serde(default = "default_zstd_level")]
     zstd_level: i32,
+    #[serde(default = "default_format_version")]
+    format_version: u16,
     #[serde(default)]
     max_bytes: Option<usize>,
     datasets: Vec<ManifestDatasetEntry>,
@@ -22,6 +25,10 @@ struct BundleManifest {
 
 fn default_zstd_level() -> i32 {
     19
+}
+
+fn default_format_version() -> u16 {
+    FORMAT_VERSION_V2
 }
 
 #[derive(Debug, Deserialize)]
@@ -156,7 +163,18 @@ fn write_atomic(out_path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_emit_placeholder(out_path: &Path) {
+fn parse_format_version(raw: &str) -> u16 {
+    let ver = raw
+        .parse::<u16>()
+        .expect("invalid --format-version (expected 1 or 2)");
+    if ver != 1 && ver != 2 {
+        eprintln!("Unsupported --format-version {ver}; expected 1 or 2");
+        process::exit(2);
+    }
+    ver
+}
+
+fn cmd_emit_placeholder(out_path: &Path, format_version: u16) {
     let header = DatasetHeader::new(
         "builtin.placeholder",
         "0.0.0",
@@ -172,7 +190,7 @@ fn cmd_emit_placeholder(out_path: &Path) {
         }],
     };
     let bytes = bundle
-        .to_zstd(19)
+        .to_zstd_with_version(19, format_version)
         .expect("failed to encode placeholder RMXR bundle");
     write_atomic(out_path, &bytes).expect("failed to write placeholder RMXR file");
 }
@@ -180,24 +198,38 @@ fn cmd_emit_placeholder(out_path: &Path) {
 fn cmd_inspect(in_path: &Path) {
     let raw = fs::read(in_path).expect("failed to read RMXR file");
     let file_hash = blake3::hash(&raw);
+    let toc = if raw.starts_with(&MAGIC) {
+        Some(EncodedRegistryToc::from_bytes(&raw).expect("invalid RMXR TOC"))
+    } else {
+        None
+    };
     let bundle = EncodedRegistryBundle::from_zstd(&raw).expect("invalid RMXR bundle");
     let total_regions: usize = bundle.datasets.iter().map(|d| d.regions.len()).sum();
+    let version = toc.as_ref().map_or(1, |t| t.version);
     println!(
-        "file={} bytes={} blake3={} datasets={} total_regions={}",
+        "file={} version={} bytes={} blake3={} datasets={} total_regions={}",
         in_path.display(),
+        version,
         raw.len(),
         file_hash.to_hex(),
         bundle.datasets.len(),
         total_regions
     );
-    for ds in &bundle.datasets {
+    for (idx, ds) in bundle.datasets.iter().enumerate() {
         let digest_hex = blake3::Hash::from_bytes(ds.header.blake3_digest).to_hex();
         let total_verts = ds.total_vertices();
         let antimeridian_parts = ds.parts.iter().filter(|p| p.has_antimeridian()).count();
         let pole_n = ds.parts.iter().filter(|p| p.has_pole_north()).count();
         let pole_s = ds.parts.iter().filter(|p| p.has_pole_south()).count();
+        let extra = match toc.as_ref().and_then(|t| t.entries.get(idx)) {
+            Some(entry) if entry.alias_target.is_some() => {
+                format!(", alias={}", entry.alias_target.as_deref().unwrap_or(""))
+            }
+            Some(entry) => format!(", frame_bytes={}", entry.frame_len),
+            None => String::new(),
+        };
         println!(
-            "  {} (upstream={}, crs={}, regions={}, parts={}, rings={}, vertices={}, anti={}, poleN={}, poleS={}, blake3={})",
+            "  {} (upstream={}, crs={}, regions={}, parts={}, rings={}, vertices={}, anti={}, poleN={}, poleS={}{}, blake3={})",
             ds.header.dataset_id,
             ds.header.upstream_version,
             ds.header.crs,
@@ -208,6 +240,7 @@ fn cmd_inspect(in_path: &Path) {
             antimeridian_parts,
             pole_n,
             pole_s,
+            extra,
             &digest_hex.as_str()[..16]
         );
     }
@@ -215,14 +248,21 @@ fn cmd_inspect(in_path: &Path) {
 
 fn cmd_verify(in_path: &Path) {
     let raw = fs::read(in_path).expect("failed to read RMXR file");
+    let version = if raw.starts_with(&MAGIC) {
+        let toc = EncodedRegistryToc::from_bytes(&raw).expect("RMXR TOC verification failed");
+        toc.version
+    } else {
+        1
+    };
     let bundle = EncodedRegistryBundle::from_zstd(&raw).expect("RMXR verification failed");
     for ds in &bundle.datasets {
         ds.validate()
             .unwrap_or_else(|e| panic!("dataset `{}` validation failed: {e}", ds.header.dataset_id));
     }
     println!(
-        "VERIFIED OK: {} ({} bytes, {} datasets)",
+        "VERIFIED OK: {} (version={}, {} bytes, {} datasets)",
         in_path.display(),
+        version,
         raw.len(),
         bundle.datasets.len()
     );
@@ -233,6 +273,7 @@ fn cmd_compile_manifest(
     out_path: &Path,
     cli_max_bytes: Option<usize>,
     cli_level: Option<i32>,
+    cli_format_version: Option<u16>,
 ) {
     let text = fs::read_to_string(manifest_path).expect("failed to read manifest JSON");
     let manifest: BundleManifest =
@@ -268,8 +309,9 @@ fn cmd_compile_manifest(
 
     let bundle = EncodedRegistryBundle { datasets };
     let level = cli_level.unwrap_or(manifest.zstd_level);
+    let format_version = cli_format_version.unwrap_or(manifest.format_version);
     let bytes = bundle
-        .to_zstd(level)
+        .to_zstd_with_version(level, format_version)
         .expect("failed to compress RMXR bundle");
 
     let max_bytes = cli_max_bytes.or(manifest.max_bytes);
@@ -287,8 +329,44 @@ fn cmd_compile_manifest(
     write_atomic(out_path, &bytes).expect("failed to write compiled RMXR bundle");
     let decoded = EncodedRegistryBundle::from_zstd(&bytes).expect("roundtrip verify failed");
     println!(
-        "COMPILED OK: {} ({} bytes, {} datasets, {} regions)",
+        "COMPILED OK: {} (version={}, {} bytes, {} datasets, {} regions)",
         out_path.display(),
+        format_version,
+        bytes.len(),
+        decoded.datasets.len(),
+        decoded.datasets.iter().map(|d| d.regions.len()).sum::<usize>()
+    );
+}
+
+fn cmd_repack(
+    in_path: &Path,
+    out_path: &Path,
+    level: i32,
+    format_version: u16,
+    max_bytes: Option<usize>,
+) {
+    let raw = fs::read(in_path).expect("failed to read input RMXR file");
+    let bundle = EncodedRegistryBundle::from_zstd(&raw).expect("failed to decode input RMXR");
+    let bytes = bundle
+        .to_zstd_with_version(level, format_version)
+        .expect("failed to encode output RMXR");
+    if let Some(limit) = max_bytes {
+        if bytes.len() > limit {
+            eprintln!(
+                "ERROR: repacked RMXR bundle size {} bytes exceeds limit {} bytes",
+                bytes.len(),
+                limit
+            );
+            process::exit(1);
+        }
+    }
+    write_atomic(out_path, &bytes).expect("failed to write repacked RMXR bundle");
+    let decoded = EncodedRegistryBundle::from_zstd(&bytes).expect("roundtrip verify failed");
+    println!(
+        "REPACKED OK: {} -> {} (version={}, {} bytes, {} datasets, {} regions)",
+        in_path.display(),
+        out_path.display(),
+        format_version,
         bytes.len(),
         decoded.datasets.len(),
         decoded.datasets.iter().map(|d| d.regions.len()).sum::<usize>()
@@ -300,6 +378,7 @@ fn cmd_compile_file(args: &[String]) {
     let mut out_path: Option<PathBuf> = None;
     let mut opts = IngestOptions::default();
     let mut level = 19i32;
+    let mut format_version = FORMAT_VERSION_V2;
 
     let mut i = 3;
     while i < args.len() {
@@ -340,6 +419,10 @@ fn cmd_compile_file(args: &[String]) {
                 level = args[i + 1].parse::<i32>().expect("invalid --level");
                 i += 2;
             }
+            "--format-version" if i + 1 < args.len() => {
+                format_version = parse_format_version(&args[i + 1]);
+                i += 2;
+            }
             other => {
                 eprintln!("Unknown argument: {other}");
                 process::exit(2);
@@ -359,12 +442,15 @@ fn cmd_compile_file(args: &[String]) {
         other => panic!("unsupported input extension `.{other}`"),
     };
     let bundle = EncodedRegistryBundle { datasets: vec![ds] };
-    let bytes = bundle.to_zstd(level).expect("zstd compression failed");
+    let bytes = bundle
+        .to_zstd_with_version(level, format_version)
+        .expect("zstd compression failed");
     write_atomic(&out_path, &bytes).expect("failed to write output pack");
     println!(
-        "COMPILED FILE OK: {} -> {} ({} bytes)",
+        "COMPILED FILE OK: {} -> {} (version={}, {} bytes)",
         input.display(),
         out_path.display(),
+        format_version,
         bytes.len()
     );
 }
@@ -372,7 +458,21 @@ fn cmd_compile_file(args: &[String]) {
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() >= 3 && args[1] == "--emit-placeholder" {
-        cmd_emit_placeholder(Path::new(&args[2]));
+        let mut format_version = FORMAT_VERSION_V2;
+        let mut i = 3;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--format-version" if i + 1 < args.len() => {
+                    format_version = parse_format_version(&args[i + 1]);
+                    i += 2;
+                }
+                other => {
+                    eprintln!("Unknown argument: {other}");
+                    process::exit(2);
+                }
+            }
+        }
+        cmd_emit_placeholder(Path::new(&args[2]), format_version);
         return;
     }
     if args.len() >= 3 && args[1] == "--inspect" {
@@ -383,11 +483,47 @@ fn main() {
         cmd_verify(Path::new(&args[2]));
         return;
     }
+    if args.len() >= 3 && args[1] == "--repack" {
+        let in_path = PathBuf::from(&args[2]);
+        let mut out_path: Option<PathBuf> = None;
+        let mut max_bytes: Option<usize> = None;
+        let mut level = 19i32;
+        let mut format_version = FORMAT_VERSION_V2;
+        let mut i = 3;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--out" if i + 1 < args.len() => {
+                    out_path = Some(PathBuf::from(&args[i + 1]));
+                    i += 2;
+                }
+                "--max-bytes" if i + 1 < args.len() => {
+                    max_bytes = Some(args[i + 1].parse::<usize>().expect("invalid --max-bytes"));
+                    i += 2;
+                }
+                "--level" if i + 1 < args.len() => {
+                    level = args[i + 1].parse::<i32>().expect("invalid --level");
+                    i += 2;
+                }
+                "--format-version" if i + 1 < args.len() => {
+                    format_version = parse_format_version(&args[i + 1]);
+                    i += 2;
+                }
+                other => {
+                    eprintln!("Unknown argument: {other}");
+                    process::exit(2);
+                }
+            }
+        }
+        let out_path = out_path.expect("--out <out.rmx.zst> is required");
+        cmd_repack(&in_path, &out_path, level, format_version, max_bytes);
+        return;
+    }
     if args.len() >= 3 && args[1] == "--compile-manifest" {
         let manifest_path = PathBuf::from(&args[2]);
         let mut out_path: Option<PathBuf> = None;
         let mut max_bytes: Option<usize> = None;
         let mut level: Option<i32> = None;
+        let mut format_version: Option<u16> = None;
         let mut i = 3;
         while i < args.len() {
             match args[i].as_str() {
@@ -403,6 +539,10 @@ fn main() {
                     level = Some(args[i + 1].parse::<i32>().expect("invalid --level"));
                     i += 2;
                 }
+                "--format-version" if i + 1 < args.len() => {
+                    format_version = Some(parse_format_version(&args[i + 1]));
+                    i += 2;
+                }
                 other => {
                     eprintln!("Unknown argument: {other}");
                     process::exit(2);
@@ -410,7 +550,7 @@ fn main() {
             }
         }
         let out_path = out_path.expect("--out <out.rmx.zst> is required");
-        cmd_compile_manifest(&manifest_path, &out_path, max_bytes, level);
+        cmd_compile_manifest(&manifest_path, &out_path, max_bytes, level, format_version);
         return;
     }
     if args.len() >= 3 && args[1] == "--compile-file" {
@@ -419,7 +559,7 @@ fn main() {
     }
 
     eprintln!(
-        "regionmaskx-defc v{}\nUsage:\n  regionmaskx-defc --emit-placeholder <out.rmx.zst>\n  regionmaskx-defc --inspect <in.rmx.zst>\n  regionmaskx-defc --verify <in.rmx.zst>\n  regionmaskx-defc --compile-manifest <manifest.json> --out <out.rmx.zst> [--max-bytes N] [--level 19]\n  regionmaskx-defc --compile-file <in.shp|in.geojson> --out <out.rmx.zst> --id <dataset_id> [...]",
+        "regionmaskx-defc v{}\nUsage:\n  regionmaskx-defc --emit-placeholder <out.rmx.zst> [--format-version 1|2]\n  regionmaskx-defc --inspect <in.rmx.zst>\n  regionmaskx-defc --verify <in.rmx.zst>\n  regionmaskx-defc --repack <in.rmx.zst> --out <out.rmx.zst> [--max-bytes N] [--level 19] [--format-version 1|2]\n  regionmaskx-defc --compile-manifest <manifest.json> --out <out.rmx.zst> [--max-bytes N] [--level 19] [--format-version 1|2]\n  regionmaskx-defc --compile-file <in.shp|in.geojson> --out <out.rmx.zst> --id <dataset_id> [--format-version 1|2] [...]",
         env!("CARGO_PKG_VERSION")
     );
     process::exit(2);

@@ -1,8 +1,8 @@
 use regionmaskx_defc::{
     compile_dataset, compile_geojson_str, compile_giorgi, compile_prudence, compile_srex,
-    compile_wkb_records, EncodedRegistryBundle, FormatError, IngestOptions, RawPolygonPart,
-    RawRegion, RawRing, WkbRegionInput, DEFAULT_QUANT_SCALE, PART_FLAG_ANTIMERIDIAN,
-    PART_FLAG_POLE_NORTH, PART_FLAG_POLE_SOUTH,
+    compile_wkb_records, EncodedRegistryBundle, EncodedRegistryToc, FormatError, IngestOptions,
+    RawPolygonPart, RawRegion, RawRing, WkbRegionInput, DEFAULT_QUANT_SCALE, FORMAT_VERSION_V2,
+    MAGIC, PART_FLAG_ANTIMERIDIAN, PART_FLAG_POLE_NORTH, PART_FLAG_POLE_SOUTH,
 };
 
 fn build_wkb_polygon_le(rings: &[&[(f64, f64)]]) -> Vec<u8> {
@@ -191,4 +191,62 @@ fn geojson_and_wkb_ingest_roundtrip() {
     assert_eq!(xs.len(), 5);
     assert!((xs[0] - 100.0).abs() < 1e-6);
     assert!((ys[2] - 40.0).abs() < 1e-6);
+}
+
+#[test]
+fn v2_toc_only_parsing_alias_dedup_and_v1_compat() {
+    let g = compile_giorgi(DEFAULT_QUANT_SCALE).unwrap();
+    let s = compile_srex(DEFAULT_QUANT_SCALE).unwrap();
+    let p = compile_prudence(DEFAULT_QUANT_SCALE).unwrap();
+    let mut g_alias = g.clone();
+    g_alias.header.dataset_id = "giorgi.copy".to_string();
+    g_alias.header.upstream_version = "2000-copy".to_string();
+
+    let bundle = EncodedRegistryBundle {
+        datasets: vec![g.clone(), s.clone(), p, g_alias],
+    };
+
+    // v2 default via to_zstd / to_v2_bytes
+    let v2 = bundle.to_zstd(19).unwrap();
+    assert!(v2.starts_with(&MAGIC));
+    assert_eq!(u16::from_le_bytes([v2[4], v2[5]]), FORMAT_VERSION_V2);
+
+    let toc = EncodedRegistryToc::from_bytes(&v2).unwrap();
+    assert_eq!(toc.version, FORMAT_VERSION_V2);
+    assert_eq!(toc.entries.len(), 4);
+    assert_eq!(toc.entries[0].alias_target, None);
+    assert_eq!(toc.entries[3].alias_target.as_deref(), Some("giorgi"));
+    assert_eq!(toc.entries[3].frame_len, 0);
+
+    // Single-dataset decode via TOC
+    let decoded_s = toc.decode_dataset(&v2, "srex").unwrap().unwrap();
+    assert_eq!(decoded_s.regions, s.regions);
+    assert_eq!(decoded_s.parts, s.parts);
+    assert_eq!(decoded_s.rings, s.rings);
+
+    let decoded_alias = toc.decode_dataset(&v2, "giorgi.copy").unwrap().unwrap();
+    assert_eq!(decoded_alias.header.dataset_id, "giorgi.copy");
+    assert_eq!(decoded_alias.header.upstream_version, "2000-copy");
+    assert_eq!(decoded_alias.regions, g.regions);
+
+    // Backward-compatible v1 zstd roundtrip
+    let v1 = bundle.to_v1_zstd(19).unwrap();
+    assert!(!v1.starts_with(&MAGIC));
+    let dec_v1 = EncodedRegistryBundle::from_zstd(&v1).unwrap();
+    let dec_v2 = EncodedRegistryBundle::from_zstd(&v2).unwrap();
+    assert_eq!(dec_v1.datasets.len(), dec_v2.datasets.len());
+    for (a, b) in dec_v1.datasets.iter().zip(dec_v2.datasets.iter()) {
+        assert_eq!(a.header.dataset_id, b.header.dataset_id);
+        assert_eq!(a.header.blake3_digest, b.header.blake3_digest);
+        assert_eq!(a.regions, b.regions);
+    }
+
+    // Corruption inside a v2 frame is caught on decode
+    let mut corrupted = v2.clone();
+    let target = &toc.entries[1];
+    let mid = (target.frame_offset + target.frame_len / 2) as usize;
+    corrupted[mid] ^= 0xff;
+    assert!(toc.decode_dataset(&corrupted, "srex").is_err());
+    // Other independent datasets in the same v2 file still decode cleanly!
+    assert!(toc.decode_dataset(&corrupted, "giorgi").is_ok());
 }

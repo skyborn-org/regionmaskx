@@ -275,3 +275,98 @@ fn global_registry_loads_all_tier1_datasets_cleanly() {
     assert!(reg.get_dataset("natural_earth.countries_110").is_some());
     assert!(reg.get_dataset("natural_earth_v5_0_0.land_110").is_some());
 }
+
+#[test]
+fn lazy_v2_toc_init_and_cold_single_dataset_decode_latency() {
+    let embedded: &'static [u8] = include_bytes!("../assets/builtin-regions.rmx.zst");
+
+    // 1. Zero-copy TOC-only init must decompress zero dataset frames.
+    let t_init = std::time::Instant::now();
+    let reg = RegionRegistry::from_static_bytes(embedded).unwrap();
+    let init_ms = t_init.elapsed().as_secs_f64() * 1000.0;
+
+    let info = reg.info();
+    assert_eq!(info.dataset_count, 13);
+    assert_eq!(info.total_regions, 940);
+    for ds_id in reg.dataset_ids() {
+        assert!(
+            !reg.is_dataset_loaded(ds_id),
+            "dataset `{ds_id}` should NOT be decompressed during TOC init"
+        );
+    }
+
+    // 2. Cold single-dataset load: countries_110
+    let t_c110 = std::time::Instant::now();
+    let c110 = reg
+        .load_dataset("natural_earth_v5_1_2.countries_110")
+        .unwrap();
+    let c110_ms = t_c110.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(c110.0.regions.len(), 177);
+    assert!(reg.is_dataset_loaded("natural_earth_v5_1_2.countries_110"));
+
+    // Other datasets must still remain completely unloaded!
+    for ds_id in reg.dataset_ids() {
+        if ds_id != "natural_earth_v5_1_2.countries_110" {
+            assert!(
+                !reg.is_dataset_loaded(ds_id),
+                "dataset `{ds_id}` should still be unloaded after loading only countries_110"
+            );
+        }
+    }
+
+    // 3. Cold single-dataset load: ar6.all
+    let t_ar6 = std::time::Instant::now();
+    let ar6 = reg.load_dataset("ar6.all").unwrap();
+    let ar6_ms = t_ar6.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(ar6.0.regions.len(), 58);
+    assert!(reg.is_dataset_loaded("ar6.all"));
+    assert!(!reg.is_dataset_loaded("natural_earth_v5_1_2.countries_50"));
+    assert!(!reg.is_dataset_loaded("natural_earth_v5_1_2.land_50"));
+
+    // 4. TOC alias entry preserves its own upstream_version ("5.0.0")
+    let v500 = reg
+        .load_dataset("natural_earth_v5_0_0.countries_110")
+        .unwrap();
+    assert_eq!(v500.0.header.dataset_id, "natural_earth_v5_0_0.countries_110");
+    assert_eq!(v500.0.header.upstream_version, "5.0.0");
+    assert_eq!(v500.0.regions.len(), 177);
+
+    eprintln!(
+        "RMXR v2 lazy init={init_ms:.3} ms | cold countries_110={c110_ms:.3} ms | cold ar6.all={ar6_ms:.3} ms"
+    );
+
+    // Take minimum across 3 fresh cold instances to avoid parallel-test allocator/page-fault noise.
+    let mut best_init_ms = init_ms;
+    let mut best_c110_ms = c110_ms;
+    let mut best_ar6_ms = ar6_ms;
+    for _ in 0..2 {
+        let t0 = std::time::Instant::now();
+        let fresh = RegionRegistry::from_static_bytes(embedded).unwrap();
+        best_init_ms = best_init_ms.min(t0.elapsed().as_secs_f64() * 1000.0);
+
+        let t1 = std::time::Instant::now();
+        let _ = fresh
+            .load_dataset("natural_earth_v5_1_2.countries_110")
+            .unwrap();
+        best_c110_ms = best_c110_ms.min(t1.elapsed().as_secs_f64() * 1000.0);
+
+        let t2 = std::time::Instant::now();
+        let _ = fresh.load_dataset("ar6.all").unwrap();
+        best_ar6_ms = best_ar6_ms.min(t2.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    let max_init_ms = if cfg!(debug_assertions) { 5.0 } else { 1.5 };
+    let max_decode_ms = if cfg!(debug_assertions) { 15.0 } else { 1.5 };
+    assert!(
+        best_init_ms < max_init_ms,
+        "TOC init took {best_init_ms:.3} ms (expected < {max_init_ms} ms)"
+    );
+    assert!(
+        best_c110_ms < max_decode_ms,
+        "cold countries_110 decode took {best_c110_ms:.3} ms (expected < {max_decode_ms} ms)"
+    );
+    assert!(
+        best_ar6_ms < max_decode_ms,
+        "cold ar6.all decode took {best_ar6_ms:.3} ms (expected < {max_decode_ms} ms)"
+    );
+}

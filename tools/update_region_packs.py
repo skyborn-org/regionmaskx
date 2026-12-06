@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-proxy upstream sync & offline RMXR v1 pack compiler for regionmaskx.
+"""Zero-proxy upstream sync & offline RMXR v2 (or v1) pack compiler for regionmaskx.
 
 Fetches official IPCC AR6 WGI v4 and Natural Earth (v5.1.2 / v5.0.0) vectors
 over direct HTTP (no proxies), compiles `builtin-regions.rmx.zst` via
@@ -195,6 +195,7 @@ def build_tier1_manifest(
     zstd_level: int,
     max_bytes: int,
     include_v500: bool,
+    format_version: int = 2,
 ) -> dict:
     datasets = [
         {"kind": "giorgi"},
@@ -311,6 +312,7 @@ def build_tier1_manifest(
 
     return {
         "zstd_level": zstd_level,
+        "format_version": format_version,
         "max_bytes": max_bytes,
         "datasets": datasets,
     }
@@ -353,10 +355,11 @@ def report_diff(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Sync upstream vectors and compile RMXR v1 packs.")
+    parser = argparse.ArgumentParser(description="Sync upstream vectors and compile RMXR packs.")
     parser.add_argument("--out", type=pathlib.Path, default=DEFAULT_OUT)
     parser.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BYTES)
     parser.add_argument("--zstd-level", type=int, default=19)
+    parser.add_argument("--format-version", type=int, choices=(1, 2), default=2)
     parser.add_argument("--no-v500", action="store_true", help="Exclude natural_earth_v5_0_0.countries_110")
     parser.add_argument("--source-dir", type=pathlib.Path, default=None, help="Reuse/cache upstream zip dir")
     parser.add_argument("--defc-bin", type=str, default=None, help="Prebuilt regionmaskx-defc binary")
@@ -390,13 +393,21 @@ def main() -> int:
             zstd_level=args.zstd_level,
             max_bytes=args.max_bytes,
             include_v500=not args.no_v500,
+            format_version=args.format_version,
         )
         manifest_path = workdir / "tier1_manifest.json"
         manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
         staged_out = workdir / "builtin-regions.rmx.zst"
         compile_res = run_defc(
-            ["--compile-manifest", str(manifest_path), "--out", str(staged_out)],
+            [
+                "--compile-manifest",
+                str(manifest_path),
+                "--out",
+                str(staged_out),
+                "--format-version",
+                str(args.format_version),
+            ],
             args.defc_bin,
             env,
         )
@@ -436,6 +447,7 @@ def main() -> int:
                 shp = extract_zip_find_shp(zpath, ext_dir / key)
                 t2_manifest = {
                     "zstd_level": args.zstd_level,
+                    "format_version": args.format_version,
                     "datasets": [
                         {
                             "kind": "shapefile",
@@ -450,7 +462,18 @@ def main() -> int:
                 mpath.write_text(json.dumps(t2_manifest, indent=2), encoding="utf-8")
                 out_pack = args.tier2_dir / f"{ds_id}.rmx.zst"
                 staged_t2 = workdir / f"{ds_id}.rmx.zst"
-                run_defc(["--compile-manifest", str(mpath), "--out", str(staged_t2)], args.defc_bin, env)
+                run_defc(
+                    [
+                        "--compile-manifest",
+                        str(mpath),
+                        "--out",
+                        str(staged_t2),
+                        "--format-version",
+                        str(args.format_version),
+                    ],
+                    args.defc_bin,
+                    env,
+                )
                 if not args.dry_run:
                     tmp_t2 = out_pack.with_name(f".{out_pack.name}.tmp.{os.getpid()}")
                     shutil.copyfile(staged_t2, tmp_t2)

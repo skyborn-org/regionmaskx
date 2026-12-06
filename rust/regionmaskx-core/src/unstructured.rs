@@ -4,11 +4,13 @@
 use rayon::prelude::*;
 
 use crate::geometry::lon_wrap_shift_range;
-use crate::scanline::{compute_region_ranks, point_in_part};
-use crate::spatial::RegionSpatialIndex;
-use crate::{BBox, CoreError, EdgeRule, MaskOptions, PreparedRegions};
+use crate::scanline::{
+    compute_region_ranks, point_in_nonpolar_part_unwrapped, point_in_part,
+};
+use crate::spatial::{PreparedPart, RegionSpatialIndex};
+use crate::{BBox, CoreError, MaskOptions, PoleMode, PreparedRegions};
 
-const TILE_DIM: usize = 8;
+pub(crate) const TILE_DIM: usize = 8;
 const UNSTRUCTURED_CHUNK: usize = 32;
 const PAR_CELL_THRESHOLD: usize = 4096;
 
@@ -16,6 +18,95 @@ const PAR_CELL_THRESHOLD: usize = 4096;
 struct PointScratch {
     candidates: Vec<u32>,
     ranked: Vec<(u32, u32)>,
+}
+
+/// Precomputed bounding box and finiteness summary for an `8x8` curvilinear tile.
+#[derive(Clone, Copy)]
+pub(crate) struct CurvilinearTileBox {
+    pub bbox: BBox,
+    pub all_finite: bool,
+    pub any_finite: bool,
+    pub straddles_antimeridian: bool,
+}
+
+impl CurvilinearTileBox {
+    /// Computes the bounding box of sub-rectangle `[r0..r1, c0..c1]` on an `(n_lat, n_lon)` grid.
+    #[inline]
+    pub(crate) fn compute(
+        lon: &[f64],
+        lat: &[f64],
+        n_lon: usize,
+        r0: usize,
+        r1: usize,
+        c0: usize,
+        c1: usize,
+    ) -> Self {
+        let mut min_lon = f64::INFINITY;
+        let mut max_lon = f64::NEG_INFINITY;
+        let mut min_lat = f64::INFINITY;
+        let mut max_lat = f64::NEG_INFINITY;
+        let mut all_finite = true;
+        let mut any_finite = false;
+
+        for r in r0..r1 {
+            let row_base = r * n_lon;
+            for c in c0..c1 {
+                let px = lon[row_base + c];
+                let py = lat[row_base + c];
+                if px.is_finite() && py.is_finite() {
+                    any_finite = true;
+                    if px < min_lon {
+                        min_lon = px;
+                    }
+                    if px > max_lon {
+                        max_lon = px;
+                    }
+                    if py < min_lat {
+                        min_lat = py;
+                    }
+                    if py > max_lat {
+                        max_lat = py;
+                    }
+                } else {
+                    all_finite = false;
+                }
+            }
+        }
+
+        let straddles_antimeridian = any_finite && (max_lon - min_lon) > 180.0;
+        Self {
+            bbox: BBox::new(min_lon, min_lat, max_lon, max_lat),
+            all_finite,
+            any_finite,
+            straddles_antimeridian,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn can_fast_fill(&self) -> bool {
+        self.all_finite && !self.straddles_antimeridian
+    }
+
+    #[inline]
+    pub(crate) fn intersects_part(&self, part: &PreparedPart, wrap_lon: bool) -> bool {
+        if !self.any_finite
+            || self.bbox.max_lat < part.bbox.min_lat
+            || self.bbox.min_lat > part.bbox.max_lat
+        {
+            return false;
+        }
+        if part.pole_mode != PoleMode::None || (self.straddles_antimeridian && wrap_lon) {
+            return true;
+        }
+        !lon_wrap_shift_range(
+            part.bbox.min_lon,
+            part.bbox.max_lon,
+            self.bbox.min_lon,
+            self.bbox.max_lon,
+            wrap_lon,
+        )
+        .is_empty()
+    }
 }
 
 /// Evaluates `candidates` (part indices) sorted by `(region_rank, part_idx)` for `(px, py)`
@@ -57,39 +148,46 @@ fn sort_candidates_by_rank(
     scratch.ranked.sort_unstable();
 }
 
-/// Checks if a closed tile bbox lies strictly inside a simple
-/// rectangle `part` under `opts.edge_rule` and `opts.wrap_lon`.
+/// Checks if a closed tile bbox lies strictly inside an arbitrary non-polar polygon `part`
+/// (all 4 corners strictly inside `part` AND zero exterior/hole edges intersecting the closed tile bbox).
 #[inline]
-fn tile_inside_simple_rect(part_bbox: BBox, tile_bbox: BBox, opts: MaskOptions) -> bool {
-    let lat_ok = match opts.edge_rule {
-        EdgeRule::Regionmask => {
-            tile_bbox.min_lat > part_bbox.min_lat && tile_bbox.max_lat <= part_bbox.max_lat
-        }
-        EdgeRule::Inclusive | EdgeRule::AllTouched => {
-            tile_bbox.min_lat >= part_bbox.min_lat && tile_bbox.max_lat <= part_bbox.max_lat
-        }
-    };
-    if !lat_ok {
+pub(crate) fn tile_strictly_inside_part(
+    spatial: &RegionSpatialIndex,
+    part: &PreparedPart,
+    tile_bbox: BBox,
+    opts: MaskOptions,
+) -> bool {
+    if part.pole_mode != PoleMode::None {
+        return false;
+    }
+    if tile_bbox.min_lat <= part.bbox.min_lat || tile_bbox.max_lat >= part.bbox.max_lat {
         return false;
     }
     let shifts = lon_wrap_shift_range(
-        part_bbox.min_lon,
-        part_bbox.max_lon,
+        part.bbox.min_lon,
+        part.bbox.max_lon,
         tile_bbox.min_lon,
         tile_bbox.max_lon,
         opts.wrap_lon,
     );
+    let ry0 = tile_bbox.min_lat;
+    let ry1 = tile_bbox.max_lat;
+
     for k in shifts {
         let delta = (k as f64) * 360.0;
-        let lo = part_bbox.min_lon + delta;
-        let hi = part_bbox.max_lon + delta;
-        let lon_ok = match opts.edge_rule {
-            EdgeRule::Regionmask => tile_bbox.min_lon > lo && tile_bbox.max_lon <= hi,
-            EdgeRule::Inclusive | EdgeRule::AllTouched => {
-                tile_bbox.min_lon >= lo && tile_bbox.max_lon <= hi
-            }
-        };
-        if lon_ok {
+        let rx0 = tile_bbox.min_lon - delta;
+        let rx1 = tile_bbox.max_lon - delta;
+        if rx0 <= part.bbox.min_lon || rx1 >= part.bbox.max_lon {
+            continue;
+        }
+        if !point_in_nonpolar_part_unwrapped(spatial, part, rx0, ry0, opts.edge_rule)
+            || !point_in_nonpolar_part_unwrapped(spatial, part, rx1, ry0, opts.edge_rule)
+            || !point_in_nonpolar_part_unwrapped(spatial, part, rx1, ry1, opts.edge_rule)
+            || !point_in_nonpolar_part_unwrapped(spatial, part, rx0, ry1, opts.edge_rule)
+        {
+            continue;
+        }
+        if part.is_simple_rect || !spatial.part_any_edge_intersects_aabb(part, rx0, ry0, rx1, ry1) {
             return true;
         }
     }
@@ -97,7 +195,7 @@ fn tile_inside_simple_rect(part_bbox: BBox, tile_bbox: BBox, opts: MaskOptions) 
 }
 
 /// Rasterizes a 2D `i32` region-index mask over 2D curvilinear `(nlat, nlon)` coordinates
-/// using `8x8` tile bounding-box fast-skip and interior rectangle fast-fill.
+/// using `8x8` tile bounding-box fast-skip and arbitrary-polygon interior fast-fill.
 pub fn mask_curvilinear_i32(
     regions: &PreparedRegions,
     lon: &[f64],
@@ -138,59 +236,28 @@ pub fn mask_curvilinear_i32(
         let mut c0 = 0usize;
         while c0 < n_lon {
             let c1 = (c0 + TILE_DIM).min(n_lon);
-            let mut min_lon = f64::INFINITY;
-            let mut max_lon = f64::NEG_INFINITY;
-            let mut min_lat = f64::INFINITY;
-            let mut max_lat = f64::NEG_INFINITY;
-            let mut all_finite = true;
-            let mut any_finite = false;
-
-            for lr in 0..rows_in_strip {
-                let g_row_base = (r0 + lr) * n_lon;
-                for c in c0..c1 {
-                    let px = lon[g_row_base + c];
-                    let py = lat[g_row_base + c];
-                    if px.is_finite() && py.is_finite() {
-                        any_finite = true;
-                        if px < min_lon {
-                            min_lon = px;
-                        }
-                        if px > max_lon {
-                            max_lon = px;
-                        }
-                        if py < min_lat {
-                            min_lat = py;
-                        }
-                        if py > max_lat {
-                            max_lat = py;
-                        }
-                    } else {
-                        all_finite = false;
-                    }
-                }
-            }
-
-            if !any_finite {
+            let tile = CurvilinearTileBox::compute(lon, lat, n_lon, r0, r1, c0, c1);
+            if !tile.any_finite {
                 c0 = c1;
                 continue;
             }
 
-            if (max_lon - min_lon) > 180.0 && opts.wrap_lon {
+            if tile.straddles_antimeridian && opts.wrap_lon {
                 // Curvilinear tile straddles the antimeridian seam: query full latitude band.
                 spatial.query_candidates_into(
                     -180.0,
-                    min_lat,
+                    tile.bbox.min_lat,
                     180.0,
-                    max_lat,
+                    tile.bbox.max_lat,
                     true,
                     &mut scratch.candidates,
                 );
             } else {
                 spatial.query_candidates_into(
-                    min_lon,
-                    min_lat,
-                    max_lon,
-                    max_lat,
+                    tile.bbox.min_lon,
+                    tile.bbox.min_lat,
+                    tile.bbox.max_lon,
+                    tile.bbox.max_lat,
                     opts.wrap_lon,
                     &mut scratch.candidates,
                 );
@@ -201,16 +268,17 @@ pub fn mask_curvilinear_i32(
                 continue;
             }
 
-            // Fast-fill if a single simple axis-aligned rectangle encloses the entire 8x8 tile.
-            if scratch.candidates.len() == 1 && all_finite && (max_lon - min_lon) <= 180.0 {
-                let p = &spatial.parts()[scratch.candidates[0] as usize];
-                if p.is_simple_rect
-                    && tile_inside_simple_rect(
-                        p.bbox,
-                        BBox::new(min_lon, min_lat, max_lon, max_lat),
-                        opts,
-                    )
-                {
+            let winning_part_idx = if scratch.candidates.len() == 1 {
+                scratch.candidates[0]
+            } else {
+                sort_candidates_by_rank(spatial, &ranks, scratch);
+                scratch.ranked[0].1
+            };
+
+            // Fast-fill if the winning lowest-rank polygon encloses the entire 8x8 tile.
+            if tile.can_fast_fill() {
+                let p = &spatial.parts()[winning_part_idx as usize];
+                if tile_strictly_inside_part(spatial, p, tile.bbox, opts) {
                     let reg_i32 = p.region_idx as i32;
                     for lr in 0..rows_in_strip {
                         let out_base = lr * n_lon;
@@ -221,16 +289,30 @@ pub fn mask_curvilinear_i32(
                 }
             }
 
-            sort_candidates_by_rank(spatial, &ranks, scratch);
-
-            for lr in 0..rows_in_strip {
-                let g_row_base = (r0 + lr) * n_lon;
-                let out_base = lr * n_lon;
-                for c in c0..c1 {
-                    let px = lon[g_row_base + c];
-                    let py = lat[g_row_base + c];
-                    strip_out[out_base + c] =
-                        eval_point_candidates(spatial, &scratch.ranked, px, py, opts);
+            if scratch.candidates.len() == 1 {
+                let p = &spatial.parts()[winning_part_idx as usize];
+                let reg_i32 = p.region_idx as i32;
+                for lr in 0..rows_in_strip {
+                    let g_row_base = (r0 + lr) * n_lon;
+                    let out_base = lr * n_lon;
+                    for c in c0..c1 {
+                        let px = lon[g_row_base + c];
+                        let py = lat[g_row_base + c];
+                        if point_in_part(spatial, p, px, py, opts) {
+                            strip_out[out_base + c] = reg_i32;
+                        }
+                    }
+                }
+            } else {
+                for lr in 0..rows_in_strip {
+                    let g_row_base = (r0 + lr) * n_lon;
+                    let out_base = lr * n_lon;
+                    for c in c0..c1 {
+                        let px = lon[g_row_base + c];
+                        let py = lat[g_row_base + c];
+                        strip_out[out_base + c] =
+                            eval_point_candidates(spatial, &scratch.ranked, px, py, opts);
+                    }
                 }
             }
 
@@ -252,6 +334,290 @@ pub fn mask_curvilinear_i32(
     }
 
     Ok(out)
+}
+
+/// Evaluates a single `8x8` tile into `strip_out` (relative row base `0..rows_in_strip`)
+/// for region `reg_idx` in a 3D boolean mask.
+#[allow(clippy::too_many_arguments)]
+fn eval_curvilinear_3d_tile_for_region(
+    spatial: &RegionSpatialIndex,
+    p_start: usize,
+    p_end: usize,
+    lon: &[f64],
+    lat: &[f64],
+    n_lon: usize,
+    r0: usize,
+    r1: usize,
+    c0: usize,
+    c1: usize,
+    tile: &CurvilinearTileBox,
+    opts: MaskOptions,
+    strip_out: &mut [u8],
+) {
+    if !tile.any_finite {
+        return;
+    }
+    let rows_in_strip = r1 - r0;
+    let parts = spatial.parts();
+    let mut any_part_intersects = false;
+    for part in &parts[p_start..p_end] {
+        if !tile.intersects_part(part, opts.wrap_lon) {
+            continue;
+        }
+        any_part_intersects = true;
+        if tile.can_fast_fill() && tile_strictly_inside_part(spatial, part, tile.bbox, opts) {
+            for lr in 0..rows_in_strip {
+                let out_base = lr * n_lon;
+                strip_out[out_base + c0..out_base + c1].fill(1);
+            }
+            return;
+        }
+    }
+    if !any_part_intersects {
+        return;
+    }
+
+    for part in &parts[p_start..p_end] {
+        if !tile.intersects_part(part, opts.wrap_lon) {
+            continue;
+        }
+        for lr in 0..rows_in_strip {
+            let g_row_base = (r0 + lr) * n_lon;
+            let out_base = lr * n_lon;
+            for c in c0..c1 {
+                if strip_out[out_base + c] != 0 {
+                    continue;
+                }
+                let px = lon[g_row_base + c];
+                let py = lat[g_row_base + c];
+                if point_in_part(spatial, part, px, py, opts) {
+                    strip_out[out_base + c] = 1;
+                }
+            }
+        }
+    }
+}
+
+/// Rasterizes a dense 3D `(region, lat, lon)` boolean (`0`/`1` `u8`) mask over 2D curvilinear
+/// coordinates, preserving all overlapping regions.
+pub fn mask_curvilinear_3d_bool(
+    regions: &PreparedRegions,
+    lon: &[f64],
+    lat: &[f64],
+    shape: (usize, usize),
+    opts: MaskOptions,
+) -> Result<Vec<u8>, CoreError> {
+    let plane = shape
+        .0
+        .checked_mul(shape.1)
+        .ok_or_else(|| CoreError::InvalidGrid("curvilinear grid size overflow".to_string()))?;
+    let total = regions
+        .len()
+        .checked_mul(plane)
+        .ok_or_else(|| CoreError::InvalidGrid("3D curvilinear mask size overflow".to_string()))?;
+    let mut out = vec![0u8; total];
+    mask_curvilinear_3d_bool_into(regions, lon, lat, shape, opts, &mut out)?;
+    Ok(out)
+}
+
+/// Rasterizes a dense 3D `(region, lat, lon)` boolean (`0`/`1` `u8`) mask over 2D curvilinear
+/// coordinates directly into caller-allocated `out`, preserving all overlapping regions.
+pub fn mask_curvilinear_3d_bool_into(
+    regions: &PreparedRegions,
+    lon: &[f64],
+    lat: &[f64],
+    shape: (usize, usize),
+    opts: MaskOptions,
+    out: &mut [u8],
+) -> Result<(), CoreError> {
+    let (n_lat, n_lon) = shape;
+    let n_regions = regions.len();
+    let plane = n_lat
+        .checked_mul(n_lon)
+        .ok_or_else(|| CoreError::InvalidGrid("curvilinear grid size overflow".to_string()))?;
+    if lon.len() != plane || lat.len() != plane {
+        return Err(CoreError::InvalidGrid(format!(
+            "curvilinear coordinate lengths ({}, {}) do not match shape ({}, {})",
+            lon.len(),
+            lat.len(),
+            n_lat,
+            n_lon
+        )));
+    }
+    let total = n_regions
+        .checked_mul(plane)
+        .ok_or_else(|| CoreError::InvalidGrid("3D curvilinear mask size overflow".to_string()))?;
+    if out.len() != total {
+        return Err(CoreError::InvalidGrid(format!(
+            "output slice length ({}) does not match n_regions * n_lat * n_lon ({})",
+            out.len(),
+            total
+        )));
+    }
+    if total == 0 {
+        return Ok(());
+    }
+
+    let n_tile_rows = n_lat.div_ceil(TILE_DIM);
+    let n_tile_cols = n_lon.div_ceil(TILE_DIM);
+    let mut tile_boxes = Vec::with_capacity(n_tile_rows * n_tile_cols);
+    let mut global_min_lon = f64::INFINITY;
+    let mut global_max_lon = f64::NEG_INFINITY;
+    let mut global_min_lat = f64::INFINITY;
+    let mut global_max_lat = f64::NEG_INFINITY;
+    let mut any_straddle = false;
+    let mut any_finite_grid = false;
+
+    for tr in 0..n_tile_rows {
+        let r0 = tr * TILE_DIM;
+        let r1 = (r0 + TILE_DIM).min(n_lat);
+        for tc in 0..n_tile_cols {
+            let c0 = tc * TILE_DIM;
+            let c1 = (c0 + TILE_DIM).min(n_lon);
+            let tb = CurvilinearTileBox::compute(lon, lat, n_lon, r0, r1, c0, c1);
+            if tb.any_finite {
+                any_finite_grid = true;
+                global_min_lon = global_min_lon.min(tb.bbox.min_lon);
+                global_max_lon = global_max_lon.max(tb.bbox.max_lon);
+                global_min_lat = global_min_lat.min(tb.bbox.min_lat);
+                global_max_lat = global_max_lat.max(tb.bbox.max_lat);
+                any_straddle |= tb.straddles_antimeridian;
+            }
+            tile_boxes.push(tb);
+        }
+    }
+
+    let global_box = CurvilinearTileBox {
+        bbox: BBox::new(global_min_lon, global_min_lat, global_max_lon, global_max_lat),
+        all_finite: false,
+        any_finite: any_finite_grid,
+        straddles_antimeridian: any_straddle,
+    };
+
+    let spatial = regions.spatial_index();
+    let arena = regions.arena();
+    let strip_elems = TILE_DIM * n_lon;
+
+    let region_hits_grid = |p_start: usize, p_end: usize| -> bool {
+        let parts = spatial.parts();
+        (p_start..p_end).any(|p_idx| global_box.intersects_part(&parts[p_idx], opts.wrap_lon))
+    };
+
+    if opts.parallel && n_regions >= 8 {
+        out.par_chunks_exact_mut(plane)
+            .enumerate()
+            .for_each(|(reg_idx, plane_out)| {
+                plane_out.fill(0);
+                let rec = &arena.regions[reg_idx];
+                let p_start = rec.part_start as usize;
+                let p_end = p_start + rec.part_count as usize;
+                if !region_hits_grid(p_start, p_end) {
+                    return;
+                }
+                for (tr, strip_out) in plane_out.chunks_mut(strip_elems).enumerate() {
+                    let r0 = tr * TILE_DIM;
+                    let r1 = (r0 + TILE_DIM).min(n_lat);
+                    let tile_row_base = tr * n_tile_cols;
+                    for tc in 0..n_tile_cols {
+                        let c0 = tc * TILE_DIM;
+                        let c1 = (c0 + TILE_DIM).min(n_lon);
+                        let tile = &tile_boxes[tile_row_base + tc];
+                        eval_curvilinear_3d_tile_for_region(
+                            spatial,
+                            p_start,
+                            p_end,
+                            lon,
+                            lat,
+                            n_lon,
+                            r0,
+                            r1,
+                            c0,
+                            c1,
+                            tile,
+                            opts,
+                            strip_out,
+                        );
+                    }
+                }
+            });
+    } else if opts.parallel && plane >= PAR_CELL_THRESHOLD && rayon::current_num_threads() > 1 {
+        for (reg_idx, plane_out) in out.chunks_exact_mut(plane).enumerate() {
+            let rec = &arena.regions[reg_idx];
+            let p_start = rec.part_start as usize;
+            let p_end = p_start + rec.part_count as usize;
+            if !region_hits_grid(p_start, p_end) {
+                let chunk = n_lon.max(4096);
+                plane_out.par_chunks_mut(chunk).for_each(|c| c.fill(0));
+                continue;
+            }
+            plane_out
+                .par_chunks_mut(strip_elems)
+                .enumerate()
+                .for_each(|(tr, strip_out)| {
+                    strip_out.fill(0);
+                    let r0 = tr * TILE_DIM;
+                    let r1 = (r0 + TILE_DIM).min(n_lat);
+                    let tile_row_base = tr * n_tile_cols;
+                    for tc in 0..n_tile_cols {
+                        let c0 = tc * TILE_DIM;
+                        let c1 = (c0 + TILE_DIM).min(n_lon);
+                        let tile = &tile_boxes[tile_row_base + tc];
+                        eval_curvilinear_3d_tile_for_region(
+                            spatial,
+                            p_start,
+                            p_end,
+                            lon,
+                            lat,
+                            n_lon,
+                            r0,
+                            r1,
+                            c0,
+                            c1,
+                            tile,
+                            opts,
+                            strip_out,
+                        );
+                    }
+                });
+        }
+    } else {
+        for (reg_idx, plane_out) in out.chunks_exact_mut(plane).enumerate() {
+            plane_out.fill(0);
+            let rec = &arena.regions[reg_idx];
+            let p_start = rec.part_start as usize;
+            let p_end = p_start + rec.part_count as usize;
+            if !region_hits_grid(p_start, p_end) {
+                continue;
+            }
+            for (tr, strip_out) in plane_out.chunks_mut(strip_elems).enumerate() {
+                let r0 = tr * TILE_DIM;
+                let r1 = (r0 + TILE_DIM).min(n_lat);
+                let tile_row_base = tr * n_tile_cols;
+                for tc in 0..n_tile_cols {
+                    let c0 = tc * TILE_DIM;
+                    let c1 = (c0 + TILE_DIM).min(n_lon);
+                    let tile = &tile_boxes[tile_row_base + tc];
+                    eval_curvilinear_3d_tile_for_region(
+                        spatial,
+                        p_start,
+                        p_end,
+                        lon,
+                        lat,
+                        n_lon,
+                        r0,
+                        r1,
+                        c0,
+                        c1,
+                        tile,
+                        opts,
+                        strip_out,
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// Rasterizes a 1D `i32` region-index mask over unstructured `(ncells,)` coordinates
@@ -375,4 +741,278 @@ pub fn mask_unstructured_i32(
     }
 
     Ok(out)
+}
+
+#[derive(Clone, Copy)]
+struct UnstructuredChunkBox {
+    bbox: BBox,
+    any_finite: bool,
+    coherent: bool,
+}
+
+impl UnstructuredChunkBox {
+    #[inline]
+    fn intersects_part(&self, part: &PreparedPart, wrap_lon: bool) -> bool {
+        if !self.any_finite
+            || self.bbox.max_lat < part.bbox.min_lat
+            || self.bbox.min_lat > part.bbox.max_lat
+        {
+            return false;
+        }
+        if !self.coherent || part.pole_mode != PoleMode::None {
+            return true;
+        }
+        !lon_wrap_shift_range(
+            part.bbox.min_lon,
+            part.bbox.max_lon,
+            self.bbox.min_lon,
+            self.bbox.max_lon,
+            wrap_lon,
+        )
+        .is_empty()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn eval_unstructured_3d_chunk_for_region(
+    spatial: &RegionSpatialIndex,
+    p_start: usize,
+    p_end: usize,
+    lon: &[f64],
+    lat: &[f64],
+    base: usize,
+    chunk_box: &UnstructuredChunkBox,
+    opts: MaskOptions,
+    chunk_out: &mut [u8],
+) {
+    if !chunk_box.any_finite {
+        return;
+    }
+    let parts = spatial.parts();
+    for part in &parts[p_start..p_end] {
+        if chunk_box.coherent && !chunk_box.intersects_part(part, opts.wrap_lon) {
+            continue;
+        }
+        for (k, dst) in chunk_out.iter_mut().enumerate() {
+            if *dst != 0 {
+                continue;
+            }
+            if point_in_part(spatial, part, lon[base + k], lat[base + k], opts) {
+                *dst = 1;
+            }
+        }
+    }
+}
+
+/// Rasterizes a dense 2D `(region, ncells)` boolean (`0`/`1` `u8`) mask over 1D unstructured
+/// coordinates, preserving all overlapping regions.
+pub fn mask_unstructured_3d_bool(
+    regions: &PreparedRegions,
+    lon: &[f64],
+    lat: &[f64],
+    opts: MaskOptions,
+) -> Result<Vec<u8>, CoreError> {
+    if lon.len() != lat.len() {
+        return Err(CoreError::InvalidGrid(format!(
+            "unstructured lon ({}) and lat ({}) lengths differ",
+            lon.len(),
+            lat.len()
+        )));
+    }
+    let total = regions
+        .len()
+        .checked_mul(lon.len())
+        .ok_or_else(|| CoreError::InvalidGrid("3D unstructured mask size overflow".to_string()))?;
+    let mut out = vec![0u8; total];
+    mask_unstructured_3d_bool_into(regions, lon, lat, opts, &mut out)?;
+    Ok(out)
+}
+
+/// Rasterizes a dense 2D `(region, ncells)` boolean (`0`/`1` `u8`) mask over 1D unstructured
+/// coordinates directly into caller-allocated `out`, preserving all overlapping regions.
+pub fn mask_unstructured_3d_bool_into(
+    regions: &PreparedRegions,
+    lon: &[f64],
+    lat: &[f64],
+    opts: MaskOptions,
+    out: &mut [u8],
+) -> Result<(), CoreError> {
+    if lon.len() != lat.len() {
+        return Err(CoreError::InvalidGrid(format!(
+            "unstructured lon ({}) and lat ({}) lengths differ",
+            lon.len(),
+            lat.len()
+        )));
+    }
+    let n = lon.len();
+    let n_regions = regions.len();
+    let total = n_regions
+        .checked_mul(n)
+        .ok_or_else(|| CoreError::InvalidGrid("3D unstructured mask size overflow".to_string()))?;
+    if out.len() != total {
+        return Err(CoreError::InvalidGrid(format!(
+            "output slice length ({}) does not match n_regions * n_cells ({})",
+            out.len(),
+            total
+        )));
+    }
+    if total == 0 {
+        return Ok(());
+    }
+
+    let n_chunks = n.div_ceil(UNSTRUCTURED_CHUNK);
+    let mut chunk_boxes = Vec::with_capacity(n_chunks);
+    let mut global_min_lon = f64::INFINITY;
+    let mut global_max_lon = f64::NEG_INFINITY;
+    let mut global_min_lat = f64::INFINITY;
+    let mut global_max_lat = f64::NEG_INFINITY;
+    let mut any_finite_grid = false;
+
+    for chunk_idx in 0..n_chunks {
+        let base = chunk_idx * UNSTRUCTURED_CHUNK;
+        let end = (base + UNSTRUCTURED_CHUNK).min(n);
+        let mut min_lon = f64::INFINITY;
+        let mut max_lon = f64::NEG_INFINITY;
+        let mut min_lat = f64::INFINITY;
+        let mut max_lat = f64::NEG_INFINITY;
+        let mut any_finite = false;
+
+        for k in base..end {
+            let px = lon[k];
+            let py = lat[k];
+            if px.is_finite() && py.is_finite() {
+                any_finite = true;
+                min_lon = min_lon.min(px);
+                max_lon = max_lon.max(px);
+                min_lat = min_lat.min(py);
+                max_lat = max_lat.max(py);
+            }
+        }
+        if any_finite {
+            any_finite_grid = true;
+            global_min_lon = global_min_lon.min(min_lon);
+            global_max_lon = global_max_lon.max(max_lon);
+            global_min_lat = global_min_lat.min(min_lat);
+            global_max_lat = global_max_lat.max(max_lat);
+        }
+        let coherent = any_finite && (max_lon - min_lon) <= 45.0 && (max_lat - min_lat) <= 45.0;
+        chunk_boxes.push(UnstructuredChunkBox {
+            bbox: BBox::new(min_lon, min_lat, max_lon, max_lat),
+            any_finite,
+            coherent,
+        });
+    }
+
+    let global_coherent = any_finite_grid && (global_max_lon - global_min_lon) <= 180.0;
+    let global_box = UnstructuredChunkBox {
+        bbox: BBox::new(global_min_lon, global_min_lat, global_max_lon, global_max_lat),
+        any_finite: any_finite_grid,
+        coherent: global_coherent,
+    };
+
+    let spatial = regions.spatial_index();
+    let arena = regions.arena();
+    let region_hits_grid = |p_start: usize, p_end: usize| -> bool {
+        if !any_finite_grid {
+            return false;
+        }
+        let parts = spatial.parts();
+        (p_start..p_end).any(|p_idx| {
+            let part = &parts[p_idx];
+            if global_max_lat < part.bbox.min_lat || global_min_lat > part.bbox.max_lat {
+                return false;
+            }
+            if !global_box.coherent || part.pole_mode != PoleMode::None {
+                return true;
+            }
+            !lon_wrap_shift_range(
+                part.bbox.min_lon,
+                part.bbox.max_lon,
+                global_min_lon,
+                global_max_lon,
+                opts.wrap_lon,
+            )
+            .is_empty()
+        })
+    };
+
+    if opts.parallel && n_regions >= 8 {
+        out.par_chunks_exact_mut(n)
+            .enumerate()
+            .for_each(|(reg_idx, plane_out)| {
+                plane_out.fill(0);
+                let rec = &arena.regions[reg_idx];
+                let p_start = rec.part_start as usize;
+                let p_end = p_start + rec.part_count as usize;
+                if !region_hits_grid(p_start, p_end) {
+                    return;
+                }
+                for (chunk_idx, chunk_out) in plane_out.chunks_mut(UNSTRUCTURED_CHUNK).enumerate() {
+                    eval_unstructured_3d_chunk_for_region(
+                        spatial,
+                        p_start,
+                        p_end,
+                        lon,
+                        lat,
+                        chunk_idx * UNSTRUCTURED_CHUNK,
+                        &chunk_boxes[chunk_idx],
+                        opts,
+                        chunk_out,
+                    );
+                }
+            });
+    } else if opts.parallel && n >= PAR_CELL_THRESHOLD && rayon::current_num_threads() > 1 {
+        for (reg_idx, plane_out) in out.chunks_exact_mut(n).enumerate() {
+            let rec = &arena.regions[reg_idx];
+            let p_start = rec.part_start as usize;
+            let p_end = p_start + rec.part_count as usize;
+            if !region_hits_grid(p_start, p_end) {
+                plane_out.par_chunks_mut(4096).for_each(|c| c.fill(0));
+                continue;
+            }
+            plane_out
+                .par_chunks_mut(UNSTRUCTURED_CHUNK)
+                .enumerate()
+                .for_each(|(chunk_idx, chunk_out)| {
+                    chunk_out.fill(0);
+                    eval_unstructured_3d_chunk_for_region(
+                        spatial,
+                        p_start,
+                        p_end,
+                        lon,
+                        lat,
+                        chunk_idx * UNSTRUCTURED_CHUNK,
+                        &chunk_boxes[chunk_idx],
+                        opts,
+                        chunk_out,
+                    );
+                });
+        }
+    } else {
+        for (reg_idx, plane_out) in out.chunks_exact_mut(n).enumerate() {
+            plane_out.fill(0);
+            let rec = &arena.regions[reg_idx];
+            let p_start = rec.part_start as usize;
+            let p_end = p_start + rec.part_count as usize;
+            if !region_hits_grid(p_start, p_end) {
+                continue;
+            }
+            for (chunk_idx, chunk_out) in plane_out.chunks_mut(UNSTRUCTURED_CHUNK).enumerate() {
+                eval_unstructured_3d_chunk_for_region(
+                    spatial,
+                    p_start,
+                    p_end,
+                    lon,
+                    lat,
+                    chunk_idx * UNSTRUCTURED_CHUNK,
+                    &chunk_boxes[chunk_idx],
+                    opts,
+                    chunk_out,
+                );
+            }
+        }
+    }
+
+    Ok(())
 }

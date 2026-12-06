@@ -7,6 +7,7 @@ use rayon::prelude::*;
 
 use crate::fractional::mask_rectilinear_3d_sparse_frac;
 use crate::scanline::{mask_rectilinear_3d_sparse_bool, point_in_part};
+use crate::unstructured::{tile_strictly_inside_part, CurvilinearTileBox, TILE_DIM};
 use crate::{CoreError, MaskOptions, PreparedRegions, ReductionKind, SparseMask3D};
 
 const DEG2RAD: f64 = PI / 180.0;
@@ -330,7 +331,8 @@ impl ReductionPlan {
         })
     }
 
-    /// Builds a sparse reduction plan over 2D curvilinear `(nlat, nlon)` coordinates.
+    /// Builds a sparse reduction plan over 2D curvilinear `(nlat, nlon)` coordinates,
+    /// using `8x8` tile spatial coherence and polygon-interior fast-fill while preserving overlaps.
     pub fn build_curvilinear(
         regions: &PreparedRegions,
         lon: &[f64],
@@ -340,16 +342,216 @@ impl ReductionPlan {
         cos_lat: bool,
         opts: MaskOptions,
     ) -> Result<Self, CoreError> {
-        let total = shape
-            .0
-            .checked_mul(shape.1)
+        let (n_lat, n_lon) = shape;
+        let n_cells = n_lat
+            .checked_mul(n_lon)
             .ok_or_else(|| CoreError::InvalidGrid("curvilinear shape overflow".to_string()))?;
-        if lon.len() != total || lat.len() != total {
+        if lon.len() != n_cells || lat.len() != n_cells {
             return Err(CoreError::InvalidGrid(
                 "curvilinear lon/lat lengths do not match shape".to_string(),
             ));
         }
-        Self::build_unstructured(regions, lon, lat, weights, cos_lat, opts)
+        if n_cells > u32::MAX as usize {
+            return Err(CoreError::InvalidGrid(
+                "curvilinear cell count exceeds u32::MAX".to_string(),
+            ));
+        }
+        if let Some(w) = weights {
+            if w.len() != n_cells {
+                return Err(CoreError::InvalidGrid(format!(
+                    "weights length ({}) does not match n_cells ({})",
+                    w.len(),
+                    n_cells
+                )));
+            }
+        }
+        let n_regions = regions.len();
+        if n_regions == 0 || n_cells == 0 {
+            return Ok(Self::empty(n_regions, n_cells));
+        }
+
+        let spatial = regions.spatial_index();
+        let n_tile_rows = n_lat.div_ceil(TILE_DIM);
+
+        let eval_tile_row = |tr: usize| -> Vec<(u32, u32, f64)> {
+            let r0 = tr * TILE_DIM;
+            let r1 = (r0 + TILE_DIM).min(n_lat);
+            let rows_in_strip = r1 - r0;
+            let mut candidates = Vec::new();
+            let mut reg_parts: Vec<(u32, u32)> = Vec::new();
+            let mut out = Vec::new();
+
+            let mut c0 = 0usize;
+            while c0 < n_lon {
+                let c1 = (c0 + TILE_DIM).min(n_lon);
+                let cols_in_tile = c1 - c0;
+                let tile = CurvilinearTileBox::compute(lon, lat, n_lon, r0, r1, c0, c1);
+                if !tile.any_finite {
+                    c0 = c1;
+                    continue;
+                }
+
+                let mut valid_mask = 0u64;
+                let mut cell_weights = [0.0f64; TILE_DIM * TILE_DIM];
+                let mut cell_indices_local = [0u32; TILE_DIM * TILE_DIM];
+                let mut cell_lons = [0.0f64; TILE_DIM * TILE_DIM];
+                let mut cell_lats = [0.0f64; TILE_DIM * TILE_DIM];
+
+                for lr in 0..rows_in_strip {
+                    let row_base = (r0 + lr) * n_lon;
+                    let local_row_base = lr * cols_in_tile;
+                    for lc in 0..cols_in_tile {
+                        let c_idx = row_base + c0 + lc;
+                        let px = lon[c_idx];
+                        let py = lat[c_idx];
+                        if !px.is_finite() || !py.is_finite() {
+                            continue;
+                        }
+                        let user_w = match weights {
+                            Some(w) => w[c_idx],
+                            None => 1.0,
+                        };
+                        if !user_w.is_finite() || user_w <= 0.0 {
+                            continue;
+                        }
+                        let cos_w = if cos_lat {
+                            (py * DEG2RAD).cos().max(0.0)
+                        } else {
+                            1.0
+                        };
+                        let combined = user_w * cos_w;
+                        if !combined.is_finite() || combined <= 0.0 {
+                            continue;
+                        }
+                        let bit = local_row_base + lc;
+                        valid_mask |= 1u64 << bit;
+                        cell_weights[bit] = combined;
+                        cell_indices_local[bit] = c_idx as u32;
+                        cell_lons[bit] = px;
+                        cell_lats[bit] = py;
+                    }
+                }
+
+                if valid_mask == 0 {
+                    c0 = c1;
+                    continue;
+                }
+
+                if tile.straddles_antimeridian && opts.wrap_lon {
+                    spatial.query_candidates_into(
+                        -180.0,
+                        tile.bbox.min_lat,
+                        180.0,
+                        tile.bbox.max_lat,
+                        true,
+                        &mut candidates,
+                    );
+                } else {
+                    spatial.query_candidates_into(
+                        tile.bbox.min_lon,
+                        tile.bbox.min_lat,
+                        tile.bbox.max_lon,
+                        tile.bbox.max_lat,
+                        opts.wrap_lon,
+                        &mut candidates,
+                    );
+                }
+
+                if candidates.is_empty() {
+                    c0 = c1;
+                    continue;
+                }
+
+                let parts = spatial.parts();
+                reg_parts.clear();
+                for &p_idx in &candidates {
+                    reg_parts.push((parts[p_idx as usize].region_idx, p_idx));
+                }
+                reg_parts.sort_unstable();
+
+                let mut i = 0usize;
+                while i < reg_parts.len() {
+                    let r_idx = reg_parts[i].0;
+                    let mut hit_mask = 0u64;
+                    while i < reg_parts.len() && reg_parts[i].0 == r_idx {
+                        if hit_mask != valid_mask {
+                            let part = &parts[reg_parts[i].1 as usize];
+                            if tile.can_fast_fill()
+                                && tile_strictly_inside_part(spatial, part, tile.bbox, opts)
+                            {
+                                hit_mask = valid_mask;
+                            } else {
+                                let mut rem = valid_mask & !hit_mask;
+                                while rem != 0 {
+                                    let bit = rem.trailing_zeros() as usize;
+                                    rem &= rem - 1;
+                                    if point_in_part(
+                                        spatial,
+                                        part,
+                                        cell_lons[bit],
+                                        cell_lats[bit],
+                                        opts,
+                                    ) {
+                                        hit_mask |= 1u64 << bit;
+                                    }
+                                }
+                            }
+                        }
+                        i += 1;
+                    }
+                    let mut hits = hit_mask;
+                    while hits != 0 {
+                        let bit = hits.trailing_zeros() as usize;
+                        hits &= hits - 1;
+                        out.push((r_idx, cell_indices_local[bit], cell_weights[bit]));
+                    }
+                }
+
+                c0 = c1;
+            }
+            out
+        };
+
+        let strip_hits: Vec<Vec<(u32, u32, f64)>> = if opts.parallel && n_cells >= 4096 {
+            (0..n_tile_rows).into_par_iter().map(eval_tile_row).collect()
+        } else {
+            (0..n_tile_rows).map(eval_tile_row).collect()
+        };
+
+        let mut per_region: Vec<Vec<(u32, f64)>> = vec![Vec::new(); n_regions];
+        for hits in strip_hits {
+            for (r_idx, c_idx, w) in hits {
+                per_region[r_idx as usize].push((c_idx, w));
+            }
+        }
+
+        let mut indptr = Vec::with_capacity(n_regions + 1);
+        let mut total_nnz = 0usize;
+        indptr.push(0);
+        for entries in &mut per_region {
+            if entries.len() > 1 && entries.windows(2).any(|w| w[0].0 >= w[1].0) {
+                entries.sort_unstable_by_key(|&(c, _)| c);
+            }
+            total_nnz += entries.len();
+            indptr.push(total_nnz);
+        }
+
+        let mut cell_indices = Vec::with_capacity(total_nnz);
+        let mut plan_weights = Vec::with_capacity(total_nnz);
+        for entries in per_region {
+            for (c_idx, w) in entries {
+                cell_indices.push(c_idx);
+                plan_weights.push(w);
+            }
+        }
+
+        Ok(Self {
+            n_regions,
+            n_cells,
+            indptr,
+            cell_indices,
+            weights: plan_weights,
+        })
     }
 
     /// Streams `data` of shape `(leading_len, n_cells)` into pre-allocated `out` of shape

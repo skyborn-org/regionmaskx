@@ -7,8 +7,9 @@ use rstar::{RTree, RTreeObject, AABB};
 
 use crate::geometry::{
     compute_bbox, infer_pole_mode, lon_wrap_shift_range, ring_crosses_antimeridian,
-    ring_unwrapped_dlon_sum, unwrap_ring_lons, wrap_delta_lon_180,
+    ring_unwrapped_dlon_sum, unwrap_ring_lons_with_pole, wrap_delta_lon_180,
 };
+use crate::scanline::segment_intersects_aabb;
 use crate::{BBox, EdgeRule, PoleMode, RegionArena};
 
 /// Threshold edge count above which a `PolygonPart` builds a multi-slab Y-index.
@@ -136,15 +137,17 @@ impl RegionSpatialIndex {
             let r_start = part.ring_start as usize;
             let r_end = (r_start + part.ring_count as usize).min(arena.rings.len());
 
-            // Determine effective pole mode (respect explicit PoleMode; also detect open polar loops).
+            // Determine effective pole mode (respect explicit PoleMode; also detect open polar loops
+            // and explicitly closed 360° polar caps touching ±90°).
             let mut effective_pole = part.pole_mode;
             if effective_pole == PoleMode::None {
                 for r_idx in r_start..r_end {
                     let r_meta = arena.rings[r_idx];
                     if !r_meta.is_hole {
                         if let Some((xs, ys)) = arena.ring_coords(r_idx) {
-                            if ring_unwrapped_dlon_sum(xs).abs() > 180.0 {
-                                effective_pole = infer_pole_mode(xs, ys);
+                            let inferred = infer_pole_mode(xs, ys);
+                            if inferred != PoleMode::None {
+                                effective_pole = inferred;
                                 break;
                             }
                         }
@@ -192,7 +195,7 @@ impl RegionSpatialIndex {
                     any_antimeridian = true;
                 }
 
-                let unwrapped_xs = unwrap_ring_lons(xs_slice);
+                let unwrapped_xs = unwrap_ring_lons_with_pole(xs_slice, ring_pole != PoleMode::None);
                 let ring_edge_start = edges.len() as u32;
                 let clip_v_start = clip_lons.len() as u32;
 
@@ -543,6 +546,48 @@ impl RegionSpatialIndex {
         }
     }
 
+    /// Returns `true` if any edge (exterior or hole) of `part` intersects the closed box
+    /// `[rx0, rx1] × [ry0, ry1]` in unwrapped `(lon, lat)` space.
+    pub(crate) fn part_any_edge_intersects_aabb(
+        &self,
+        part: &PreparedPart,
+        rx0: f64,
+        ry0: f64,
+        rx1: f64,
+        ry1: f64,
+    ) -> bool {
+        if part.slab_count == 0 {
+            for e in self.part_edges(part) {
+                if e.y_max < ry0 || e.y_min > ry1 || e.x_max < rx0 || e.x_min > rx1 {
+                    continue;
+                }
+                if segment_intersects_aabb(e.x0, e.y0, e.x1, e.y1, rx0, ry0, rx1, ry1) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        let s0 = (((ry0 - part.slab_lat_min) * part.slab_inv_height).floor() as isize)
+            .clamp(0, (part.slab_count - 1) as isize) as usize;
+        let s1 = (((ry1 - part.slab_lat_min) * part.slab_inv_height).floor() as isize)
+            .clamp(0, (part.slab_count - 1) as isize) as usize;
+        for s in s0..=s1 {
+            let off_idx = (part.slab_offset_start as usize) + s;
+            let start = self.slab_offsets[off_idx] as usize;
+            let end = self.slab_offsets[off_idx + 1] as usize;
+            for &e_idx in &self.slab_edge_ids[start..end] {
+                let e = &self.edges[e_idx as usize];
+                if e.y_max < ry0 || e.y_min > ry1 || e.x_max < rx0 || e.x_min > rx1 {
+                    continue;
+                }
+                if segment_intersects_aabb(e.x0, e.y0, e.x1, e.y1, rx0, ry0, rx1, ry1) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Returns candidate edge range or Y-slab indices for `part` at latitude `y`.
     #[inline]
     pub fn part_edge_range(&self, part: &PreparedPart) -> Range<usize> {
@@ -574,11 +619,15 @@ impl RegionSpatialIndex {
             }
             for e in self.ring_edges(ring) {
                 let dx = e.x1 - e.x0;
-                // Skip full-circle 360° closure edges or degenerate vertical-in-lon zero spans.
-                if dx == 0.0 || dx.abs() >= 359.999 {
+                // Skip degenerate vertical-in-lon zero spans and sloped 360° seam jumps,
+                // while keeping genuine horizontal 360° parallel edges (e.g. [-180, 180] at const lat).
+                if dx == 0.0 || (dx.abs() >= 359.999 && e.y0 != e.y1) {
                     continue;
                 }
-                let u0 = e.x0.rem_euclid(360.0);
+                let mut u0 = e.x0.rem_euclid(360.0);
+                if u0 == 0.0 && dx < 0.0 {
+                    u0 = 360.0;
+                }
                 let u1 = u0 + dx;
 
                 // Vertical ray at lon = 0+ (equivalently 360+) crosses if min(u) <= 0 < max(u)

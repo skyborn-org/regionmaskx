@@ -187,14 +187,24 @@ pub(crate) fn segment_intersects_aabb(
 }
 
 /// Exact `x` intersection along edge `e` at scanline latitude `y`, avoiding division error at endpoints.
+/// Canonicalizes endpoint ordering by latitude so shared twin edges traversed in opposite directions
+/// compute bit-for-bit identical `x` intersections.
 #[inline]
 fn edge_x_at_y(e: &Edge2D, y: f64) -> f64 {
-    if e.x0 == e.x1 || y == e.y0 {
-        e.x0
-    } else if y == e.y1 {
-        e.x1
+    if e.x0 == e.x1 {
+        return e.x0;
+    }
+    let (ax, ay, bx, by) = if e.y0 <= e.y1 {
+        (e.x0, e.y0, e.x1, e.y1)
     } else {
-        e.x0 + (y - e.y0) * (e.x1 - e.x0) / (e.y1 - e.y0)
+        (e.x1, e.y1, e.x0, e.y0)
+    };
+    if y == ay {
+        ax
+    } else if y == by {
+        bx
+    } else {
+        (ax + (y - ay) * (bx - ax) / (by - ay)).clamp(e.x_min, e.x_max)
     }
 }
 
@@ -208,7 +218,7 @@ pub(crate) fn point_in_part(
     py: f64,
     opts: MaskOptions,
 ) -> bool {
-    if py < part.bbox.min_lat || py > part.bbox.max_lat {
+    if !px.is_finite() || !py.is_finite() || py < part.bbox.min_lat || py > part.bbox.max_lat {
         return false;
     }
     if part.pole_mode != PoleMode::None {
@@ -229,7 +239,7 @@ pub(crate) fn point_in_part(
 }
 
 #[inline]
-fn point_in_nonpolar_part_unwrapped(
+pub(crate) fn point_in_nonpolar_part_unwrapped(
     spatial: &RegionSpatialIndex,
     part: &PreparedPart,
     px: f64,
@@ -344,7 +354,8 @@ fn point_in_polar_part(
                             if d_from_lo <= dx || (cx_lo == cx_hi && ux == cx_lo) {
                                 return true;
                             }
-                        } else if e.y0 != e.y1 && (e.y0 < py) != (e.y1 < py) {
+                        } else if e.y0 != e.y1 && ((e.y0 < py) != (e.y1 < py) || py == e.y0 || py == e.y1)
+                        {
                             let mut cx = edge_x_at_y(e, py).rem_euclid(360.0);
                             if cx == 0.0 {
                                 cx = 360.0;
@@ -596,10 +607,22 @@ fn scanline_row_part<F: FnMut(usize)>(
                         continue;
                     }
                     for e in spatial.ring_edges(ring) {
-                        if e.y0 == e.y1 && e.y0 == y && (e.x1 - e.x0).abs() < 359.999 {
+                        if e.y0 == e.y1 && e.y0 == y {
+                            if (e.x1 - e.x0).abs() >= 359.999 {
+                                for c in 0..n_lon {
+                                    mark_col(c);
+                                }
+                                return;
+                            }
                             let x0w = e.x_min.rem_euclid(360.0);
                             let x1w = x0w + (e.x_max - e.x_min);
                             lon_axis.fill_closed(x0w + delta, x1w + delta, &mut mark_col);
+                        } else if (y == e.y0 || y == e.y1) && (e.x1 - e.x0).abs() < 359.999 {
+                            let mut xv = (if y == e.y0 { e.x0 } else { e.x1 }).rem_euclid(360.0);
+                            if xv == 0.0 {
+                                xv = 360.0;
+                            }
+                            lon_axis.fill_closed(xv + delta, xv + delta, &mut mark_col);
                         }
                     }
                 }
@@ -689,6 +712,16 @@ fn scanline_row_part<F: FnMut(usize)>(
                 for &x_int in &scratch.hole_crossings {
                     let x = x_int + delta;
                     lon_axis.fill_closed(x, x, |c| scratch.part_bits[c] = 1);
+                }
+                for e in spatial.ring_edges(ring) {
+                    if e.y0 == e.y1 && e.y0 == y {
+                        lon_axis.fill_closed(e.x_min + delta, e.x_max + delta, |c| {
+                            scratch.part_bits[c] = 1;
+                        });
+                    } else if y == e.y0 || y == e.y1 {
+                        let xv = if y == e.y0 { e.x0 } else { e.x1 } + delta;
+                        lon_axis.fill_closed(xv, xv, |c| scratch.part_bits[c] = 1);
+                    }
                 }
             }
         }
@@ -989,6 +1022,57 @@ pub fn mask_rectilinear_3d_bool(
     Ok(out)
 }
 
+/// Returns `true` if any polygon part of `reg_idx` may intersect the axis-aligned grid box
+/// `[grid_lon_min, grid_lon_max] × [grid_lat_min, grid_lat_max]`, accounting for `wrap_lon`
+/// and polar-cap topology.
+#[inline]
+pub(crate) fn region_may_intersect_grid(
+    regions: &PreparedRegions,
+    reg_idx: usize,
+    grid_lon_min: f64,
+    grid_lon_max: f64,
+    grid_lat_min: f64,
+    grid_lat_max: f64,
+    wrap_lon: bool,
+) -> bool {
+    let rec = &regions.arena().regions[reg_idx];
+    let p_start = rec.part_start as usize;
+    let p_end = p_start + rec.part_count as usize;
+    let parts = regions.spatial_index().parts();
+    for part in &parts[p_start..p_end] {
+        if part.bbox.max_lat < grid_lat_min || part.bbox.min_lat > grid_lat_max {
+            continue;
+        }
+        if part.pole_mode != PoleMode::None {
+            return true;
+        }
+        if !lon_wrap_shift_range(
+            part.bbox.min_lon,
+            part.bbox.max_lon,
+            grid_lon_min,
+            grid_lon_max,
+            wrap_lon,
+        )
+        .is_empty()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Zeroes a single plane buffer in parallel via `par_chunks_mut` when large enough,
+/// avoiding single-threaded full-buffer `fill(0)`.
+#[inline]
+fn zero_slice_u8(buf: &mut [u8], chunk_hint: usize, parallel: bool) {
+    if parallel && buf.len() >= PAR_WORK_THRESHOLD && rayon::current_num_threads() > 1 {
+        let chunk = chunk_hint.max(4096);
+        buf.par_chunks_mut(chunk).for_each(|c| c.fill(0));
+    } else {
+        buf.fill(0);
+    }
+}
+
 /// Rasterizes a dense 3D `(region, lat, lon)` boolean (`0`/`1` `u8`) mask directly into caller `out`.
 pub fn mask_rectilinear_3d_bool_into(
     regions: &PreparedRegions,
@@ -1015,13 +1099,12 @@ pub fn mask_rectilinear_3d_bool_into(
     }
 
     let (lon_min, lon_max, lon_asc, lon_desc) = inspect_1d_coords(lon)?;
-    let (_, _, _, _) = inspect_1d_coords(lat)?;
+    let (lat_min, lat_max, _, _) = inspect_1d_coords(lat)?;
 
     if total == 0 {
         return Ok(());
     }
 
-    out.fill(0);
     let lon_axis = LonAxis::new(lon, lon_asc, lon_desc);
     let spatial = regions.spatial_index();
     let arena = regions.arena();
@@ -1071,11 +1154,13 @@ pub fn mask_rectilinear_3d_bool_into(
             out.par_chunks_exact_mut(plane)
                 .enumerate()
                 .for_each_init(ScanlineScratch::default, |scratch, (reg_idx, plane_out)| {
+                    plane_out.fill(0);
                     fill_region(reg_idx, plane_out, scratch);
                 });
         } else {
             let mut scratch = ScanlineScratch::default();
             for (reg_idx, plane_out) in out.chunks_exact_mut(plane).enumerate() {
+                zero_slice_u8(plane_out, n_lon, opts.parallel);
                 fill_region(reg_idx, plane_out, &mut scratch);
             }
         }
@@ -1086,6 +1171,18 @@ pub fn mask_rectilinear_3d_bool_into(
         out.par_chunks_exact_mut(plane)
             .enumerate()
             .for_each_init(ScanlineScratch::default, |scratch, (reg_idx, plane_out)| {
+                plane_out.fill(0);
+                if !region_may_intersect_grid(
+                    regions,
+                    reg_idx,
+                    lon_min,
+                    lon_max,
+                    lat_min,
+                    lat_max,
+                    opts.wrap_lon,
+                ) {
+                    return;
+                }
                 let rec = &arena.regions[reg_idx];
                 let p_start = rec.part_start as usize;
                 let p_end = p_start + rec.part_count as usize;
@@ -1113,6 +1210,18 @@ pub fn mask_rectilinear_3d_bool_into(
             });
     } else if should_parallelize_work(n_lat, plane, opts) {
         for (reg_idx, plane_out) in out.chunks_exact_mut(plane).enumerate() {
+            if !region_may_intersect_grid(
+                regions,
+                reg_idx,
+                lon_min,
+                lon_max,
+                lat_min,
+                lat_max,
+                opts.wrap_lon,
+            ) {
+                zero_slice_u8(plane_out, n_lon, true);
+                continue;
+            }
             let rec = &arena.regions[reg_idx];
             let p_start = rec.part_start as usize;
             let p_end = p_start + rec.part_count as usize;
@@ -1120,6 +1229,7 @@ pub fn mask_rectilinear_3d_bool_into(
                 .par_chunks_exact_mut(n_lon)
                 .enumerate()
                 .for_each_init(ScanlineScratch::default, |scratch, (row_idx, row_out)| {
+                    row_out.fill(0);
                     let y = lat[row_idx];
                     for p_idx in p_start..p_end {
                         let part = &spatial.parts()[p_idx];
@@ -1144,6 +1254,18 @@ pub fn mask_rectilinear_3d_bool_into(
     } else {
         let mut scratch = ScanlineScratch::default();
         for (reg_idx, plane_out) in out.chunks_exact_mut(plane).enumerate() {
+            plane_out.fill(0);
+            if !region_may_intersect_grid(
+                regions,
+                reg_idx,
+                lon_min,
+                lon_max,
+                lat_min,
+                lat_max,
+                opts.wrap_lon,
+            ) {
+                continue;
+            }
             let rec = &arena.regions[reg_idx];
             let p_start = rec.part_start as usize;
             let p_end = p_start + rec.part_count as usize;
@@ -1172,6 +1294,330 @@ pub fn mask_rectilinear_3d_bool_into(
     }
 
     Ok(())
+}
+
+struct AllTouchedGrid {
+    lon_edges: Vec<(f64, f64)>,
+    lat_edges: Vec<(f64, f64)>,
+    lon_asc: bool,
+    lat_asc: bool,
+}
+
+/// Evaluates a single region into a lazily allocated `(n_lat, n_lon)` plane, returning `None`
+/// without any dense-plane allocation when the region hits zero grid points.
+#[allow(clippy::too_many_arguments)]
+fn eval_active_bool_region(
+    regions: &PreparedRegions,
+    reg_idx: usize,
+    lat: &[f64],
+    lon_axis: &LonAxis<'_>,
+    lon_min: f64,
+    lon_max: f64,
+    n_lon: usize,
+    plane: usize,
+    opts: MaskOptions,
+    all_touched: Option<&AllTouchedGrid>,
+    scratch: &mut ScanlineScratch,
+) -> Option<(usize, Vec<u8>)> {
+    let spatial = regions.spatial_index();
+    let rec = &regions.arena().regions[reg_idx];
+    let p_start = rec.part_start as usize;
+    let p_end = p_start + rec.part_count as usize;
+    let mut plane_opt: Option<Vec<u8>> = None;
+
+    if let Some(at) = all_touched {
+        for p_idx in p_start..p_end {
+            let part = &spatial.parts()[p_idx];
+            for (row_idx, &y) in lat.iter().enumerate() {
+                if y < part.bbox.min_lat || y > part.bbox.max_lat {
+                    continue;
+                }
+                if let Some(ref mut buf) = plane_opt {
+                    let row_out = &mut buf[row_idx * n_lon..(row_idx + 1) * n_lon];
+                    scanline_row_part(
+                        spatial,
+                        part,
+                        y,
+                        lon_axis,
+                        lon_min,
+                        lon_max,
+                        n_lon,
+                        opts,
+                        scratch,
+                        |c| row_out[c] = 1,
+                    );
+                } else {
+                    let row_base = row_idx * n_lon;
+                    scanline_row_part(
+                        spatial,
+                        part,
+                        y,
+                        lon_axis,
+                        lon_min,
+                        lon_max,
+                        n_lon,
+                        opts,
+                        scratch,
+                        |c| {
+                            let buf = plane_opt.get_or_insert_with(|| vec![0u8; plane]);
+                            buf[row_base + c] = 1;
+                        },
+                    );
+                }
+            }
+            mark_all_touched_part_edges(
+                spatial,
+                part,
+                &at.lon_edges,
+                &at.lat_edges,
+                at.lon_asc,
+                at.lat_asc,
+                lon_min,
+                lon_max,
+                opts,
+                |r, c| {
+                    let buf = plane_opt.get_or_insert_with(|| vec![0u8; plane]);
+                    buf[r * n_lon + c] = 1;
+                },
+            );
+        }
+        return plane_opt.map(|buf| (reg_idx, buf));
+    }
+
+    for p_idx in p_start..p_end {
+        let part = &spatial.parts()[p_idx];
+        for (row_idx, &y) in lat.iter().enumerate() {
+            if y < part.bbox.min_lat || y > part.bbox.max_lat {
+                continue;
+            }
+            if let Some(ref mut buf) = plane_opt {
+                let row_out = &mut buf[row_idx * n_lon..(row_idx + 1) * n_lon];
+                scanline_row_part(
+                    spatial,
+                    part,
+                    y,
+                    lon_axis,
+                    lon_min,
+                    lon_max,
+                    n_lon,
+                    opts,
+                    scratch,
+                    |c| row_out[c] = 1,
+                );
+            } else {
+                let row_base = row_idx * n_lon;
+                scanline_row_part(
+                    spatial,
+                    part,
+                    y,
+                    lon_axis,
+                    lon_min,
+                    lon_max,
+                    n_lon,
+                    opts,
+                    scratch,
+                    |c| {
+                        let buf = plane_opt.get_or_insert_with(|| vec![0u8; plane]);
+                        buf[row_base + c] = 1;
+                    },
+                );
+            }
+        }
+    }
+
+    plane_opt.map(|buf| (reg_idx, buf))
+}
+
+/// Rasterizes only active (non-empty) regions over 1D rectilinear `lon`/`lat` (`drop=True` native fast-path),
+/// returning `(active_region_indices, packed_planes)` without allocating dense planes for empty regions.
+pub fn mask_rectilinear_3d_bool_active(
+    regions: &PreparedRegions,
+    lon: &[f64],
+    lat: &[f64],
+    opts: MaskOptions,
+) -> Result<(Vec<usize>, Vec<u8>), CoreError> {
+    let n_regions = regions.len();
+    let n_lat = lat.len();
+    let n_lon = lon.len();
+    let plane = n_lat
+        .checked_mul(n_lon)
+        .ok_or_else(|| CoreError::InvalidGrid("grid plane size overflow".to_string()))?;
+    let (lon_min, lon_max, lon_asc, lon_desc) = inspect_1d_coords(lon)?;
+    let (lat_min, lat_max, _, _) = inspect_1d_coords(lat)?;
+
+    let all_touched = if opts.edge_rule == EdgeRule::AllTouched {
+        let lon_edges = infer_cell_edges(lon, None)?;
+        let lat_edges = infer_cell_edges(lat, Some((-90.0, 90.0)))?;
+        let lat_asc = n_lat < 2 || lat[1] > lat[0];
+        Some(AllTouchedGrid {
+            lon_edges,
+            lat_edges,
+            lon_asc,
+            lat_asc,
+        })
+    } else {
+        None
+    };
+
+    if n_regions == 0 || plane == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let (q_lon_min, q_lon_max, q_lat_min, q_lat_max) = if let Some(ref at) = all_touched {
+        let (x0, x1) = if at.lon_asc {
+            (at.lon_edges[0].0, at.lon_edges[n_lon - 1].1)
+        } else {
+            (at.lon_edges[n_lon - 1].0, at.lon_edges[0].1)
+        };
+        let (y0, y1) = if at.lat_asc {
+            (at.lat_edges[0].0, at.lat_edges[n_lat - 1].1)
+        } else {
+            (at.lat_edges[n_lat - 1].0, at.lat_edges[0].1)
+        };
+        (x0, x1, y0, y1)
+    } else {
+        (lon_min, lon_max, lat_min, lat_max)
+    };
+
+    let candidate_regions: Vec<usize> = (0..n_regions)
+        .filter(|&r| {
+            region_may_intersect_grid(
+                regions,
+                r,
+                q_lon_min,
+                q_lon_max,
+                q_lat_min,
+                q_lat_max,
+                opts.wrap_lon,
+            )
+        })
+        .collect();
+
+    if candidate_regions.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let lon_axis = LonAxis::new(lon, lon_asc, lon_desc);
+    let spatial = regions.spatial_index();
+    let arena = regions.arena();
+
+    let active_planes: Vec<(usize, Vec<u8>)> = if opts.parallel && candidate_regions.len() >= 8 {
+        candidate_regions
+            .par_iter()
+            .map_init(ScanlineScratch::default, |scratch, &reg_idx| {
+                eval_active_bool_region(
+                    regions,
+                    reg_idx,
+                    lat,
+                    &lon_axis,
+                    lon_min,
+                    lon_max,
+                    n_lon,
+                    plane,
+                    opts,
+                    all_touched.as_ref(),
+                    scratch,
+                )
+            })
+            .flatten()
+            .collect()
+    } else if all_touched.is_none() && should_parallelize_work(n_lat, plane, opts) {
+        let mut out_planes = Vec::new();
+        for &reg_idx in &candidate_regions {
+            let rec = &arena.regions[reg_idx];
+            let p_start = rec.part_start as usize;
+            let p_end = p_start + rec.part_count as usize;
+            let row_hits: Vec<Option<Vec<u8>>> = (0..n_lat)
+                .into_par_iter()
+                .map_init(ScanlineScratch::default, |scratch, row_idx| {
+                    let y = lat[row_idx];
+                    let mut row_opt: Option<Vec<u8>> = None;
+                    for p_idx in p_start..p_end {
+                        let part = &spatial.parts()[p_idx];
+                        if y < part.bbox.min_lat || y > part.bbox.max_lat {
+                            continue;
+                        }
+                        scanline_row_part(
+                            spatial,
+                            part,
+                            y,
+                            &lon_axis,
+                            lon_min,
+                            lon_max,
+                            n_lon,
+                            opts,
+                            scratch,
+                            |c| {
+                                let row_buf = row_opt.get_or_insert_with(|| vec![0u8; n_lon]);
+                                row_buf[c] = 1;
+                            },
+                        );
+                    }
+                    row_opt
+                })
+                .collect();
+            if row_hits.iter().any(|r| r.is_some()) {
+                let mut buf = vec![0u8; plane];
+                buf.par_chunks_exact_mut(n_lon)
+                    .zip(row_hits.into_par_iter())
+                    .for_each(|(dst, src_opt)| {
+                        if let Some(src) = src_opt {
+                            dst.copy_from_slice(&src);
+                        } else {
+                            dst.fill(0);
+                        }
+                    });
+                out_planes.push((reg_idx, buf));
+            }
+        }
+        out_planes
+    } else {
+        let mut scratch = ScanlineScratch::default();
+        candidate_regions
+            .iter()
+            .filter_map(|&reg_idx| {
+                eval_active_bool_region(
+                    regions,
+                    reg_idx,
+                    lat,
+                    &lon_axis,
+                    lon_min,
+                    lon_max,
+                    n_lon,
+                    plane,
+                    opts,
+                    all_touched.as_ref(),
+                    &mut scratch,
+                )
+            })
+            .collect()
+    };
+
+    if active_planes.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    if active_planes.len() == 1 {
+        let (idx, buf) = active_planes.into_iter().next().unwrap();
+        return Ok((vec![idx], buf));
+    }
+
+    let active_indices: Vec<usize> = active_planes.iter().map(|(i, _)| *i).collect();
+    let total = active_planes
+        .len()
+        .checked_mul(plane)
+        .ok_or_else(|| CoreError::InvalidGrid("3D active mask size overflow".to_string()))?;
+    let mut packed = vec![0u8; total];
+    if opts.parallel && total >= PAR_WORK_THRESHOLD && rayon::current_num_threads() > 1 {
+        packed
+            .par_chunks_exact_mut(plane)
+            .zip(active_planes.par_iter())
+            .for_each(|(dst, (_, src))| dst.copy_from_slice(src));
+    } else {
+        for (dst, (_, src)) in packed.chunks_exact_mut(plane).zip(active_planes.iter()) {
+            dst.copy_from_slice(src);
+        }
+    }
+    Ok((active_indices, packed))
 }
 
 /// Rasterizes a CSR sparse 3D boolean mask over 1D rectilinear `lon`/`lat`.

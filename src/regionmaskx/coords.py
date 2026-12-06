@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import threading
 import warnings
 from dataclasses import dataclass
 from typing import Any
@@ -92,6 +94,15 @@ def _find_cf_coord(obj: Any, axis: str, std_name: str, unit_hint: str, fallbacks
     )
 
 
+def detect_coord_pair(obj: Any, *, use_cf: bool | None = None) -> tuple[Any, Any]:
+    """Locate ``(lon, lat)`` coordinate objects on an xarray DataArray/Dataset."""
+    if use_cf is False:
+        return obj.coords["lon"], obj.coords["lat"]
+    lon_obj = _find_cf_coord(obj, "X", "longitude", "degrees_east", _LON_CANDIDATES)
+    lat_obj = _find_cf_coord(obj, "Y", "latitude", "degrees_north", _LAT_CANDIDATES)
+    return lon_obj, lat_obj
+
+
 def extract_grid_coords(
     lon_or_obj: Any,
     lat: Any = None,
@@ -108,12 +119,7 @@ def extract_grid_coords(
                 "When passing NumPy arrays, both 'lon' and 'lat' must be provided; "
                 "pass an xarray DataArray/Dataset for single-argument coordinate detection."
             )
-        if use_cf is False:
-            lon_obj = lon_or_obj.coords["lon"]
-            lat_obj = lon_or_obj.coords["lat"]
-        else:
-            lon_obj = _find_cf_coord(lon_or_obj, "X", "longitude", "degrees_east", _LON_CANDIDATES)
-            lat_obj = _find_cf_coord(lon_or_obj, "Y", "latitude", "degrees_north", _LAT_CANDIDATES)
+        lon_obj, lat_obj = detect_coord_pair(lon_or_obj, use_cf=use_cf)
     else:
         lon_obj = lon_or_obj
         lat_obj = lat
@@ -414,4 +420,360 @@ def dask_mask_rectilinear(
         dims=("region", lat_dim, lon_dim),
         coords=coords,
         name="mask",
+    )
+
+
+def _finalize_mean_chunk(arr: np.ndarray) -> np.ndarray:
+    """Convert stacked ``(..., 2, n_regions)`` ``(weighted_sum, weight_sum)`` into NaN-safe mean."""
+    w_val = arr[..., 0, :]
+    w_sum = arr[..., 1, :]
+    out = np.full(w_val.shape, np.nan, dtype=np.float64)
+    np.divide(w_val, w_sum, out=out, where=(w_sum > 0.0))
+    return out
+
+
+def dask_reduce(
+    prepared: Any,
+    da_ordered: Any,
+    grid: GridCoords,
+    *,
+    kind: str,
+    weights: Any = None,
+    cos_lat: bool = False,
+    fractional: bool = False,
+    area_mode: str = "spherical",
+    edge_rule: str = "regionmask",
+    wrap_lon: bool = True,
+    use_overlap_resolution: bool = True,
+    parallel: bool = True,
+    region_coords: dict[str, Any] | None = None,
+    rs_plan: Any | None = None,
+) -> Any:
+    """Two-stage lazy streaming regional reduction over Dask-backed xarray DataArrays.
+
+    Supports leading chunks (``time``, ``member``, ``level``, etc.) and spatial chunks
+    (``lat``, ``lon`` / ``y``, ``x`` / ``cell``) without calling ``.compute()``.
+    """
+    import dask.array as da
+    import xarray as xr
+
+    dask_arr = da_ordered.data
+    n_reg = len(prepared)
+    sdim = 1 if grid.kind == "unstructured" else 2
+    n_lead = da_ordered.ndim - sdim
+    lead_dims = tuple(da_ordered.dims[:n_lead])
+    lead_axes = tuple(range(n_lead))
+    spatial_chunks = dask_arr.chunks[n_lead:]
+    single_spatial_chunk = all(len(c) == 1 for c in spatial_chunks)
+
+    def _compile_plan(
+        lon_blk: NDArray[np.float64],
+        lat_blk: NDArray[np.float64],
+        w_blk: NDArray[Any] | None,
+    ) -> Any:
+        if grid.kind == "rectilinear":
+            return prepared.compile_rectilinear_plan(
+                lon_blk,
+                lat_blk,
+                weights=w_blk,
+                fractional=fractional,
+                cos_lat=cos_lat,
+                area_mode=area_mode,
+                edge_rule=edge_rule,
+                wrap_lon=wrap_lon,
+                use_overlap_resolution=use_overlap_resolution,
+                parallel=parallel,
+            )
+        if grid.kind == "curvilinear":
+            return prepared.compile_curvilinear_plan(
+                lon_blk,
+                lat_blk,
+                weights=w_blk,
+                cos_lat=cos_lat,
+                area_mode=area_mode,
+                edge_rule=edge_rule,
+                wrap_lon=wrap_lon,
+                use_overlap_resolution=use_overlap_resolution,
+                parallel=parallel,
+            )
+        return prepared.compile_unstructured_plan(
+            lon_blk,
+            lat_blk,
+            weights=w_blk,
+            cos_lat=cos_lat,
+            area_mode=area_mode,
+            edge_rule=edge_rule,
+            wrap_lon=wrap_lon,
+            use_overlap_resolution=use_overlap_resolution,
+            parallel=parallel,
+        )
+
+    if single_spatial_chunk:
+        if rs_plan is None:
+            w_np: NDArray[Any] | None = None
+            if weights is not None:
+                w_raw = getattr(weights, "data", weights)
+                if hasattr(w_raw, "compute"):
+                    w_raw = w_raw.compute()
+                w_np = np.asarray(w_raw)
+            rs_plan = _compile_plan(grid.lon, grid.lat, w_np)
+
+        reg_ax = n_lead
+
+        def _single_chunk_worker(blk: np.ndarray) -> np.ndarray:
+            arr = np.asarray(blk)
+            if arr.dtype not in (np.float32, np.float64):
+                arr = arr.astype(np.float64, copy=False)
+            return rs_plan.reduce(arr, kind=kind, parallel=parallel)
+
+        out_da = da.blockwise(
+            _single_chunk_worker,
+            (*lead_axes, reg_ax),
+            dask_arr,
+            tuple(range(da_ordered.ndim)),
+            new_axes={reg_ax: n_reg},
+            concatenate=True,
+            dtype=np.float64,
+            meta=np.empty((0,) * (n_lead + 1), dtype=np.float64),
+        )
+    elif grid.kind == "rectilinear" and fractional:
+        # Exact full-grid cell-edge fractional overlap sliced lazily per (lat, lon) chunk
+        # so non-uniform grids and size-1 chunks remain bit-identical to eager reduction.
+        if rs_plan is None:
+            w_np_frac: NDArray[Any] | None = None
+            if weights is not None:
+                w_raw = getattr(weights, "data", weights)
+                if hasattr(w_raw, "compute"):
+                    w_raw = w_raw.compute()
+                w_np_frac = np.asarray(w_raw)
+            rs_plan = _compile_plan(grid.lon, grid.lat, w_np_frac)
+
+        lat_ax, lon_ax = n_lead, n_lead + 1
+        lat_idx_dask = da.from_array(np.arange(grid.lat.size, dtype=np.int64), chunks=(spatial_chunks[0],))
+        lon_idx_dask = da.from_array(np.arange(grid.lon.size, dtype=np.int64), chunks=(spatial_chunks[1],))
+        slice_cache: dict[tuple[int, int, int, int], Any] = {}
+        slice_lock = threading.Lock()
+
+        def _frac_chunk_worker(
+            data_blk: np.ndarray,
+            lat_idx_blk: np.ndarray,
+            lon_idx_blk: np.ndarray,
+        ) -> np.ndarray:
+            r0 = int(lat_idx_blk[0])
+            r1 = r0 + int(lat_idx_blk.size)
+            c0 = int(lon_idx_blk[0])
+            c1 = c0 + int(lon_idx_blk.size)
+            skey = (r0, r1, c0, c1)
+            with slice_lock:
+                plan = slice_cache.get(skey)
+            if plan is None:
+                plan = rs_plan.slice_rectilinear(r0, r1, c0, c1)
+                with slice_lock:
+                    if len(slice_cache) < 256:
+                        slice_cache[skey] = plan
+            arr = np.asarray(data_blk)
+            if arr.dtype not in (np.float32, np.float64):
+                arr = arr.astype(np.float64, copy=False)
+            lead_blk_shape = arr.shape[:n_lead]
+            if kind == "mean":
+                res = plan.partial_mean(arr, parallel=parallel)
+                return res.reshape(*lead_blk_shape, 1, 1, 2, n_reg)
+            res = plan.reduce(arr, kind=kind, parallel=parallel)
+            return res.reshape(*lead_blk_shape, 1, 1, n_reg)
+
+        spatial_sum_axes_frac = (lat_ax, lon_ax)
+        if kind == "mean":
+            stat_ax = n_lead + 2
+            reg_ax = stat_ax + 1
+            out_ind_frac = (*lead_axes, lat_ax, lon_ax, stat_ax, reg_ax)
+            new_axes_frac = {stat_ax: 2, reg_ax: n_reg}
+        else:
+            reg_ax = n_lead + 2
+            out_ind_frac = (*lead_axes, lat_ax, lon_ax, reg_ax)
+            new_axes_frac = {reg_ax: n_reg}
+
+        partial = da.blockwise(
+            _frac_chunk_worker,
+            out_ind_frac,
+            dask_arr,
+            tuple(range(da_ordered.ndim)),
+            lat_idx_dask,
+            (lat_ax,),
+            lon_idx_dask,
+            (lon_ax,),
+            adjust_chunks={lat_ax: 1, lon_ax: 1},
+            new_axes=new_axes_frac,
+            dtype=np.float64,
+            meta=np.empty((0,) * len(out_ind_frac), dtype=np.float64),
+        )
+        combined = partial.sum(axis=spatial_sum_axes_frac)
+        if kind == "mean":
+            out_da = da.map_blocks(
+                _finalize_mean_chunk,
+                combined,
+                drop_axis=n_lead,
+                dtype=np.float64,
+                meta=np.empty((0,) * (n_lead + 1), dtype=np.float64),
+            )
+        else:
+            out_da = combined
+    else:
+        # Multi-spatial-chunk streaming: emit per-chunk partial stats, sum lazily, then finalize.
+        chunk_cache: dict[tuple[Any, ...], Any] = {}
+        cache_lock = threading.Lock()
+
+        def _get_chunk_plan(
+            lon_blk: np.ndarray,
+            lat_blk: np.ndarray,
+            w_blk: np.ndarray | None,
+        ) -> Any:
+            w_digest = (
+                hashlib.blake2b(
+                    np.ascontiguousarray(w_blk, dtype=np.float64).tobytes(),
+                    digest_size=16,
+                ).digest()
+                if w_blk is not None
+                else None
+            )
+            key = (lon_blk.tobytes(), lat_blk.tobytes(), w_digest)
+            with cache_lock:
+                plan = chunk_cache.get(key)
+            if plan is not None:
+                return plan
+            lon_c = np.ascontiguousarray(lon_blk, dtype=np.float64)
+            lat_c = np.ascontiguousarray(lat_blk, dtype=np.float64)
+            plan = _compile_plan(lon_c, lat_c, w_blk)
+            with cache_lock:
+                if len(chunk_cache) < 256:
+                    chunk_cache[key] = plan
+            return plan
+
+        def _make_worker(has_weights: bool) -> Any:
+            def _multi_chunk_worker(
+                data_blk: np.ndarray,
+                lat_blk: np.ndarray,
+                lon_blk: np.ndarray,
+                *extra: np.ndarray,
+            ) -> np.ndarray:
+                w_blk = extra[0] if has_weights else None
+                plan = _get_chunk_plan(lon_blk, lat_blk, w_blk)
+                arr = np.asarray(data_blk)
+                if arr.dtype not in (np.float32, np.float64):
+                    arr = arr.astype(np.float64, copy=False)
+                lead_blk_shape = arr.shape[:n_lead]
+                if kind == "mean":
+                    res = plan.partial_mean(arr, parallel=parallel)
+                    return res.reshape(*lead_blk_shape, *(1,) * sdim, 2, n_reg)
+                res = plan.reduce(arr, kind=kind, parallel=parallel)
+                return res.reshape(*lead_blk_shape, *(1,) * sdim, n_reg)
+
+            return _multi_chunk_worker
+
+        if grid.kind == "rectilinear":
+            lat_ax, lon_ax = n_lead, n_lead + 1
+            lat_dask = da.from_array(grid.lat, chunks=(spatial_chunks[0],))
+            lon_dask = da.from_array(grid.lon, chunks=(spatial_chunks[1],))
+            args: list[Any] = [
+                dask_arr,
+                tuple(range(da_ordered.ndim)),
+                lat_dask,
+                (lat_ax,),
+                lon_dask,
+                (lon_ax,),
+            ]
+            adjust = {lat_ax: 1, lon_ax: 1}
+            spatial_sum_axes: tuple[int, ...] = (lat_ax, lon_ax)
+        elif grid.kind == "curvilinear":
+            y_ax, x_ax = n_lead, n_lead + 1
+            lat_dask = da.from_array(grid.lat, chunks=spatial_chunks)
+            lon_dask = da.from_array(grid.lon, chunks=spatial_chunks)
+            args = [
+                dask_arr,
+                tuple(range(da_ordered.ndim)),
+                lat_dask,
+                (y_ax, x_ax),
+                lon_dask,
+                (y_ax, x_ax),
+            ]
+            adjust = {y_ax: 1, x_ax: 1}
+            spatial_sum_axes = (y_ax, x_ax)
+        else:
+            cell_ax = n_lead
+            lat_dask = da.from_array(grid.lat, chunks=(spatial_chunks[0],))
+            lon_dask = da.from_array(grid.lon, chunks=(spatial_chunks[0],))
+            args = [
+                dask_arr,
+                tuple(range(da_ordered.ndim)),
+                lat_dask,
+                (cell_ax,),
+                lon_dask,
+                (cell_ax,),
+            ]
+            adjust = {cell_ax: 1}
+            spatial_sum_axes = (cell_ax,)
+
+        has_weights = weights is not None
+        if has_weights:
+            w_raw = getattr(weights, "data", weights)
+            if is_dask_collection(w_raw):
+                if w_raw.ndim == 1:
+                    w_dask = w_raw.rechunk((spatial_chunks[0],))
+                    w_ind: tuple[int, ...] = (n_lead,)
+                else:
+                    w_dask = w_raw.rechunk(spatial_chunks)
+                    w_ind = (n_lead, n_lead + 1)
+            else:
+                w_arr = np.asarray(w_raw)
+                if w_arr.ndim == 1:
+                    w_dask = da.from_array(w_arr, chunks=(spatial_chunks[0],))
+                    w_ind = (n_lead,)
+                else:
+                    w_dask = da.from_array(w_arr, chunks=spatial_chunks)
+                    w_ind = (n_lead, n_lead + 1)
+            args.extend([w_dask, w_ind])
+
+        if kind == "mean":
+            stat_ax = n_lead + sdim
+            reg_ax = stat_ax + 1
+            out_ind = (*lead_axes, *spatial_sum_axes, stat_ax, reg_ax)
+            new_axes = {stat_ax: 2, reg_ax: n_reg}
+        else:
+            reg_ax = n_lead + sdim
+            out_ind = (*lead_axes, *spatial_sum_axes, reg_ax)
+            new_axes = {reg_ax: n_reg}
+
+        partial = da.blockwise(
+            _make_worker(has_weights),
+            out_ind,
+            *args,
+            adjust_chunks=adjust,
+            new_axes=new_axes,
+            dtype=np.float64,
+            meta=np.empty((0,) * len(out_ind), dtype=np.float64),
+        )
+        combined = partial.sum(axis=spatial_sum_axes)
+        if kind == "mean":
+            out_da = da.map_blocks(
+                _finalize_mean_chunk,
+                combined,
+                drop_axis=n_lead,
+                dtype=np.float64,
+                meta=np.empty((0,) * (n_lead + 1), dtype=np.float64),
+            )
+        else:
+            out_da = combined
+
+    lead_coords = {
+        cname: cval
+        for cname, cval in da_ordered.coords.items()
+        if all(d in lead_dims for d in cval.dims)
+    }
+    if region_coords:
+        lead_coords.update(region_coords)
+    return xr.DataArray(
+        out_da,
+        dims=(*lead_dims, "region"),
+        coords=lead_coords,
+        name=getattr(da_ordered, "name", None),
+        attrs=dict(getattr(da_ordered, "attrs", {})),
     )

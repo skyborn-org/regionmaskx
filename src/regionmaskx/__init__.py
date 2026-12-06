@@ -31,6 +31,7 @@ except ImportError:  # pragma: no cover
 
 _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "Regions": ("regionmaskx.core", "Regions"),
+    "ReductionPlan": ("regionmaskx.core", "ReductionPlan"),
     "_OneRegion": ("regionmaskx.core", "_OneRegion"),
     "from_geopandas": ("regionmaskx.core", "from_geopandas"),
     "mask_geopandas": ("regionmaskx.core", "mask_geopandas"),
@@ -67,6 +68,7 @@ def __dir__() -> list[str]:
 __all__ = [
     "__version__",
     "Regions",
+    "ReductionPlan",
     "_OneRegion",
     "defined_regions",
     "register_provider",

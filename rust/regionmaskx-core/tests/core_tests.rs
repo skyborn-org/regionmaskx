@@ -636,3 +636,328 @@ fn test_into_apis_and_single_timestep_large_nnz_parallel_reduce() {
         .unwrap();
     assert_eq!(par_cnt, seq_cnt);
 }
+
+#[test]
+fn test_rectilinear_3d_bool_and_frac_active_drop_parity() {
+    // 10 regions: some active, some bbox-disjoint, some bbox-overlapping yet hitting 0 grid points.
+    let mut b = RegionArenaBuilder::new();
+    // 0: Disjoint far west
+    b.push_region(0, "FarWest", "FW", None, &[(&[-100.0, -90.0, -90.0, -100.0], &[0.0, 0.0, 10.0, 10.0], vec![])]).unwrap();
+    // 1: Active box in [0, 20] x [0, 20]
+    b.push_region(1, "Active1", "A1", None, &[(&[0.0, 20.0, 20.0, 0.0], &[0.0, 0.0, 20.0, 20.0], vec![])]).unwrap();
+    // 2: BBox overlaps grid [0..40], yet tiny island strictly between grid points (5.2..5.4)
+    b.push_region(2, "BetweenGrid", "BG", None, &[(&[5.2, 5.4, 5.4, 5.2], &[5.2, 5.2, 5.4, 5.4], vec![])]).unwrap();
+    // 3: Active diagonal triangle
+    b.push_region(3, "ActiveTri", "A3", None, &[(&[15.0, 35.0, 25.0], &[10.0, 10.0, 30.0], vec![])]).unwrap();
+    // 4..9: Disjoint regions to exercise parallel n_regions >= 8 paths
+    for idx in 4..10 {
+        let x0 = 100.0 + (idx as f64) * 5.0;
+        b.push_region(idx, format!("Empty{idx}"), format!("E{idx}"), None, &[(&[x0, x0 + 2.0, x0 + 2.0, x0], &[0.0, 0.0, 2.0, 2.0], vec![])]).unwrap();
+    }
+    let regions = PreparedRegions::new(b.build()).unwrap();
+
+    let lon: Vec<f64> = (0..40).map(|i| 0.5 + (i as f64)).collect();
+    let lat: Vec<f64> = (0..36).map(|i| 0.5 + (i as f64)).collect();
+    let plane = lat.len() * lon.len();
+
+    for parallel in [false, true] {
+        for rule in [EdgeRule::Regionmask, EdgeRule::Inclusive, EdgeRule::AllTouched] {
+            let opts = MaskOptions {
+                edge_rule: rule,
+                area_mode: AreaMode::Spherical,
+                parallel,
+                ..Default::default()
+            };
+
+            let dense_bool = regions.mask_rectilinear_3d_bool(&lon, &lat, opts).unwrap();
+            let (active_b, packed_b) = regions.mask_rectilinear_3d_bool_active(&lon, &lat, opts).unwrap();
+
+            let expected_active_b: Vec<usize> = (0..regions.len())
+                .filter(|&r| dense_bool[r * plane..(r + 1) * plane].iter().any(|&v| v != 0))
+                .collect();
+            assert_eq!(active_b, expected_active_b, "bool active mismatch for {rule:?}");
+            assert_eq!(packed_b.len(), active_b.len() * plane);
+            for (k, &r) in active_b.iter().enumerate() {
+                assert_eq!(
+                    &packed_b[k * plane..(k + 1) * plane],
+                    &dense_bool[r * plane..(r + 1) * plane]
+                );
+            }
+
+            let dense_frac = regions.mask_rectilinear_3d_frac(&lon, &lat, opts).unwrap();
+            let (active_f, packed_f) = regions.mask_rectilinear_3d_frac_active(&lon, &lat, opts).unwrap();
+            let expected_active_f: Vec<usize> = (0..regions.len())
+                .filter(|&r| dense_frac[r * plane..(r + 1) * plane].iter().any(|&v| v > 0.0))
+                .collect();
+            assert_eq!(active_f, expected_active_f, "frac active mismatch for {rule:?}");
+            assert_eq!(packed_f.len(), active_f.len() * plane);
+            for (k, &r) in active_f.iter().enumerate() {
+                assert_eq!(
+                    &packed_f[k * plane..(k + 1) * plane],
+                    &dense_frac[r * plane..(r + 1) * plane]
+                );
+            }
+        }
+    }
+
+    // Dirty buffer test on _into APIs with < 8 regions and large plane (row-parallel zeroing)
+    let single = build_box_regions(&[(0, "Only", BBox::new(5.0, 5.0, 15.0, 15.0))]);
+    let big_lon: Vec<f64> = (0..100).map(|i| (i as f64) * 0.5).collect();
+    let big_lat: Vec<f64> = (0..70).map(|i| (i as f64) * 0.5).collect();
+    let big_plane = big_lon.len() * big_lat.len();
+    let opts = MaskOptions {
+        parallel: true,
+        area_mode: AreaMode::Spherical,
+        ..Default::default()
+    };
+    let mut dirty_b = vec![255u8; big_plane];
+    single.mask_rectilinear_3d_bool_into(&big_lon, &big_lat, opts, &mut dirty_b).unwrap();
+    let (act_s_b, pack_s_b) = single.mask_rectilinear_3d_bool_active(&big_lon, &big_lat, opts).unwrap();
+    assert_eq!(act_s_b, vec![0]);
+    assert_eq!(dirty_b, pack_s_b);
+
+    let mut dirty_f = vec![99.0f32; big_plane];
+    single.mask_rectilinear_3d_frac_into(&big_lon, &big_lat, opts, &mut dirty_f).unwrap();
+    let (act_s_f, pack_s_f) = single.mask_rectilinear_3d_frac_active(&big_lon, &big_lat, opts).unwrap();
+    assert_eq!(act_s_f, vec![0]);
+    assert_eq!(dirty_f, pack_s_f);
+}
+
+#[test]
+fn test_curvilinear_8x8_arbitrary_polygon_fast_fill_and_3d_overlaps() {
+    // Non-rectangular polygon with a hole + overlapping triangle to exercise:
+    // 1) arbitrary-polygon 8x8 tile fast-fill (including hole-edge exclusion)
+    // 2) overlapping lowest-rank tile fast-fill
+    // 3) native 3D curvilinear & unstructured overlap-preserving masks
+    // 4) build_curvilinear_reduction_plan parity with build_unstructured_reduction_plan
+    let mut b = RegionArenaBuilder::new();
+    // Region 0: Large octagon [0..40] x [0..40] with hole [15..25] x [15..25]
+    let oct_x = [10.0, 30.0, 40.0, 40.0, 30.0, 10.0, 0.0, 0.0];
+    let oct_y = [0.0, 0.0, 10.0, 30.0, 40.0, 40.0, 30.0, 10.0];
+    let hole_x = [15.0, 25.0, 25.0, 15.0];
+    let hole_y = [15.0, 15.0, 25.0, 25.0];
+    b.push_region(0, "OctHole", "OH", None, &[(&oct_x, &oct_y, vec![(&hole_x, &hole_y)])]).unwrap();
+    // Region 1: Smaller rotated diamond overlapping inside [5..20] x [5..20]
+    let dia_x = [12.5, 20.0, 12.5, 5.0];
+    let dia_y = [5.0, 12.5, 20.0, 12.5];
+    b.push_region(1, "Diamond", "DM", None, &[(&dia_x, &dia_y, vec![])]).unwrap();
+    let regions = PreparedRegions::new(b.build()).unwrap();
+
+    // 72x72 curvilinear grid (>= 4096 cells -> exercises parallel path as well)
+    let n_lat = 72usize;
+    let n_lon = 72usize;
+    let total = n_lat * n_lon;
+    let mut lon2d = Vec::with_capacity(total);
+    let mut lat2d = Vec::with_capacity(total);
+    for r in 0..n_lat {
+        for c in 0..n_lon {
+            lon2d.push(-2.0 + (c as f64) * 0.65 + (r as f64) * 0.05);
+            lat2d.push(-2.0 + (r as f64) * 0.65 - (c as f64) * 0.03);
+        }
+    }
+
+    for use_ov in [true, false] {
+        for parallel in [false, true] {
+            let opts = MaskOptions {
+                use_overlap_resolution: use_ov,
+                parallel,
+                ..Default::default()
+            };
+            let curvi_i32 = regions.mask_curvilinear_i32(&lon2d, &lat2d, (n_lat, n_lon), opts).unwrap();
+            let unstr_i32 = regions.mask_unstructured_i32(&lon2d, &lat2d, opts).unwrap();
+            assert_eq!(curvi_i32, unstr_i32, "2D curvi vs unstr mismatch (use_ov={use_ov})");
+
+            let curvi_3d = regions.mask_curvilinear_3d_bool(&lon2d, &lat2d, (n_lat, n_lon), opts).unwrap();
+            let unstr_3d = regions.mask_unstructured_3d_bool(&lon2d, &lat2d, opts).unwrap();
+            assert_eq!(curvi_3d, unstr_3d, "3D curvi vs unstr mismatch");
+
+            // Check overlap preservation at points inside both OctHole and Diamond (e.g. around (10, 12))
+            let mut found_overlap = false;
+            for i in 0..total {
+                let in_r0 = curvi_3d[i];
+                let in_r1 = curvi_3d[total + i];
+                if in_r0 == 1 && in_r1 == 1 {
+                    found_overlap = true;
+                    // In 2D: use_ov=true -> smaller bbox (Diamond = 1) wins; use_ov=false -> index 0 wins.
+                    assert_eq!(curvi_i32[i], if use_ov { 1 } else { 0 });
+                }
+            }
+            assert!(found_overlap);
+        }
+    }
+
+    // Verify build_curvilinear_reduction_plan parity with build_unstructured_reduction_plan
+    let opts = MaskOptions::default();
+    let weights: Vec<f64> = (0..total).map(|i| 1.0 + ((i % 7) as f64) * 0.1).collect();
+    let plan_c = regions
+        .build_curvilinear_reduction_plan(&lon2d, &lat2d, (n_lat, n_lon), Some(&weights), true, opts)
+        .unwrap();
+    let plan_u = regions
+        .build_unstructured_reduction_plan(&lon2d, &lat2d, Some(&weights), true, opts)
+        .unwrap();
+    assert_eq!(plan_c, plan_u);
+
+    let data_f32: Vec<f32> = (0..2 * total)
+        .map(|i| if i % 19 == 0 { f32::NAN } else { (i % 41) as f32 * 0.25 })
+        .collect();
+    let data_f64: Vec<f64> = data_f32.iter().map(|&v| v as f64).collect();
+    for kind in [ReductionKind::Mean, ReductionKind::Sum, ReductionKind::Count] {
+        let rc = plan_c.reduce_f32(&data_f32, 2, kind, true).unwrap();
+        let ru = plan_u.reduce_f64(&data_f64, 2, kind, false).unwrap();
+        for (a, b) in rc.iter().zip(ru.iter()) {
+            assert!((a - b).abs() < 1e-10);
+        }
+    }
+}
+
+#[test]
+fn test_shared_boundaries_collinear_vertices_and_overlap_tie_breaking() {
+    // 1) Shared horizontal, vertical, sloped diagonal edges (opposite winding), triple junction,
+    //    and collinear intermediate vertices.
+    let mut b = RegionArenaBuilder::new();
+    // Region 0 (BL): [0, 10] x [0, 10] with collinear vertices (5, 10) and (10, 5)
+    b.push_region(
+        0,
+        "BL",
+        "BL",
+        None,
+        &[(&[0.0, 10.0, 10.0, 10.0, 5.0, 0.0], &[0.0, 0.0, 5.0, 10.0, 10.0, 10.0], vec![])],
+    )
+    .unwrap();
+    // Region 1 (BR-lower): triangle (10, 0) -> (20, 0) -> (20, 10) -> (10, 0)? Wait:
+    // Split [10, 20] x [0, 10] along diagonal (10, 0) <-> (20, 10) in OPPOSITE winding!
+    // Lower-right triangle (CCW): (10, 0) -> (20, 0) -> (20, 10)
+    b.push_region(
+        1,
+        "BR_Low",
+        "BRL",
+        None,
+        &[(&[10.0, 20.0, 20.0], &[0.0, 0.0, 10.0], vec![])],
+    )
+    .unwrap();
+    // Upper-left triangle of BR (CW reversed edge (20, 10) -> (10, 0)): (10, 0) -> (20, 10) -> (10, 10) -> (10, 5)
+    b.push_region(
+        2,
+        "BR_High",
+        "BRH",
+        None,
+        &[(&[20.0, 10.0, 10.0, 10.0], &[10.0, 0.0, 5.0, 10.0], vec![])],
+    )
+    .unwrap();
+    // Region 3 (Top): [0, 20] x [10, 20] sharing horizontal y=10 with BL and BR_High
+    b.push_region(
+        3,
+        "Top",
+        "TP",
+        None,
+        &[(&[0.0, 5.0, 10.0, 20.0, 20.0, 0.0], &[10.0, 10.0, 10.0, 10.0, 20.0, 20.0], vec![])],
+    )
+    .unwrap();
+    let part_reg = PreparedRegions::new(b.build()).unwrap();
+
+    let lon = [0.0, 5.0, 10.0, 13.0, 15.0, 20.0];
+    let lat = [0.0, 3.0, 5.0, 10.0, 15.0, 20.0];
+    let plane = lon.len() * lat.len();
+    let opts = MaskOptions {
+        edge_rule: EdgeRule::Regionmask,
+        ..Default::default()
+    };
+
+    let m2d = part_reg.mask_rectilinear_i32(&lon, &lat, opts).unwrap();
+    let m3d = part_reg.mask_rectilinear_3d_bool(&lon, &lat, opts).unwrap();
+
+    let mut g_lon = Vec::with_capacity(plane);
+    let mut g_lat = Vec::with_capacity(plane);
+    for &y in &lat {
+        for &x in &lon {
+            g_lon.push(x);
+            g_lat.push(y);
+        }
+    }
+    let u2d = part_reg.mask_unstructured_i32(&g_lon, &g_lat, opts).unwrap();
+    let c2d = part_reg.mask_curvilinear_i32(&g_lon, &g_lat, (lat.len(), lon.len()), opts).unwrap();
+    assert_eq!(m2d, u2d);
+    assert_eq!(m2d, c2d);
+
+    // Every point in (0, 20] x (0, 20] must belong to EXACTLY 1 region (0 gaps, 0 overlaps)!
+    for (r, &y) in lat.iter().enumerate() {
+        for (c, &x) in lon.iter().enumerate() {
+            let idx = r * lon.len() + c;
+            let count: u8 = (0..4).map(|reg| m3d[reg * plane + idx]).sum();
+            if x > 0.0 && x <= 20.0 && y > 0.0 && y <= 20.0 {
+                assert_eq!(count, 1, "partition failed at ({x}, {y}): count={count}");
+            } else {
+                assert_eq!(count, 0, "outside point hit at ({x}, {y})");
+            }
+        }
+    }
+    // Check shared diagonal points (13.0, 3.0) and (15.0, 5.0): must belong to BR_High (region 2)!
+    assert_eq!(m2d[6 + 3], 2);
+    assert_eq!(m2d[2 * 6 + 4], 2);
+    // Triple junction (10.0, 10.0) must belong to BL (region 0)!
+    assert_eq!(m2d[3 * 6 + 2], 0);
+    // Shared horizontal edge (15.0, 10.0) must belong to BR_High/BR_Low (not Top):
+    // Wait: at (15.0, 10.0), diagonal is at x=20, so (10, 20] is BR_High (2)!
+    assert_eq!(m2d[3 * 6 + 4], 2);
+
+    // 2) Explicit 4-vertex 360° polar cap boxes without intermediate vertices
+    let mut pb = RegionArenaBuilder::new();
+    pb.push_region(0, "SouthBox", "SB", None, &[(&[-180.0, 180.0, 180.0, -180.0], &[-90.0, -90.0, -70.0, -70.0], vec![])]).unwrap();
+    pb.push_region(1, "NorthBox", "NB", None, &[(&[0.0, 360.0, 360.0, 0.0], &[70.0, 70.0, 90.0, 90.0], vec![])]).unwrap();
+    let polar_reg = PreparedRegions::new(pb.build()).unwrap();
+    let p_lon_180 = [-180.0, -45.0, 0.0, 90.0, 180.0];
+    let p_lon_360 = [0.0, 90.0, 180.0, 270.0, 360.0];
+    let p_lat = [-90.0, -80.0, -70.0, 0.0, 70.0, 80.0, 90.0];
+    for p_lon in [&p_lon_180, &p_lon_360] {
+        let pm = polar_reg.mask_rectilinear_i32(p_lon, &p_lat, opts).unwrap();
+        // -90, -80, -70 -> SouthBox (0); 0 -> -1; 70 (bottom edge) -> -1; 80, 90 -> NorthBox (1)
+        assert_eq!(&pm[0..5], &[0, 0, 0, 0, 0]);
+        assert_eq!(&pm[5..10], &[0, 0, 0, 0, 0]);
+        assert_eq!(&pm[10..15], &[0, 0, 0, 0, 0]);
+        assert_eq!(&pm[15..20], &[-1, -1, -1, -1, -1]);
+        assert_eq!(&pm[20..25], &[-1, -1, -1, -1, -1]);
+        assert_eq!(&pm[25..30], &[1, 1, 1, 1, 1]);
+        assert_eq!(&pm[30..35], &[1, 1, 1, 1, 1]);
+    }
+
+    // 3) Non-polar antimeridian ring with explicit +180 -> -180 seam vertices
+    let mut ab = RegionArenaBuilder::new();
+    ab.push_region(0, "Seam", "SM", None, &[(&[175.0, 180.0, -180.0, -175.0, -175.0, 175.0], &[-10.0, -10.0, -10.0, -10.0, 10.0, 10.0], vec![])]).unwrap();
+    let seam_reg = PreparedRegions::new(ab.build()).unwrap();
+    let s_lon = [-180.0, -176.0, 0.0, 176.0, 180.0];
+    let s_lat = [0.0];
+    let sm = seam_reg.mask_rectilinear_i32(&s_lon, &s_lat, opts).unwrap();
+    assert_eq!(sm, vec![0, 0, -1, 0, 0]);
+
+    // 4) Overlapping PRUDENCE-style boxes: use_overlap_resolution = true vs false
+    let ov_boxes = build_box_regions(&[
+        (0, "Outer", BBox::new(0.0, 0.0, 20.0, 20.0)),
+        (1, "Inner", BBox::new(5.0, 5.0, 15.0, 15.0)),
+    ]);
+    let ov_lon = [2.0, 10.0];
+    let ov_lat = [2.0, 10.0];
+    let m_res_true = ov_boxes
+        .mask_rectilinear_i32(
+            &ov_lon,
+            &ov_lat,
+            MaskOptions {
+                use_overlap_resolution: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let m_res_false = ov_boxes
+        .mask_rectilinear_i32(
+            &ov_lon,
+            &ov_lat,
+            MaskOptions {
+                use_overlap_resolution: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    // (2, 2), (10, 2), (2, 10) are in Outer only -> 0;
+    // (10, 10) is in both Outer and Inner: true -> Inner (1, smaller bbox), false -> Outer (0, first index)
+    assert_eq!(m_res_true, vec![0, 0, 0, 1]);
+    assert_eq!(m_res_false, vec![0, 0, 0, 0]);
+}
