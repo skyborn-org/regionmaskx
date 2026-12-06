@@ -8,9 +8,9 @@ use regionmaskx_core::healpix::{
     pixel_corners_nest, pixel_corners_ring, ring2nest, MAX_NSIDE,
 };
 use regionmaskx_core::{
-    gcj02_to_wgs84, infer_curvilinear_bounds, reduce_cell_samples, wgs84_to_gcj02, AreaMode, BBox,
-    EdgeRule, MaskOptions, PoleMode, PolygonPart, PreparedRegions, ReductionKind, ReductionPlan,
-    RegionArena, RegionArenaBuilder, RegionRecord, RingMeta,
+    gcj02_to_wgs84, infer_curvilinear_bounds, polygonize_2d_mask, reduce_cell_samples,
+    wgs84_to_gcj02, AreaMode, BBox, EdgeRule, MaskOptions, PoleMode, PolygonPart, PreparedRegions,
+    ReductionKind, ReductionPlan, RegionArena, RegionArenaBuilder, RegionRecord, RingMeta,
 };
 
 fn build_box_regions(boxes: &[(i32, &str, BBox)]) -> PreparedRegions {
@@ -2378,4 +2378,250 @@ fn test_quads_bowtie_guard_and_sequential_unwrap() {
         .unwrap();
     assert!((out[0] - 1.0).abs() < 1e-12);
     assert_eq!(out[1], 0.0);
+}
+
+#[test]
+fn test_explicit_1d_bounds_frac_and_plan_parity() {
+    // Region covering lon=[2.0, 8.0], lat=[10.0, 20.0]
+    let regions = build_box_regions(&[(0, "Box", BBox::new(2.0, 10.0, 8.0, 20.0))]);
+    let lon = [1.0, 5.0, 9.0];
+    let lat = [12.0, 18.0];
+    // Stretched 1D edges:
+    // Cell (r=0, c=0): lon [0, 3], lat [8, 16] -> overlap lon=[2, 3], lat=[10, 16]
+    // Cell (r=0, c=1): lon [3, 10], lat [8, 16] -> overlap lon=[3, 8], lat=[10, 16]
+    let lon_b_n1 = [0.0, 3.0, 10.0, 12.0];
+    let lat_b_n1 = [8.0, 16.0, 24.0];
+    let lon_b_n2 = [0.0, 3.0, 3.0, 10.0, 10.0, 12.0];
+    let lat_b_n2_desc = [16.0, 24.0, 8.0, 16.0];
+    let lat_desc = [18.0, 12.0];
+
+    let opts = MaskOptions {
+        area_mode: AreaMode::Planar,
+        parallel: false,
+        ..Default::default()
+    };
+
+    let mut f_n1 = vec![0.0_f64; 6];
+    regions
+        .mask_rectilinear_3d_frac_f64_into_with_bounds(
+            &lon,
+            &lat,
+            Some(&lon_b_n1),
+            Some(&lat_b_n1),
+            opts,
+            &mut f_n1,
+        )
+        .unwrap();
+    let mut f_n2 = vec![0.0_f64; 6];
+    regions
+        .mask_rectilinear_3d_frac_f64_into_with_bounds(
+            &lon,
+            &lat,
+            Some(&lon_b_n2),
+            None,
+            opts,
+            &mut f_n2,
+        )
+        .unwrap();
+    // Row 0 ([8, 16]): c0 has (3-2)*(16-10) / ((3-0)*(16-8)) = 6/24 = 0.25
+    assert!((f_n1[0] - 0.25).abs() < 1e-12);
+    // Row 0, c1 ([3, 10]x[8, 16]): (8-3)*(16-10) / (7*8) = 30/56
+    assert!((f_n1[1] - 30.0 / 56.0).abs() < 1e-12);
+    assert_eq!(f_n1[2], 0.0);
+    // f_n2 with inferred lat edges matches positive overlap on row 0 c0
+    assert!(f_n2[0] > 0.0);
+
+    // Descending lat_b (n*2) matches flipped ascending rows
+    let mut f_desc = vec![0.0_f64; 6];
+    regions
+        .mask_rectilinear_3d_frac_f64_into_with_bounds(
+            &lon,
+            &lat_desc,
+            Some(&lon_b_n1),
+            Some(&lat_b_n2_desc),
+            opts,
+            &mut f_desc,
+        )
+        .unwrap();
+    for c in 0..3 {
+        assert!((f_desc[c] - f_n1[3 + c]).abs() < 1e-12);
+        assert!((f_desc[3 + c] - f_n1[c]).abs() < 1e-12);
+    }
+
+    // ReductionPlan::build_rectilinear_with_bounds matches fractional mask weights
+    let plan = regions
+        .build_rectilinear_reduction_plan_with_bounds(
+            &lon,
+            &lat,
+            Some(&lon_b_n1),
+            Some(&lat_b_n1),
+            None,
+            true,
+            false,
+            opts,
+        )
+        .unwrap();
+    let data = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0];
+    let res = plan.reduce_f64(&data, 1, ReductionKind::Mean, false).unwrap();
+    let expected_f32 = f_n1
+        .iter()
+        .zip(data.iter())
+        .map(|(&w, &d)| ((w as f32) as f64) * d)
+        .sum::<f64>()
+        / f_n1.iter().map(|&w| (w as f32) as f64).sum::<f64>();
+    let expected_f64 = f_n1.iter().zip(data.iter()).map(|(w, d)| w * d).sum::<f64>()
+        / f_n1.iter().sum::<f64>();
+    assert!((res[0] - expected_f32).abs() < 1e-12);
+    assert!((res[0] - expected_f64).abs() < 1e-6);
+
+    // Invalid bounds length rejected
+    assert!(regions
+        .mask_rectilinear_3d_frac_with_bounds(&lon, &lat, Some(&[0.0, 1.0]), None, opts)
+        .is_err());
+}
+
+#[test]
+fn test_categorical_value_counts_and_majority() {
+    let regions = build_box_regions(&[
+        (0, "R0", BBox::new(0.0, 0.0, 2.0, 2.0)),
+        (1, "R1", BBox::new(2.0, 0.0, 4.0, 2.0)),
+    ]);
+    let lon = [0.5, 1.5, 2.5, 3.5];
+    let lat = [0.5, 1.5];
+    let opts = MaskOptions {
+        area_mode: AreaMode::Planar,
+        parallel: false,
+        ..Default::default()
+    };
+    let weights = [
+        1.0, 2.0, 1.0, 1.0, // row 0
+        3.0, 1.0, 1.0, 1.0, // row 1
+    ];
+    let plan = regions
+        .build_rectilinear_reduction_plan(&lon, &lat, Some(&weights), false, false, opts)
+        .unwrap();
+
+    // Slice 0: R0 has code 10 (w=1+2=3) vs code 20 (w=3) => tie-break smallest code 10; R1 has code 99 (nodata) & code 5
+    // Slice 1: R0 all nodata (99); R1 code 7 (w=3) vs code 8 (w=1)
+    let data: Vec<i64> = vec![
+        10, 10, 99, 5, 20, 99, 5, 99, // slice 0 (wait: row1 R0 is [20(w=3), 99(w=1)], R1 is [5, 99])
+        99, 99, 7, 7, 99, 99, 7, 8,  // slice 1
+    ];
+    for par in [false, true] {
+        let vc = plan
+            .reduce_value_counts_i64(&data, 2, Some(99), None, par)
+            .unwrap();
+        assert_eq!(vc[0], vec![(10, 3.0), (20, 3.0)]);
+        assert_eq!(vc[1], vec![(5, 2.0)]);
+        assert!(vc[2].is_empty());
+        assert_eq!(vc[3], vec![(7, 3.0), (8, 1.0)]);
+
+        let maj = plan
+            .reduce_majority_i64(&data, 2, Some(99), None, par)
+            .unwrap();
+        assert_eq!(maj[0], 10.0); // tie between 10 and 20 broken deterministically to smallest code 10
+        assert_eq!(maj[1], 5.0);
+        assert!(maj[2].is_nan());
+        assert_eq!(maj[3], 7.0);
+
+        // min_valid_frac = 0.9: R0 slice 0 has valid=6/total=7 (~0.857 < 0.9) => NaN
+        let maj_mvf = plan
+            .reduce_majority_i64(&data, 2, Some(99), Some(0.9), par)
+            .unwrap();
+        assert!(maj_mvf[0].is_nan());
+    }
+}
+
+#[test]
+fn test_polygonize_2d_mask_holes_saddles_and_roundtrip() {
+    // 5x5 grid:
+    // - Label 1 forms a square ring (rows 0..5, cols 0..5) with a 2-cell diagonal hole (-1) at (1,1) & (2,2),
+    //   EXCEPT let's put label 1 around a 1-cell hole AND a 2-cell diagonal island of label 2!
+    // Mask (row 0 = top or bottom depending on lat; use ascending lat [0.5..4.5]):
+    #[rustfmt::skip]
+    let mask = vec![
+        1, 1, 1, 1, 1,
+        1,-1, 1, 2,-1,
+        1, 1, 1,-1, 2,
+        1,-1, 1, 1, 1,
+        1, 1,-1, 1, 1,
+    ];
+    let lon = [0.5, 1.5, 2.5, 3.5, 4.5];
+    let lat = [0.5, 1.5, 2.5, 3.5, 4.5];
+    let lon_edges = infer_cell_edges(&lon, None).unwrap();
+    let lat_edges = infer_cell_edges(&lat, None).unwrap();
+
+    let (labels, poly_regs) =
+        polygonize_2d_mask(&mask, (5, 5), &lon_edges, &lat_edges, -1, None).unwrap();
+    assert_eq!(labels, vec![1, 2]);
+    let remask = poly_regs
+        .mask_rectilinear_i32(&lon, &lat, MaskOptions::default())
+        .unwrap();
+    let expected_mapped: Vec<i32> = mask
+        .iter()
+        .map(|&v| if v == -1 { -1 } else if v == 1 { 0 } else { 1 })
+        .collect();
+    assert_eq!(remask, expected_mapped);
+
+    // Check simplification still produces valid PreparedRegions
+    let (labels_simp, simp_regs) =
+        polygonize_2d_mask(&mask, (5, 5), &lon_edges, &lat_edges, -1, Some(0.05)).unwrap();
+    assert_eq!(labels_simp, vec![1, 2]);
+    assert_eq!(simp_regs.len(), 2);
+}
+
+#[test]
+fn test_curvilinear_adaptive_strip_batching_and_polar_parity() {
+    let n_lat = 20usize;
+    let n_lon = 36usize;
+    let plane = n_lat * n_lon;
+    let mut lon = vec![0.0_f64; plane];
+    let mut lat = vec![0.0_f64; plane];
+    for r in 0..n_lat {
+        let py = -88.0 + (r as f64) * (176.0 / ((n_lat - 1) as f64));
+        for c in 0..n_lon {
+            lon[r * n_lon + c] = -175.0 + (c as f64) * 10.0;
+            lat[r * n_lon + c] = py;
+        }
+    }
+    let (lon_b, lat_b) = infer_curvilinear_bounds(&lon, &lat, (n_lat, n_lon)).unwrap();
+    let mut builder = RegionArenaBuilder::new();
+    let arctic_x = [-180.0, 0.0, 180.0];
+    let arctic_y = [65.0, 68.0, 65.0];
+    builder
+        .push_region(0, "Arctic", "ARO", None, &[(&arctic_x, &arctic_y, vec![])])
+        .unwrap();
+    let u_x = [-40.0, 40.0, 40.0, 20.0, 20.0, -20.0, -20.0, -40.0];
+    let u_y = [-10.0, -10.0, 30.0, 30.0, 10.0, 10.0, 30.0, 30.0];
+    builder
+        .push_region(1, "Concave", "CON", None, &[(&u_x, &u_y, vec![])])
+        .unwrap();
+    let regions = PreparedRegions::new(builder.build()).unwrap();
+
+    let opts_seq = MaskOptions {
+        area_mode: AreaMode::Spherical,
+        parallel: false,
+        ..Default::default()
+    };
+    let opts_par = MaskOptions {
+        area_mode: AreaMode::Spherical,
+        parallel: true,
+        ..Default::default()
+    };
+
+    let b_seq = regions
+        .mask_curvilinear_3d_bool(&lon, &lat, (n_lat, n_lon), opts_seq)
+        .unwrap();
+    let b_par = regions
+        .mask_curvilinear_3d_bool(&lon, &lat, (n_lat, n_lon), opts_par)
+        .unwrap();
+    assert_eq!(b_seq, b_par);
+
+    let f_seq = regions
+        .mask_curvilinear_3d_frac_f64(&lon_b, &lat_b, (n_lat, n_lon), opts_seq)
+        .unwrap();
+    let f_par = regions
+        .mask_curvilinear_3d_frac_f64(&lon_b, &lat_b, (n_lat, n_lon), opts_par)
+        .unwrap();
+    assert_eq!(f_seq, f_par);
 }

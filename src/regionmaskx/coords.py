@@ -203,6 +203,72 @@ def detect_coord_pair(obj: Any, *, use_cf: bool | None = None) -> tuple[Any, Any
     return lon_obj, lat_obj
 
 
+def normalize_1d_bounds(
+    bounds: Any,
+    n_cells: int,
+    name: str,
+    *,
+    auto_radians: bool = True,
+) -> NDArray[np.float64]:
+    """Validate and normalize 1D cell bounds of shape ``(n+1,)`` or ``(n, 2)`` into float64."""
+    raw = _as_f64_contiguous(_unwrap_array_data(bounds), name, allow_nonfinite=False)
+    vals = _maybe_convert_radians(
+        raw, bounds, getattr(bounds, "name", name) or name, auto_radians=auto_radians
+    )
+    if n_cells == 0:
+        valid = vals.size in (0, 1) or vals.shape == (0, 2)
+    else:
+        valid = (
+            (vals.ndim == 1 and vals.shape[0] in (n_cells + 1, n_cells * 2))
+            or (vals.ndim == 2 and vals.shape == (n_cells, 2))
+        )
+    if not valid:
+        raise ValueError(
+            f"{name} shape {vals.shape} incompatible with {n_cells} cells; "
+            f"expected ({n_cells + 1},) or ({n_cells}, 2)"
+        )
+    return vals
+
+
+def _lookup_cf_1d_bounds_var(obj: Any, coord_obj: Any, expected_len: int) -> Any | None:
+    if coord_obj is None or not is_xarray_object(coord_obj):
+        return None
+    bname = getattr(coord_obj, "attrs", {}).get("bounds")
+    if not isinstance(bname, str) or not bname:
+        return None
+    containers = (
+        getattr(obj, "coords", None),
+        getattr(obj, "data_vars", None),
+        getattr(coord_obj, "coords", None),
+    )
+    for container in containers:
+        if container is None or bname not in container:
+            continue
+        cand = container[bname]
+        ndim = getattr(cand, "ndim", None)
+        shape = getattr(cand, "shape", ())
+        if (ndim == 1 and shape[0] in (expected_len + 1, expected_len * 2)) or (
+            ndim == 2 and shape == (expected_len, 2)
+        ):
+            return cand
+    return None
+
+
+def detect_cf_1d_bounds(
+    obj: Any,
+    lon_obj: Any,
+    lat_obj: Any,
+) -> tuple[Any | None, Any | None]:
+    """Auto-detect CF ``attrs['bounds']`` 1D boundary variables on an xarray Dataset/DataArray."""
+    if not is_xarray_object(obj) and not is_xarray_object(lon_obj):
+        return None, None
+    n_lon = int(getattr(lon_obj, "size", 0)) if getattr(lon_obj, "ndim", None) == 1 else 0
+    n_lat = int(getattr(lat_obj, "size", 0)) if getattr(lat_obj, "ndim", None) == 1 else 0
+    lb = _lookup_cf_1d_bounds_var(obj, lon_obj, n_lon) if n_lon > 0 else None
+    pb = _lookup_cf_1d_bounds_var(obj, lat_obj, n_lat) if n_lat > 0 else None
+    return lb, pb
+
+
 def _parse_healpix_order(raw_order: Any, raw_nest: Any = None) -> bool:
     if raw_nest is not None:
         return bool(raw_nest)
@@ -694,6 +760,7 @@ def dask_mask_rectilinear(
     region_coords: dict[str, Any] | None = None,
     spatial_chunks: tuple[tuple[int, ...], tuple[int, ...]] | None = None,
     attrs: dict[str, Any] | None = None,
+    name: str = "mask",
 ) -> Any:
     """Lazily compute a 2D or 3D mask across Dask spatial chunks via ``dask.array.blockwise``."""
     import dask.array as da
@@ -806,7 +873,7 @@ def dask_mask_rectilinear(
             out_da,
             dims=(lat_dim, lon_dim),
             coords={lat_dim: lat_da, lon_dim: lon_da},
-            name="mask",
+            name=name,
             attrs=dict(attrs or {}),
         )
 
@@ -893,6 +960,7 @@ def dask_mask_curvilinear(
     region_coords: dict[str, Any] | None = None,
     spatial_chunks: tuple[tuple[int, ...], tuple[int, ...]] | None = None,
     attrs: dict[str, Any] | None = None,
+    name: str = "mask",
 ) -> Any:
     """Lazily compute a 2D or 3D mask across Dask curvilinear ``(y, x)`` chunks."""
     import dask.array as da
@@ -1009,7 +1077,7 @@ def dask_mask_curvilinear(
             out_da,
             dims=(lat_dim, lon_dim),
             coords=dict(grid.coords),
-            name="mask",
+            name=name,
             attrs=dict(attrs or {}),
         )
 
@@ -1094,6 +1162,7 @@ def dask_mask_unstructured(
     str_labels: tuple[str, ...] | None = None,
     region_coords: dict[str, Any] | None = None,
     cell_chunks: tuple[int, ...] | int | None = None,
+    name: str = "mask",
 ) -> Any:
     """Lazily compute a 1D or 2D ``(region, cell)`` mask across Dask unstructured cell chunks."""
     import dask.array as da
@@ -1186,7 +1255,7 @@ def dask_mask_unstructured(
             out_da,
             dims=(cell_dim,),
             coords=dict(grid.coords),
-            name="mask",
+            name=name,
         )
 
     n_reg = len(prepared)
@@ -1242,6 +1311,7 @@ def dask_mask_healpix(
     str_labels: tuple[str, ...] | None = None,
     region_coords: dict[str, Any] | None = None,
     cell_chunks: tuple[int, ...] | int = 65_536,
+    name: str = "mask",
 ) -> Any:
     """Lazily compute a 1D or 2D ``(region, cell)`` HEALPix mask across Dask cell chunks."""
     import dask.array as da
@@ -1324,7 +1394,7 @@ def dask_mask_healpix(
             out_da,
             dims=(cell_dim,),
             coords=dict(coords or {}),
-            name="mask",
+            name=name,
         )
 
     n_reg = len(prepared)
@@ -1426,6 +1496,8 @@ def dask_reduce(
     region_coords: dict[str, Any] | None = None,
     rs_plan: Any | None = None,
     chunk_cache: dict[tuple[Any, ...], Any] | None = None,
+    lon_b: NDArray[np.float64] | None = None,
+    lat_b: NDArray[np.float64] | None = None,
 ) -> Any:
     """Two-stage lazy streaming regional reduction over Dask-backed xarray DataArrays.
 
@@ -1491,12 +1563,16 @@ def dask_reduce(
                 wrap_lon=wrap_lon,
                 use_overlap_resolution=use_overlap_resolution,
                 parallel=parallel,
+                lon_b=lon_b,
+                lat_b=lat_b,
             )
         if grid.kind == "curvilinear":
             if fractional:
                 return prepared.compile_curvilinear_frac_plan(
                     lon_blk,
                     lat_blk,
+                    lon_b=lon_b if (lon_b is not None and lon_b.ndim == 2) else None,
+                    lat_b=lat_b if (lat_b is not None and lat_b.ndim == 2) else None,
                     weights=w_blk,
                     cos_lat=cos_lat,
                     use_cell_area=use_cell_area,
@@ -1982,6 +2058,8 @@ def dask_reduce_multi(
     min_valid_frac: float | None = None,
     region_coords: dict[str, Any] | None = None,
     rs_plan: Any | None = None,
+    lon_b: NDArray[np.float64] | None = None,
+    lat_b: NDArray[np.float64] | None = None,
 ) -> Any:
     """Single-pass lazy multi-statistic regional reduction over Dask-backed DataArrays."""
     import dask.array as da
@@ -2041,12 +2119,16 @@ def dask_reduce_multi(
                 wrap_lon=wrap_lon,
                 use_overlap_resolution=use_overlap_resolution,
                 parallel=parallel,
+                lon_b=lon_b,
+                lat_b=lat_b,
             )
         if grid.kind == "curvilinear":
             if fractional:
                 return prepared.compile_curvilinear_frac_plan(
                     lon_blk,
                     lat_blk,
+                    lon_b=lon_b if (lon_b is not None and lon_b.ndim == 2) else None,
+                    lat_b=lat_b if (lat_b is not None and lat_b.ndim == 2) else None,
                     weights=w_blk,
                     cos_lat=cos_lat,
                     use_cell_area=use_cell_area,

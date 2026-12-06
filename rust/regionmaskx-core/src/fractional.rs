@@ -13,7 +13,9 @@ use crate::scanline::{
     region_may_intersect_grid, should_parallelize_work, PAR_WORK_THRESHOLD,
 };
 use crate::spatial::PreparedPart;
-use crate::unstructured::{tile_strictly_inside_part, CurvilinearTileBox, TILE_DIM};
+use crate::unstructured::{
+    classify_tile_vs_part, tile_strictly_inside_part, CurvilinearTileBox, TileContainment, TILE_DIM,
+};
 use crate::{
     AreaMode, BBox, CoreError, EdgeRule, MaskOptions, PoleMode, PreparedRegions, SparseMask3D,
 };
@@ -63,6 +65,82 @@ pub(crate) fn validate_min_frac(min_frac: f64) -> Result<(), CoreError> {
         )));
     }
     Ok(())
+}
+
+/// Validates explicit 1D cell bounds of length `n_cells + 1` (shared edges) or `n_cells * 2` (`(lo, hi)` pairs).
+pub fn validate_explicit_1d_bounds(
+    bounds: &[f64],
+    n_cells: usize,
+    is_lat: bool,
+) -> Result<Vec<(f64, f64)>, CoreError> {
+    let axis_name = if is_lat { "lat_b" } else { "lon_b" };
+    if n_cells == 0 {
+        if bounds.is_empty() || bounds.len() == 1 {
+            return Ok(Vec::new());
+        }
+        return Err(CoreError::InvalidGrid(format!(
+            "{axis_name} length ({}) incompatible with 0 cells",
+            bounds.len()
+        )));
+    }
+    if !bounds.iter().all(|v| v.is_finite()) {
+        return Err(CoreError::InvalidGrid(format!(
+            "{axis_name} contains non-finite values"
+        )));
+    }
+    let clamp_edge = |v: f64| -> f64 {
+        if is_lat {
+            v.clamp(-90.0, 90.0)
+        } else {
+            v
+        }
+    };
+    if bounds.len() == n_cells + 1 {
+        let mut edges = Vec::with_capacity(n_cells);
+        for w in bounds.windows(2) {
+            let a = clamp_edge(w[0]);
+            let b = clamp_edge(w[1]);
+            edges.push(if a <= b { (a, b) } else { (b, a) });
+        }
+        return Ok(edges);
+    }
+    if bounds.len() == n_cells * 2 {
+        let mut edges = Vec::with_capacity(n_cells);
+        for chunk in bounds.as_chunks::<2>().0 {
+            let a = clamp_edge(chunk[0]);
+            let b = clamp_edge(chunk[1]);
+            edges.push(if a <= b { (a, b) } else { (b, a) });
+        }
+        return Ok(edges);
+    }
+    Err(CoreError::InvalidGrid(format!(
+        "{axis_name} length ({}) must be n+1 ({}) or n*2 ({})",
+        bounds.len(),
+        n_cells + 1,
+        n_cells * 2
+    )))
+}
+
+pub(crate) type RectilinearEdgePair = (Vec<(f64, f64)>, Vec<(f64, f64)>);
+
+#[inline]
+pub(crate) fn resolve_rectilinear_edges(
+    lon: &[f64],
+    lat: &[f64],
+    lon_b: Option<&[f64]>,
+    lat_b: Option<&[f64]>,
+) -> Result<RectilinearEdgePair, CoreError> {
+    let lon_edges = if let Some(lb) = lon_b {
+        validate_explicit_1d_bounds(lb, lon.len(), false)?
+    } else {
+        infer_cell_edges(lon, None)?
+    };
+    let lat_edges = if let Some(pb) = lat_b {
+        validate_explicit_1d_bounds(pb, lat.len(), true)?
+    } else {
+        infer_lat_edges(lat)?
+    };
+    Ok((lon_edges, lat_edges))
 }
 
 #[inline]
@@ -574,6 +652,136 @@ fn eval_part_row_frac(
     }
 }
 
+/// Computes dense 3D `(region, lat, lon)` analytical fractional overlap weights (`f32`) with optional 1D bounds.
+#[allow(clippy::too_many_arguments)]
+pub fn mask_rectilinear_3d_frac_with_bounds(
+    regions: &PreparedRegions,
+    lon: &[f64],
+    lat: &[f64],
+    lon_b: Option<&[f64]>,
+    lat_b: Option<&[f64]>,
+    opts: MaskOptions,
+) -> Result<Vec<f32>, CoreError> {
+    mask_rectilinear_3d_frac_generic_bounds::<f32>(regions, lon, lat, lon_b, lat_b, opts)
+}
+
+/// Computes `f32` fractional overlap weights directly into `out` with optional explicit 1D bounds.
+#[allow(clippy::too_many_arguments)]
+pub fn mask_rectilinear_3d_frac_into_with_bounds(
+    regions: &PreparedRegions,
+    lon: &[f64],
+    lat: &[f64],
+    lon_b: Option<&[f64]>,
+    lat_b: Option<&[f64]>,
+    opts: MaskOptions,
+    out: &mut [f32],
+) -> Result<(), CoreError> {
+    mask_rectilinear_3d_frac_planes_into_generic_bounds::<f32>(
+        regions, lon, lat, lon_b, lat_b, opts, None, out,
+    )
+}
+
+/// Computes `f32` fractional overlap weights ONLY for `active_indices` with optional explicit 1D bounds.
+#[allow(clippy::too_many_arguments)]
+pub fn mask_rectilinear_3d_frac_subset_into_with_bounds(
+    regions: &PreparedRegions,
+    lon: &[f64],
+    lat: &[f64],
+    lon_b: Option<&[f64]>,
+    lat_b: Option<&[f64]>,
+    opts: MaskOptions,
+    active_indices: &[usize],
+    out: &mut [f32],
+) -> Result<(), CoreError> {
+    mask_rectilinear_3d_frac_planes_into_generic_bounds::<f32>(
+        regions,
+        lon,
+        lat,
+        lon_b,
+        lat_b,
+        opts,
+        Some(active_indices),
+        out,
+    )
+}
+
+/// Active region indices (`f32`) with optional explicit 1D bounds.
+pub fn active_rectilinear_frac_regions_with_bounds(
+    regions: &PreparedRegions,
+    lon: &[f64],
+    lat: &[f64],
+    lon_b: Option<&[f64]>,
+    lat_b: Option<&[f64]>,
+    opts: MaskOptions,
+) -> Result<Vec<usize>, CoreError> {
+    active_rectilinear_frac_regions_generic_bounds::<f32>(regions, lon, lat, lon_b, lat_b, opts)
+}
+
+/// Active region indices (`f64`) with optional explicit 1D bounds.
+pub fn active_rectilinear_frac_f64_regions_with_bounds(
+    regions: &PreparedRegions,
+    lon: &[f64],
+    lat: &[f64],
+    lon_b: Option<&[f64]>,
+    lat_b: Option<&[f64]>,
+    opts: MaskOptions,
+) -> Result<Vec<usize>, CoreError> {
+    active_rectilinear_frac_regions_generic_bounds::<f64>(regions, lon, lat, lon_b, lat_b, opts)
+}
+
+/// Computes dense `f64` fractional overlap weights with optional explicit 1D bounds.
+#[allow(clippy::too_many_arguments)]
+pub fn mask_rectilinear_3d_frac_f64_with_bounds(
+    regions: &PreparedRegions,
+    lon: &[f64],
+    lat: &[f64],
+    lon_b: Option<&[f64]>,
+    lat_b: Option<&[f64]>,
+    opts: MaskOptions,
+) -> Result<Vec<f64>, CoreError> {
+    mask_rectilinear_3d_frac_generic_bounds::<f64>(regions, lon, lat, lon_b, lat_b, opts)
+}
+
+/// Computes `f64` fractional overlap weights directly into `out` with optional explicit 1D bounds.
+#[allow(clippy::too_many_arguments)]
+pub fn mask_rectilinear_3d_frac_f64_into_with_bounds(
+    regions: &PreparedRegions,
+    lon: &[f64],
+    lat: &[f64],
+    lon_b: Option<&[f64]>,
+    lat_b: Option<&[f64]>,
+    opts: MaskOptions,
+    out: &mut [f64],
+) -> Result<(), CoreError> {
+    mask_rectilinear_3d_frac_planes_into_generic_bounds::<f64>(
+        regions, lon, lat, lon_b, lat_b, opts, None, out,
+    )
+}
+
+/// Computes `f64` fractional overlap weights ONLY for `active_indices` with optional explicit 1D bounds.
+#[allow(clippy::too_many_arguments)]
+pub fn mask_rectilinear_3d_frac_f64_subset_into_with_bounds(
+    regions: &PreparedRegions,
+    lon: &[f64],
+    lat: &[f64],
+    lon_b: Option<&[f64]>,
+    lat_b: Option<&[f64]>,
+    opts: MaskOptions,
+    active_indices: &[usize],
+    out: &mut [f64],
+) -> Result<(), CoreError> {
+    mask_rectilinear_3d_frac_planes_into_generic_bounds::<f64>(
+        regions,
+        lon,
+        lat,
+        lon_b,
+        lat_b,
+        opts,
+        Some(active_indices),
+        out,
+    )
+}
+
 /// Computes dense 3D `(region, lat, lon)` analytical fractional overlap weights (`f32`) in `[0.0, 1.0]`.
 pub fn mask_rectilinear_3d_frac(
     regions: &PreparedRegions,
@@ -893,6 +1101,8 @@ pub fn mask_rectilinear_3d_bool_min_frac_into(
         regions,
         lon,
         lat,
+        None,
+        None,
         opts,
         None,
         out,
@@ -915,6 +1125,8 @@ pub fn mask_rectilinear_3d_bool_min_frac_subset_into(
         regions,
         lon,
         lat,
+        None,
+        None,
         opts,
         Some(active_indices),
         out,
@@ -931,7 +1143,15 @@ pub fn active_rectilinear_min_frac_regions(
     opts: MaskOptions,
 ) -> Result<Vec<usize>, CoreError> {
     validate_min_frac(min_frac)?;
-    active_rectilinear_frac_regions_target(regions, lon, lat, opts, MinFracBoolTarget(min_frac))
+    active_rectilinear_frac_regions_target(
+        regions,
+        lon,
+        lat,
+        None,
+        None,
+        opts,
+        MinFracBoolTarget(min_frac),
+    )
 }
 
 /// Computes packed 3D `(active_region, lat, lon)` `0`/`1` `u8` mask using `min_frac` (`drop=True` fast-path).
@@ -967,6 +1187,17 @@ fn mask_rectilinear_3d_frac_generic<T: FracFloat>(
     lat: &[f64],
     opts: MaskOptions,
 ) -> Result<Vec<T>, CoreError> {
+    mask_rectilinear_3d_frac_generic_bounds(regions, lon, lat, None, None, opts)
+}
+
+fn mask_rectilinear_3d_frac_generic_bounds<T: FracFloat>(
+    regions: &PreparedRegions,
+    lon: &[f64],
+    lat: &[f64],
+    lon_b: Option<&[f64]>,
+    lat_b: Option<&[f64]>,
+    opts: MaskOptions,
+) -> Result<Vec<T>, CoreError> {
     let plane = lat
         .len()
         .checked_mul(lon.len())
@@ -976,7 +1207,9 @@ fn mask_rectilinear_3d_frac_generic<T: FracFloat>(
         .checked_mul(plane)
         .ok_or_else(|| CoreError::InvalidGrid("3D fractional mask size overflow".to_string()))?;
     let mut out = vec![T::zero(); total];
-    mask_rectilinear_3d_frac_planes_into_generic::<T>(regions, lon, lat, opts, None, &mut out)?;
+    mask_rectilinear_3d_frac_planes_into_generic_bounds::<T>(
+        regions, lon, lat, lon_b, lat_b, opts, None, &mut out,
+    )?;
     Ok(out)
 }
 
@@ -988,10 +1221,28 @@ fn mask_rectilinear_3d_frac_planes_into_generic<T: FracFloat>(
     subset: Option<&[usize]>,
     out: &mut [T],
 ) -> Result<(), CoreError> {
+    mask_rectilinear_3d_frac_planes_into_generic_bounds(
+        regions, lon, lat, None, None, opts, subset, out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mask_rectilinear_3d_frac_planes_into_generic_bounds<T: FracFloat>(
+    regions: &PreparedRegions,
+    lon: &[f64],
+    lat: &[f64],
+    lon_b: Option<&[f64]>,
+    lat_b: Option<&[f64]>,
+    opts: MaskOptions,
+    subset: Option<&[usize]>,
+    out: &mut [T],
+) -> Result<(), CoreError> {
     mask_rectilinear_3d_frac_planes_into_target(
         regions,
         lon,
         lat,
+        lon_b,
+        lat_b,
         opts,
         subset,
         out,
@@ -999,10 +1250,13 @@ fn mask_rectilinear_3d_frac_planes_into_generic<T: FracFloat>(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mask_rectilinear_3d_frac_planes_into_target<Out, Target>(
     regions: &PreparedRegions,
     lon: &[f64],
     lat: &[f64],
+    lon_b: Option<&[f64]>,
+    lat_b: Option<&[f64]>,
     opts: MaskOptions,
     subset: Option<&[usize]>,
     out: &mut [Out],
@@ -1039,15 +1293,14 @@ where
         )));
     }
 
-    let lon_edges = infer_cell_edges(lon, None)?;
-    let lat_edges = infer_lat_edges(lat)?;
+    let (lon_edges, lat_edges) = resolve_rectilinear_edges(lon, lat, lon_b, lat_b)?;
 
     if total == 0 {
         return Ok(());
     }
 
-    let lon_asc = n_lon < 2 || lon[1] > lon[0];
-    let lat_asc = n_lat < 2 || lat[1] > lat[0];
+    let lon_asc = n_lon < 2 || lon_edges[1].0 >= lon_edges[0].0;
+    let lat_asc = n_lat < 2 || lat_edges[1].0 >= lat_edges[0].0;
     let (grid_lon_min, grid_lon_max) = if lon_asc {
         (lon_edges[0].0, lon_edges[n_lon - 1].1)
     } else {
@@ -1234,10 +1487,23 @@ fn active_rectilinear_frac_regions_generic<T: FracFloat>(
     lat: &[f64],
     opts: MaskOptions,
 ) -> Result<Vec<usize>, CoreError> {
+    active_rectilinear_frac_regions_generic_bounds::<T>(regions, lon, lat, None, None, opts)
+}
+
+fn active_rectilinear_frac_regions_generic_bounds<T: FracFloat>(
+    regions: &PreparedRegions,
+    lon: &[f64],
+    lat: &[f64],
+    lon_b: Option<&[f64]>,
+    lat_b: Option<&[f64]>,
+    opts: MaskOptions,
+) -> Result<Vec<usize>, CoreError> {
     active_rectilinear_frac_regions_target::<T, FracScalarTarget>(
         regions,
         lon,
         lat,
+        lon_b,
+        lat_b,
         opts,
         FracScalarTarget,
     )
@@ -1247,6 +1513,8 @@ fn active_rectilinear_frac_regions_target<Out, Target>(
     regions: &PreparedRegions,
     lon: &[f64],
     lat: &[f64],
+    lon_b: Option<&[f64]>,
+    lat_b: Option<&[f64]>,
     opts: MaskOptions,
     target: Target,
 ) -> Result<Vec<usize>, CoreError>
@@ -1261,15 +1529,14 @@ where
         .checked_mul(n_lon)
         .ok_or_else(|| CoreError::InvalidGrid("grid plane size overflow".to_string()))?;
 
-    let lon_edges = infer_cell_edges(lon, None)?;
-    let lat_edges = infer_lat_edges(lat)?;
+    let (lon_edges, lat_edges) = resolve_rectilinear_edges(lon, lat, lon_b, lat_b)?;
 
     if n_regions == 0 || plane == 0 {
         return Ok(Vec::new());
     }
 
-    let lon_asc = n_lon < 2 || lon[1] > lon[0];
-    let lat_asc = n_lat < 2 || lat[1] > lat[0];
+    let lon_asc = n_lon < 2 || lon_edges[1].0 >= lon_edges[0].0;
+    let lat_asc = n_lat < 2 || lat_edges[1].0 >= lat_edges[0].0;
     let (grid_lon_min, grid_lon_max) = if lon_asc {
         (lon_edges[0].0, lon_edges[n_lon - 1].1)
     } else {
@@ -1414,7 +1681,19 @@ pub fn mask_rectilinear_3d_sparse_frac(
     lat: &[f64],
     opts: MaskOptions,
 ) -> Result<SparseMask3D, CoreError> {
-    mask_rectilinear_3d_sparse_frac_inner(regions, lon, lat, None, opts)
+    mask_rectilinear_3d_sparse_frac_inner(regions, lon, lat, None, None, None, opts)
+}
+
+/// Computes CSR sparse 3D analytical fractional overlap weights with optional explicit 1D bounds.
+pub fn mask_rectilinear_3d_sparse_frac_with_bounds(
+    regions: &PreparedRegions,
+    lon: &[f64],
+    lat: &[f64],
+    lon_b: Option<&[f64]>,
+    lat_b: Option<&[f64]>,
+    opts: MaskOptions,
+) -> Result<SparseMask3D, CoreError> {
+    mask_rectilinear_3d_sparse_frac_inner(regions, lon, lat, lon_b, lat_b, None, opts)
 }
 
 /// Computes CSR sparse 3D boolean mask filtered by `min_frac` analytical overlap threshold.
@@ -1426,13 +1705,15 @@ pub fn mask_rectilinear_3d_sparse_min_frac(
     opts: MaskOptions,
 ) -> Result<SparseMask3D, CoreError> {
     validate_min_frac(min_frac)?;
-    mask_rectilinear_3d_sparse_frac_inner(regions, lon, lat, Some(min_frac), opts)
+    mask_rectilinear_3d_sparse_frac_inner(regions, lon, lat, None, None, Some(min_frac), opts)
 }
 
 fn mask_rectilinear_3d_sparse_frac_inner(
     regions: &PreparedRegions,
     lon: &[f64],
     lat: &[f64],
+    lon_b: Option<&[f64]>,
+    lat_b: Option<&[f64]>,
     min_frac: Option<f64>,
     opts: MaskOptions,
 ) -> Result<SparseMask3D, CoreError> {
@@ -1448,8 +1729,7 @@ fn mask_rectilinear_3d_sparse_frac_inner(
         ));
     }
 
-    let lon_edges = infer_cell_edges(lon, None)?;
-    let lat_edges = infer_lat_edges(lat)?;
+    let (lon_edges, lat_edges) = resolve_rectilinear_edges(lon, lat, lon_b, lat_b)?;
 
     if n_regions == 0 || plane == 0 {
         return Ok(SparseMask3D::empty(
@@ -1460,7 +1740,7 @@ fn mask_rectilinear_3d_sparse_frac_inner(
         ));
     }
 
-    let lon_asc = n_lon < 2 || lon[1] > lon[0];
+    let lon_asc = n_lon < 2 || lon_edges[1].0 >= lon_edges[0].0;
     let (grid_lon_min, grid_lon_max) = if lon_asc {
         (lon_edges[0].0, lon_edges[n_lon - 1].1)
     } else {
@@ -1938,6 +2218,34 @@ pub(crate) fn eval_quad_part_frac(
 }
 
 #[inline]
+fn quad_is_valid_non_straddling(v: [(f64, f64); 4]) -> bool {
+    let (x0, y0) = v[0];
+    let (x1, y1) = v[1];
+    let (x2, y2) = v[2];
+    let (x3, y3) = v[3];
+    if !(x0.is_finite()
+        && y0.is_finite()
+        && x1.is_finite()
+        && y1.is_finite()
+        && x2.is_finite()
+        && y2.is_finite()
+        && x3.is_finite()
+        && y3.is_finite())
+    {
+        return false;
+    }
+    let c1 = tri_cross(v[0], v[1], v[2]);
+    let c2 = tri_cross(v[0], v[2], v[3]);
+    if c1 * c2 >= 0.0 {
+        c1 != 0.0 || c2 != 0.0
+    } else {
+        let d1 = tri_cross(v[1], v[2], v[3]);
+        let d2 = tri_cross(v[1], v[3], v[0]);
+        d1 * d2 >= 0.0 && (d1 != 0.0 || d2 != 0.0)
+    }
+}
+
+#[inline]
 #[allow(clippy::too_many_arguments)]
 fn eval_curvilinear_frac_tile_for_parts_target<Out, Target>(
     regions: &PreparedRegions,
@@ -1954,6 +2262,7 @@ fn eval_curvilinear_frac_tile_for_parts_target<Out, Target>(
     opts: MaskOptions,
     buf_a: &mut Vec<(f64, f64)>,
     buf_b: &mut Vec<(f64, f64)>,
+    boundary_parts: &mut Vec<u32>,
     strip_out: &mut [Out],
     target: Target,
 ) where
@@ -1967,25 +2276,61 @@ fn eval_curvilinear_frac_tile_for_parts_target<Out, Target>(
     let parts = spatial.parts();
     let rows_in_strip = r1 - r0;
 
-    if tile.can_fast_fill() {
-        for &p_idx in tile_parts {
-            let part = &parts[p_idx as usize];
-            if tile_strictly_inside_part(spatial, part, tile.bbox, opts) {
-                let val = target.convert(1.0);
-                for lr in 0..rows_in_strip {
-                    let r = r0 + lr;
-                    let out_base = lr * n_lon;
-                    for c in c0..c1 {
-                        let verts = curvi_quad_vertices(lon_b, lat_b, b_cols, r, c);
-                        if prepare_quad(verts, opts.area_mode).is_some() {
-                            strip_out[out_base + c] = val;
-                        }
-                    }
+    let fill_inside_tile = |strip_out: &mut [Out]| {
+        let val = target.convert(1.0);
+        let simple_non_polar = !tile.straddles_antimeridian
+            && tile.bbox.min_lat > -89.99
+            && tile.bbox.max_lat < 89.99
+            && (tile.bbox.max_lon - tile.bbox.min_lon) < 90.0;
+        for lr in 0..rows_in_strip {
+            let r = r0 + lr;
+            let out_base = lr * n_lon;
+            for c in c0..c1 {
+                let verts = curvi_quad_vertices(lon_b, lat_b, b_cols, r, c);
+                let ok = if simple_non_polar {
+                    quad_is_valid_non_straddling(verts)
+                } else {
+                    prepare_quad(verts, opts.area_mode).is_some()
+                };
+                if ok {
+                    strip_out[out_base + c] = val;
                 }
-                return;
             }
         }
+    };
+
+    // O(1) open polar cap fast-fill works even when a polar tile straddles ±180°.
+    for &p_idx in tile_parts {
+        let part = &parts[p_idx as usize];
+        if part.ring_len == 1
+            && ((part.pole_mode == PoleMode::North && tile.bbox.min_lat > part.edge_max_lat)
+                || (part.pole_mode == PoleMode::South && tile.bbox.max_lat < part.edge_min_lat))
+        {
+            fill_inside_tile(strip_out);
+            return;
+        }
     }
+
+    let eval_slice: &[u32] = if !tile.straddles_antimeridian {
+        boundary_parts.clear();
+        for &p_idx in tile_parts {
+            let part = &parts[p_idx as usize];
+            match classify_tile_vs_part(spatial, part, tile.bbox, opts) {
+                TileContainment::StrictlyInside => {
+                    fill_inside_tile(strip_out);
+                    return;
+                }
+                TileContainment::StrictlyOutside => {}
+                TileContainment::Boundary => boundary_parts.push(p_idx),
+            }
+        }
+        if boundary_parts.is_empty() {
+            return;
+        }
+        boundary_parts.as_slice()
+    } else {
+        tile_parts
+    };
 
     for lr in 0..rows_in_strip {
         let r = r0 + lr;
@@ -1996,7 +2341,7 @@ fn eval_curvilinear_frac_tile_for_parts_target<Out, Target>(
                 continue;
             };
             let mut reg_f = 0.0_f64;
-            for &p_idx in tile_parts {
+            for &p_idx in eval_slice {
                 let part = &parts[p_idx as usize];
                 let pf = eval_quad_part_frac(regions, part, &quad, opts, buf_a, buf_b);
                 if pf > 0.0 {
@@ -2029,6 +2374,7 @@ fn curvilinear_frac_tile_any_hit_target<Out, Target>(
     opts: MaskOptions,
     buf_a: &mut Vec<(f64, f64)>,
     buf_b: &mut Vec<(f64, f64)>,
+    boundary_parts: &mut Vec<u32>,
     target: Target,
 ) -> bool
 where
@@ -2041,9 +2387,13 @@ where
     let spatial = regions.spatial_index();
     let parts = spatial.parts();
 
-    if tile.can_fast_fill() && target.passes(1.0) {
+    if target.passes(1.0) {
         for &p_idx in tile_parts {
-            if tile_strictly_inside_part(spatial, &parts[p_idx as usize], tile.bbox, opts) {
+            let part = &parts[p_idx as usize];
+            if part.ring_len == 1
+                && ((part.pole_mode == PoleMode::North && tile.bbox.min_lat > part.edge_max_lat)
+                    || (part.pole_mode == PoleMode::South && tile.bbox.max_lat < part.edge_min_lat))
+            {
                 for r in r0..r1 {
                     for c in c0..c1 {
                         let verts = curvi_quad_vertices(lon_b, lat_b, b_cols, r, c);
@@ -2057,6 +2407,33 @@ where
         }
     }
 
+    let eval_slice: &[u32] = if !tile.straddles_antimeridian {
+        boundary_parts.clear();
+        for &p_idx in tile_parts {
+            match classify_tile_vs_part(spatial, &parts[p_idx as usize], tile.bbox, opts) {
+                TileContainment::StrictlyInside if target.passes(1.0) => {
+                    for r in r0..r1 {
+                        for c in c0..c1 {
+                            let verts = curvi_quad_vertices(lon_b, lat_b, b_cols, r, c);
+                            if prepare_quad(verts, opts.area_mode).is_some() {
+                                return true;
+                            }
+                        }
+                    }
+                    return false;
+                }
+                TileContainment::StrictlyInside | TileContainment::StrictlyOutside => {}
+                TileContainment::Boundary => boundary_parts.push(p_idx),
+            }
+        }
+        if boundary_parts.is_empty() {
+            return false;
+        }
+        boundary_parts.as_slice()
+    } else {
+        tile_parts
+    };
+
     for r in r0..r1 {
         for c in c0..c1 {
             let verts = curvi_quad_vertices(lon_b, lat_b, b_cols, r, c);
@@ -2064,7 +2441,7 @@ where
                 continue;
             };
             let mut reg_f = 0.0_f64;
-            for &p_idx in tile_parts {
+            for &p_idx in eval_slice {
                 let pf =
                     eval_quad_part_frac(regions, &parts[p_idx as usize], &quad, opts, buf_a, buf_b);
                 if pf > 0.0 {
@@ -2240,12 +2617,29 @@ where
     let strip_elems = TILE_DIM * n_lon;
     let region_at = |plane_idx: usize| -> usize { subset.map_or(plane_idx, |s| s[plane_idx]) };
 
-    let region_hits: Vec<bool> = (0..out_regions)
+    let strip_range: Vec<Option<(usize, usize)>> = (0..out_regions)
         .map(|plane_idx| {
             let rec = &arena.regions[region_at(plane_idx)];
             let p_start = rec.part_start as usize;
             let p_end = p_start + rec.part_count as usize;
-            (p_start..p_end).any(|p_idx| global_box.intersects_part(&parts[p_idx], opts.wrap_lon))
+            if !(p_start..p_end).any(|p_idx| global_box.intersects_part(&parts[p_idx], opts.wrap_lon))
+            {
+                return None;
+            }
+            let mut first: Option<usize> = None;
+            let mut last: usize = 0;
+            for (tr, strip_box) in strip_boxes.iter().enumerate() {
+                if strip_box.any_finite
+                    && (p_start..p_end)
+                        .any(|p_idx| strip_box.intersects_part(&parts[p_idx], opts.wrap_lon))
+                {
+                    if first.is_none() {
+                        first = Some(tr);
+                    }
+                    last = tr;
+                }
+            }
+            first.map(|f| (f, last))
         })
         .collect();
 
@@ -2255,9 +2649,10 @@ where
                       buf_a: &mut Vec<(f64, f64)>,
                       buf_b: &mut Vec<(f64, f64)>,
                       strip_parts: &mut Vec<u32>,
-                      tile_parts: &mut Vec<u32>| {
+                      tile_parts: &mut Vec<u32>,
+                      boundary_parts: &mut Vec<u32>| {
         strip_out.fill(target.zero());
-        if !region_hits[plane_idx] {
+        if strip_range[plane_idx].is_none() {
             return;
         }
         let strip_box = &strip_boxes[tr];
@@ -2310,22 +2705,64 @@ where
                 opts,
                 buf_a,
                 buf_b,
+                boundary_parts,
                 strip_out,
                 target,
             );
         }
     };
 
+    let n_threads = rayon::current_num_threads();
     let use_par = opts.parallel
-        && rayon::current_num_threads() > 1
+        && n_threads > 1
         && (out_regions >= 8 || (plane >= PAR_WORK_THRESHOLD && out_regions * n_tile_rows >= 2));
 
     if use_par {
-        let mut work_items: Vec<(usize, usize, &mut [Out])> =
-            Vec::with_capacity(out_regions * n_tile_rows);
+        let total_hitting_strips: usize = strip_range.iter().flatten().map(|&(a, b)| b - a + 1).sum();
+        if total_hitting_strips == 0 {
+            out.fill(target.zero());
+            return Ok(());
+        }
+        let batch_rows = (total_hitting_strips / (8 * n_threads).max(1))
+            .clamp(4, 16)
+            .min(n_tile_rows);
+        let batch_elems = batch_rows * strip_elems;
+
+        enum FracWorkItem<'a, T> {
+            Zero(&'a mut [T]),
+            Eval {
+                plane_idx: usize,
+                start_tr: usize,
+                slice: &'a mut [T],
+            },
+        }
+
+        let mut work_items: Vec<FracWorkItem<'_, Out>> = Vec::new();
         for (plane_idx, plane_out) in out.chunks_exact_mut(plane).enumerate() {
-            for (tr, strip_out) in plane_out.chunks_mut(strip_elems).enumerate() {
-                work_items.push((plane_idx, tr, strip_out));
+            let Some((first_tr, last_tr)) = strip_range[plane_idx] else {
+                work_items.push(FracWorkItem::Zero(plane_out));
+                continue;
+            };
+            let first_off = first_tr * strip_elems;
+            let active_end_off = ((last_tr + 1) * strip_elems).min(plane);
+            let rest = if first_off > 0 {
+                let (prefix, rest) = plane_out.split_at_mut(first_off);
+                work_items.push(FracWorkItem::Zero(prefix));
+                rest
+            } else {
+                plane_out
+            };
+            let active_len = active_end_off - first_off;
+            let (active_slice, suffix) = rest.split_at_mut(active_len);
+            if !suffix.is_empty() {
+                work_items.push(FracWorkItem::Zero(suffix));
+            }
+            for (b_idx, batch_out) in active_slice.chunks_mut(batch_elems).enumerate() {
+                work_items.push(FracWorkItem::Eval {
+                    plane_idx,
+                    start_tr: first_tr + b_idx * batch_rows,
+                    slice: batch_out,
+                });
             }
         }
         work_items.into_par_iter().for_each_init(
@@ -2335,18 +2772,29 @@ where
                     Vec::<(f64, f64)>::new(),
                     Vec::<u32>::new(),
                     Vec::<u32>::new(),
+                    Vec::<u32>::new(),
                 )
             },
-            |(buf_a, buf_b, strip_parts, tile_parts), (plane_idx, tr, strip_out)| {
-                eval_strip(
+            |(buf_a, buf_b, strip_parts, tile_parts, boundary_parts), item| match item {
+                FracWorkItem::Zero(s) => s.fill(target.zero()),
+                FracWorkItem::Eval {
                     plane_idx,
-                    tr,
-                    strip_out,
-                    buf_a,
-                    buf_b,
-                    strip_parts,
-                    tile_parts,
-                );
+                    start_tr,
+                    slice,
+                } => {
+                    for (off, strip_out) in slice.chunks_mut(strip_elems).enumerate() {
+                        eval_strip(
+                            plane_idx,
+                            start_tr + off,
+                            strip_out,
+                            buf_a,
+                            buf_b,
+                            strip_parts,
+                            tile_parts,
+                            boundary_parts,
+                        );
+                    }
+                }
             },
         );
     } else {
@@ -2354,17 +2802,27 @@ where
         let mut buf_b = Vec::new();
         let mut strip_parts = Vec::new();
         let mut tile_parts = Vec::new();
+        let mut boundary_parts = Vec::new();
         for (plane_idx, plane_out) in out.chunks_exact_mut(plane).enumerate() {
+            let Some((first_tr, last_tr)) = strip_range[plane_idx] else {
+                plane_out.fill(target.zero());
+                continue;
+            };
             for (tr, strip_out) in plane_out.chunks_mut(strip_elems).enumerate() {
-                eval_strip(
-                    plane_idx,
-                    tr,
-                    strip_out,
-                    &mut buf_a,
-                    &mut buf_b,
-                    &mut strip_parts,
-                    &mut tile_parts,
-                );
+                if tr < first_tr || tr > last_tr {
+                    strip_out.fill(target.zero());
+                } else {
+                    eval_strip(
+                        plane_idx,
+                        tr,
+                        strip_out,
+                        &mut buf_a,
+                        &mut buf_b,
+                        &mut strip_parts,
+                        &mut tile_parts,
+                        &mut boundary_parts,
+                    );
+                }
             }
         }
     }
@@ -2430,13 +2888,15 @@ where
         return Ok(Vec::new());
     }
 
+    let mut boundary_parts = Vec::new();
     let strip_any_hit = |p_start: usize,
                          p_end: usize,
                          tr: usize,
                          buf_a: &mut Vec<(f64, f64)>,
                          buf_b: &mut Vec<(f64, f64)>,
                          strip_parts: &mut Vec<u32>,
-                         tile_parts: &mut Vec<u32>|
+                         tile_parts: &mut Vec<u32>,
+                         bp: &mut Vec<u32>|
      -> bool {
         let strip_box = &strip_boxes[tr];
         if !strip_box.any_finite {
@@ -2472,7 +2932,7 @@ where
             let c1 = (c0 + TILE_DIM).min(n_lon);
             if curvilinear_frac_tile_any_hit_target(
                 regions, tile_parts, lon_b, lat_b, b_cols, r0, r1, c0, c1, tile, opts, buf_a,
-                buf_b, target,
+                buf_b, bp, target,
             ) {
                 return true;
             }
@@ -2484,18 +2944,37 @@ where
                             buf_a: &mut Vec<(f64, f64)>,
                             buf_b: &mut Vec<(f64, f64)>,
                             strip_parts: &mut Vec<u32>,
-                            tile_parts: &mut Vec<u32>|
+                            tile_parts: &mut Vec<u32>,
+                            bp: &mut Vec<u32>|
      -> bool {
         let rec = &arena.regions[reg_idx];
         let p_start = rec.part_start as usize;
         let p_end = p_start + rec.part_count as usize;
         let mid = n_tile_rows / 2;
-        if strip_any_hit(p_start, p_end, mid, buf_a, buf_b, strip_parts, tile_parts) {
+        if strip_any_hit(
+            p_start,
+            p_end,
+            mid,
+            buf_a,
+            buf_b,
+            strip_parts,
+            tile_parts,
+            bp,
+        ) {
             return true;
         }
         for tr in 0..n_tile_rows {
             if tr != mid
-                && strip_any_hit(p_start, p_end, tr, buf_a, buf_b, strip_parts, tile_parts)
+                && strip_any_hit(
+                    p_start,
+                    p_end,
+                    tr,
+                    buf_a,
+                    buf_b,
+                    strip_parts,
+                    tile_parts,
+                    bp,
+                )
             {
                 return true;
             }
@@ -2513,10 +2992,11 @@ where
                         Vec::<(f64, f64)>::new(),
                         Vec::<u32>::new(),
                         Vec::<u32>::new(),
+                        Vec::<u32>::new(),
                     )
                 },
-                |(buf_a, buf_b, strip_parts, tile_parts), &reg_idx| {
-                    if is_region_active(reg_idx, buf_a, buf_b, strip_parts, tile_parts) {
+                |(buf_a, buf_b, strip_parts, tile_parts, bp), &reg_idx| {
+                    if is_region_active(reg_idx, buf_a, buf_b, strip_parts, tile_parts, bp) {
                         Some(reg_idx)
                     } else {
                         None
@@ -2536,7 +3016,8 @@ where
                 let mut bb = Vec::new();
                 let mut sp = Vec::new();
                 let mut tp = Vec::new();
-                strip_any_hit(p_start, p_end, tr, &mut ba, &mut bb, &mut sp, &mut tp)
+                let mut bp = Vec::new();
+                strip_any_hit(p_start, p_end, tr, &mut ba, &mut bb, &mut sp, &mut tp, &mut bp)
             });
             if hit {
                 active.push(reg_idx);
@@ -2557,6 +3038,7 @@ where
                     &mut buf_b,
                     &mut strip_parts,
                     &mut tile_parts,
+                    &mut boundary_parts,
                 )
             })
             .collect())

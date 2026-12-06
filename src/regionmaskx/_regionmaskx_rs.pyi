@@ -114,6 +114,21 @@ class ReductionPlan:
         col_start: int,
         col_end: int,
     ) -> ReductionPlan: ...
+    def value_counts(
+        self,
+        data: NDArray[Any],
+        nodata: int | None = None,
+        normalize: bool = False,
+        min_valid_frac: float | None = None,
+        parallel: bool = True,
+    ) -> Any: ...
+    def majority(
+        self,
+        data: NDArray[Any],
+        nodata: int | None = None,
+        min_valid_frac: float | None = None,
+        parallel: bool = True,
+    ) -> NDArray[np.float64]: ...
 
 class PreparedRegions:
     def __len__(self) -> int: ...
@@ -172,6 +187,17 @@ class PreparedRegions:
     ) -> tuple[PreparedRegions, dict[str, list[str | None]]]: ...
     def subset(self, indices: Sequence[int]) -> PreparedRegions: ...
     def union(self, other: PreparedRegions, numbers: Sequence[int]) -> PreparedRegions: ...
+    @classmethod
+    def from_mask_2d(
+        cls,
+        mask: NDArray[np.int32],
+        lon: NDArray[np.float64],
+        lat: NDArray[np.float64],
+        lon_b: NDArray[np.float64] | None = None,
+        lat_b: NDArray[np.float64] | None = None,
+        fill_value: int = -1,
+        simplify_tol: float | None = None,
+    ) -> tuple[list[int], PreparedRegions]: ...
     def mask_rectilinear_i16(
         self,
         lon: NDArray[np.float64],
@@ -230,6 +256,8 @@ class PreparedRegions:
         wrap_lon: bool = True,
         use_overlap_resolution: bool = True,
         parallel: bool = True,
+        lon_b: NDArray[np.float64] | None = None,
+        lat_b: NDArray[np.float64] | None = None,
     ) -> NDArray[np.float32]: ...
     def mask_rectilinear_3d_sparse(
         self,
@@ -242,6 +270,8 @@ class PreparedRegions:
         use_overlap_resolution: bool = True,
         parallel: bool = True,
         min_frac: float | None = None,
+        lon_b: NDArray[np.float64] | None = None,
+        lat_b: NDArray[np.float64] | None = None,
     ) -> SparseMask3D: ...
     def mask_rectilinear_3d_bool_active(
         self,
@@ -263,6 +293,8 @@ class PreparedRegions:
         wrap_lon: bool = True,
         use_overlap_resolution: bool = True,
         parallel: bool = True,
+        lon_b: NDArray[np.float64] | None = None,
+        lat_b: NDArray[np.float64] | None = None,
     ) -> tuple[list[int], NDArray[np.float32]]: ...
     def mask_rectilinear_3d_frac_f64(
         self,
@@ -273,6 +305,8 @@ class PreparedRegions:
         wrap_lon: bool = True,
         use_overlap_resolution: bool = True,
         parallel: bool = True,
+        lon_b: NDArray[np.float64] | None = None,
+        lat_b: NDArray[np.float64] | None = None,
     ) -> NDArray[np.float64]: ...
     def mask_rectilinear_3d_frac_f64_active(
         self,
@@ -283,6 +317,8 @@ class PreparedRegions:
         wrap_lon: bool = True,
         use_overlap_resolution: bool = True,
         parallel: bool = True,
+        lon_b: NDArray[np.float64] | None = None,
+        lat_b: NDArray[np.float64] | None = None,
     ) -> tuple[list[int], NDArray[np.float64]]: ...
     def mask_curvilinear_3d_frac(
         self,
@@ -568,6 +604,8 @@ class PreparedRegions:
         wrap_lon: bool = True,
         use_overlap_resolution: bool = True,
         parallel: bool = True,
+        lon_b: NDArray[np.float64] | None = None,
+        lat_b: NDArray[np.float64] | None = None,
     ) -> ReductionPlan: ...
     def compile_curvilinear_plan(
         self,

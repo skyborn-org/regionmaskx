@@ -11,6 +11,7 @@ _OPTIONS: dict[str, Any] = {
     "cache_dir": None,
     "data_dir": None,
     "mask_dtype": "int16",
+    "mask_2d_name": "mask",
     "parallel": True,
 }
 _DATA_DIR_EXPLICIT = False
@@ -32,6 +33,10 @@ def _validate_option(key: str, value: Any) -> Any:
             raise ValueError(
                 f"mask_dtype must be one of {sorted(_VALID_MASK_DTYPES)}, got {value!r}"
             )
+        return value
+    if key == "mask_2d_name":
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"mask_2d_name must be a non-empty string, got {value!r}")
         return value
     if key == "parallel":
         if not isinstance(value, bool):

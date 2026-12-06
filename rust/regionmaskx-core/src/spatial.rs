@@ -91,6 +91,8 @@ pub struct PreparedPart {
     pub is_simple_rect: bool,
     pub bbox: BBox,
     pub bbox_area: f64,
+    pub edge_min_lat: f64,
+    pub edge_max_lat: f64,
     pub ring_start: u32,
     pub ring_len: u32,
     pub edge_start: u32,
@@ -342,6 +344,22 @@ impl RegionSpatialIndex {
             let p_bbox = part_bbox.unwrap_or(part.bbox);
             let p_ring_len = (rings.len() as u32) - p_ring_start;
             let p_edge_len = (edges.len() as u32) - p_edge_start;
+            let part_edges_slice = &edges[(p_edge_start as usize)..(edges.len())];
+            let (edge_min_lat, edge_max_lat) = if part_edges_slice.is_empty() {
+                (p_bbox.min_lat, p_bbox.max_lat)
+            } else {
+                let mut emin = f64::INFINITY;
+                let mut emax = f64::NEG_INFINITY;
+                for e in part_edges_slice {
+                    if e.y_min < emin {
+                        emin = e.y_min;
+                    }
+                    if e.y_max > emax {
+                        emax = e.y_max;
+                    }
+                }
+                (emin, emax)
+            };
 
             // Detect simple axis-aligned 4-edge rectangle without holes (enables O(1) tile fill).
             let is_simple_rect = effective_pole == PoleMode::None
@@ -431,6 +449,8 @@ impl RegionSpatialIndex {
                 is_simple_rect,
                 bbox: p_bbox,
                 bbox_area: p_bbox.area(),
+                edge_min_lat,
+                edge_max_lat,
                 ring_start: p_ring_start,
                 ring_len: p_ring_len,
                 edge_start: p_edge_start,

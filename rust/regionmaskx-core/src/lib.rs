@@ -4,6 +4,7 @@
 pub mod fractional;
 pub mod geometry;
 pub mod healpix;
+pub mod polygonize;
 pub mod reduce;
 pub mod scanline;
 pub mod spatial;
@@ -11,9 +12,11 @@ pub mod unstructured;
 
 use thiserror::Error;
 
+pub use fractional::validate_explicit_1d_bounds;
 pub use geometry::{
     gcj02_to_wgs84, infer_curvilinear_bounds, union_bboxes, wgs84_to_gcj02, RegionArenaBuilder,
 };
+pub use polygonize::{polygonize_2d_mask, polygonize_2d_mask_to_arena};
 pub use reduce::{
     finalize_multi_slice, reduce_cell_samples, validate_min_valid_frac, MultiAccum, MultiFlags,
     ReductionPlan, SampleFloat, VarAccum,
@@ -475,6 +478,110 @@ impl PreparedRegions {
         fractional::mask_rectilinear_3d_frac_f64_active(self, lon, lat, opts)
     }
 
+    /// Computes dense `f32` rectilinear fractional overlap weights with optional explicit 1D bounds.
+    pub fn mask_rectilinear_3d_frac_with_bounds(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        lon_b: Option<&[f64]>,
+        lat_b: Option<&[f64]>,
+        opts: MaskOptions,
+    ) -> Result<Vec<f32>, CoreError> {
+        fractional::mask_rectilinear_3d_frac_with_bounds(self, lon, lat, lon_b, lat_b, opts)
+    }
+
+    /// Computes `f32` active region indices with optional explicit 1D bounds.
+    pub fn active_rectilinear_frac_regions_with_bounds(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        lon_b: Option<&[f64]>,
+        lat_b: Option<&[f64]>,
+        opts: MaskOptions,
+    ) -> Result<Vec<usize>, CoreError> {
+        fractional::active_rectilinear_frac_regions_with_bounds(
+            self, lon, lat, lon_b, lat_b, opts,
+        )
+    }
+
+    /// Computes `f32` fractional overlap subset directly into `out` with optional explicit 1D bounds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mask_rectilinear_3d_frac_subset_into_with_bounds(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        lon_b: Option<&[f64]>,
+        lat_b: Option<&[f64]>,
+        opts: MaskOptions,
+        active_indices: &[usize],
+        out: &mut [f32],
+    ) -> Result<(), CoreError> {
+        fractional::mask_rectilinear_3d_frac_subset_into_with_bounds(
+            self,
+            lon,
+            lat,
+            lon_b,
+            lat_b,
+            opts,
+            active_indices,
+            out,
+        )
+    }
+
+    /// Computes dense `f64` rectilinear fractional overlap weights directly into `out` with optional explicit 1D bounds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mask_rectilinear_3d_frac_f64_into_with_bounds(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        lon_b: Option<&[f64]>,
+        lat_b: Option<&[f64]>,
+        opts: MaskOptions,
+        out: &mut [f64],
+    ) -> Result<(), CoreError> {
+        fractional::mask_rectilinear_3d_frac_f64_into_with_bounds(
+            self, lon, lat, lon_b, lat_b, opts, out,
+        )
+    }
+
+    /// Computes `f64` active region indices with optional explicit 1D bounds.
+    pub fn active_rectilinear_frac_f64_regions_with_bounds(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        lon_b: Option<&[f64]>,
+        lat_b: Option<&[f64]>,
+        opts: MaskOptions,
+    ) -> Result<Vec<usize>, CoreError> {
+        fractional::active_rectilinear_frac_f64_regions_with_bounds(
+            self, lon, lat, lon_b, lat_b, opts,
+        )
+    }
+
+    /// Computes `f64` fractional overlap subset directly into `out` with optional explicit 1D bounds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mask_rectilinear_3d_frac_f64_subset_into_with_bounds(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        lon_b: Option<&[f64]>,
+        lat_b: Option<&[f64]>,
+        opts: MaskOptions,
+        active_indices: &[usize],
+        out: &mut [f64],
+    ) -> Result<(), CoreError> {
+        fractional::mask_rectilinear_3d_frac_f64_subset_into_with_bounds(
+            self,
+            lon,
+            lat,
+            lon_b,
+            lat_b,
+            opts,
+            active_indices,
+            out,
+        )
+    }
+
     /// Computes a 2D `i32` region-index mask (`-1` sentinel) over 1D rectilinear `(lon, lat)`
     /// filtered by `min_frac` analytical overlap threshold.
     pub fn mask_rectilinear_i32_min_frac(
@@ -574,9 +681,34 @@ impl PreparedRegions {
         fractional: bool,
         opts: MaskOptions,
     ) -> Result<SparseMask3D, CoreError> {
+        self.mask_rectilinear_3d_sparse_with_bounds(lon, lat, None, None, fractional, opts)
+    }
+
+    /// Computes a CSR sparse 3D `(region, lat, lon)` mask with optional explicit 1D bounds.
+    pub fn mask_rectilinear_3d_sparse_with_bounds(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        lon_b: Option<&[f64]>,
+        lat_b: Option<&[f64]>,
+        fractional: bool,
+        opts: MaskOptions,
+    ) -> Result<SparseMask3D, CoreError> {
         if fractional {
-            fractional::mask_rectilinear_3d_sparse_frac(self, lon, lat, opts)
+            if lon_b.is_some() || lat_b.is_some() {
+                fractional::mask_rectilinear_3d_sparse_frac_with_bounds(
+                    self, lon, lat, lon_b, lat_b, opts,
+                )
+            } else {
+                fractional::mask_rectilinear_3d_sparse_frac(self, lon, lat, opts)
+            }
         } else {
+            if let Some(lb) = lon_b {
+                let _ = fractional::validate_explicit_1d_bounds(lb, lon.len(), false)?;
+            }
+            if let Some(pb) = lat_b {
+                let _ = fractional::validate_explicit_1d_bounds(pb, lat.len(), true)?;
+            }
             scanline::mask_rectilinear_3d_sparse_bool(self, lon, lat, opts)
         }
     }
@@ -1000,6 +1132,24 @@ impl PreparedRegions {
         opts: MaskOptions,
     ) -> Result<ReductionPlan, CoreError> {
         ReductionPlan::build_rectilinear(self, lon, lat, weights, fractional, cos_lat, opts)
+    }
+
+    /// Builds a reusable sparse reduction plan over a 1D rectilinear grid with optional explicit bounds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_rectilinear_reduction_plan_with_bounds(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        lon_b: Option<&[f64]>,
+        lat_b: Option<&[f64]>,
+        weights: Option<&[f64]>,
+        fractional: bool,
+        cos_lat: bool,
+        opts: MaskOptions,
+    ) -> Result<ReductionPlan, CoreError> {
+        ReductionPlan::build_rectilinear_with_bounds(
+            self, lon, lat, lon_b, lat_b, weights, fractional, cos_lat, opts,
+        )
     }
 
     /// Builds a reusable sparse reduction plan over 1D unstructured `(ncells,)` coordinates.

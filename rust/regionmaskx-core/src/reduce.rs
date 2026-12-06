@@ -9,7 +9,8 @@ use rayon::prelude::*;
 
 use crate::fractional::{
     curvi_quad_vertices, eval_quad_part_frac, mask_rectilinear_3d_sparse_frac,
-    precompute_curvilinear_bound_tiles, prepare_quad, validate_curvilinear_bounds, PreparedQuad,
+    mask_rectilinear_3d_sparse_frac_with_bounds, precompute_curvilinear_bound_tiles, prepare_quad,
+    validate_curvilinear_bounds, PreparedQuad,
 };
 use crate::healpix::build_healpix_plan_parts;
 use crate::scanline::{mask_rectilinear_3d_sparse_bool, point_in_part};
@@ -719,8 +720,33 @@ impl ReductionPlan {
         cos_lat: bool,
         opts: MaskOptions,
     ) -> Result<Self, CoreError> {
+        Self::build_rectilinear_with_bounds(
+            regions, lon, lat, None, None, weights, fractional, cos_lat, opts,
+        )
+    }
+
+    /// Builds a sparse reduction plan over a 1D rectilinear grid with optional explicit bounds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_rectilinear_with_bounds(
+        regions: &PreparedRegions,
+        lon: &[f64],
+        lat: &[f64],
+        lon_b: Option<&[f64]>,
+        lat_b: Option<&[f64]>,
+        weights: Option<&[f64]>,
+        fractional: bool,
+        cos_lat: bool,
+        opts: MaskOptions,
+    ) -> Result<Self, CoreError> {
+        if !fractional && (lon_b.is_some() || lat_b.is_some()) {
+            let _ = crate::fractional::resolve_rectilinear_edges(lon, lat, lon_b, lat_b)?;
+        }
         let sparse = if fractional {
-            mask_rectilinear_3d_sparse_frac(regions, lon, lat, opts)?
+            if lon_b.is_some() || lat_b.is_some() {
+                mask_rectilinear_3d_sparse_frac_with_bounds(regions, lon, lat, lon_b, lat_b, opts)?
+            } else {
+                mask_rectilinear_3d_sparse_frac(regions, lon, lat, opts)?
+            }
         } else {
             mask_rectilinear_3d_sparse_bool(regions, lon, lat, opts)?
         };
@@ -1941,6 +1967,112 @@ impl ReductionPlan {
             }
         }
 
+        Ok(out)
+    }
+
+    /// Computes weighted categorical value counts per leading slice × region (`sorted by code`).
+    pub fn reduce_value_counts_i64(
+        &self,
+        data: &[i64],
+        leading_len: usize,
+        nodata: Option<i64>,
+        min_valid_frac: Option<f64>,
+        parallel: bool,
+    ) -> Result<Vec<Vec<(i64, f64)>>, CoreError> {
+        let mvf = validate_min_valid_frac(min_valid_frac)?;
+        let expected_len = leading_len
+            .checked_mul(self.n_cells)
+            .ok_or_else(|| CoreError::InvalidGrid("input data length overflow".to_string()))?;
+        if data.len() != expected_len {
+            return Err(CoreError::InvalidGrid(format!(
+                "data length ({}) does not match leading_len * n_cells ({})",
+                data.len(),
+                expected_len
+            )));
+        }
+        let out_len = leading_len
+            .checked_mul(self.n_regions)
+            .ok_or_else(|| CoreError::InvalidGrid("output length overflow".to_string()))?;
+        if out_len == 0 {
+            return Ok(Vec::new());
+        }
+
+        let region_totals = self.region_total_weights();
+        let eval_cell_counts = |grid: &[i64], r: usize, total_w: f64| -> Vec<(i64, f64)> {
+            let start = self.indptr[r];
+            let end = self.indptr[r + 1];
+            let cells = &self.cell_indices[start..end];
+            let ws = &self.weights[start..end];
+            let mut valid_w = 0.0_f64;
+            let mut counts: HashMap<i64, f64> = HashMap::new();
+            for (&idx, &w) in cells.iter().zip(ws.iter()) {
+                if !w.is_finite() || w <= 0.0 {
+                    continue;
+                }
+                let code = grid[idx as usize];
+                if nodata == Some(code) {
+                    continue;
+                }
+                valid_w += w;
+                *counts.entry(code).or_insert(0.0) += w;
+            }
+            if coverage_insufficient(valid_w, total_w, mvf) || counts.is_empty() {
+                return Vec::new();
+            }
+            let mut sorted: Vec<(i64, f64)> = counts.into_iter().collect();
+            sorted.sort_unstable_by_key(|&(code, _)| code);
+            sorted
+        };
+
+        let threads = rayon::current_num_threads();
+        let use_par = parallel && threads > 1;
+        let mut out = vec![Vec::new(); out_len];
+
+        if use_par && leading_len >= 4 {
+            out.par_chunks_exact_mut(self.n_regions)
+                .enumerate()
+                .for_each(|(t, out_slice)| {
+                    let grid = &data[t * self.n_cells..(t + 1) * self.n_cells];
+                    for (r, dst) in out_slice.iter_mut().enumerate() {
+                        *dst = eval_cell_counts(grid, r, region_totals[r]);
+                    }
+                });
+        } else {
+            for t in 0..leading_len {
+                let grid = &data[t * self.n_cells..(t + 1) * self.n_cells];
+                for (r, &total_w) in region_totals.iter().enumerate() {
+                    out[t * self.n_regions + r] = eval_cell_counts(grid, r, total_w);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Computes weighted categorical majority class per leading slice × region (`f64::NAN` if empty/below `min_valid_frac`).
+    pub fn reduce_majority_i64(
+        &self,
+        data: &[i64],
+        leading_len: usize,
+        nodata: Option<i64>,
+        min_valid_frac: Option<f64>,
+        parallel: bool,
+    ) -> Result<Vec<f64>, CoreError> {
+        let counts =
+            self.reduce_value_counts_i64(data, leading_len, nodata, min_valid_frac, parallel)?;
+        let out = counts
+            .into_iter()
+            .map(|entries| {
+                let mut best: Option<(i64, f64)> = None;
+                for (code, w) in entries {
+                    best = match best {
+                        None => Some((code, w)),
+                        Some((bc, bw)) if w > bw || (w == bw && code < bc) => Some((code, w)),
+                        Some(prev) => Some(prev),
+                    };
+                }
+                best.map_or(f64::NAN, |(code, _)| code as f64)
+            })
+            .collect();
         Ok(out)
     }
 }
