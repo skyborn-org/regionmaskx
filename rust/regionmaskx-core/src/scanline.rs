@@ -3,7 +3,7 @@
 
 use rayon::prelude::*;
 
-use crate::geometry::{infer_cell_edges, inspect_1d_coords, lon_wrap_shift_range};
+use crate::geometry::{infer_cell_edges, infer_lat_edges, inspect_1d_coords, lon_wrap_shift_range};
 use crate::spatial::{Edge2D, PreparedPart, RegionSpatialIndex};
 use crate::{CoreError, EdgeRule, MaskOptions, PoleMode, PreparedRegions, SparseMask3D};
 
@@ -953,7 +953,7 @@ pub fn mask_rectilinear_i32_into(
     if opts.edge_rule == EdgeRule::AllTouched {
         // Need monotonic bounds for AllTouched edge-cell intersection.
         let lon_edges = infer_cell_edges(lon, None)?;
-        let lat_edges = infer_cell_edges(lat, Some((-90.0, 90.0)))?;
+        let lat_edges = infer_lat_edges(lat)?;
         let lat_asc = n_lat < 2 || lat[1] > lat[0];
 
         // Pass 1: interior scanline.
@@ -1186,7 +1186,7 @@ fn mask_rectilinear_3d_bool_planes_into(
 
     if opts.edge_rule == EdgeRule::AllTouched {
         let lon_edges = infer_cell_edges(lon, None)?;
-        let lat_edges = infer_cell_edges(lat, Some((-90.0, 90.0)))?;
+        let lat_edges = infer_lat_edges(lat)?;
         let lat_asc = n_lat < 2 || lat[1] > lat[0];
 
         let fill_region = |reg_idx: usize, plane_out: &mut [u8], scratch: &mut ScanlineScratch| {
@@ -1578,7 +1578,7 @@ pub fn active_rectilinear_regions(
 
     let all_touched = if opts.edge_rule == EdgeRule::AllTouched {
         let lon_edges = infer_cell_edges(lon, None)?;
-        let lat_edges = infer_cell_edges(lat, Some((-90.0, 90.0)))?;
+        let lat_edges = infer_lat_edges(lat)?;
         Some(AllTouchedGrid {
             lon_edges,
             lat_edges,
@@ -1748,7 +1748,7 @@ pub fn mask_rectilinear_3d_sparse_bool(
 
     let all_touched_edges = if opts.edge_rule == EdgeRule::AllTouched {
         let le = infer_cell_edges(lon, None)?;
-        let lae = infer_cell_edges(lat, Some((-90.0, 90.0)))?;
+        let lae = infer_lat_edges(lat)?;
         let la = n_lat < 2 || lat[1] > lat[0];
         Some((le, lae, la))
     } else {

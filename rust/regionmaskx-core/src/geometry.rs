@@ -400,6 +400,17 @@ pub fn infer_cell_edges(
     Ok(edges)
 }
 
+/// Infers cell boundary intervals for 1D `lat` / `y` coordinates, clamping to `[-90.0, 90.0]`
+/// only when all coordinates lie within geographic latitude bounds.
+pub fn infer_lat_edges(lat: &[f64]) -> Result<Vec<(f64, f64)>, CoreError> {
+    let clamp = if lat.iter().all(|&y| (-90.0..=90.0).contains(&y)) {
+        Some((-90.0, 90.0))
+    } else {
+        None
+    };
+    infer_cell_edges(lat, clamp)
+}
+
 /// Infers `(n_lat + 1, n_lon + 1)` cell corner boundaries `(lon_b, lat_b)` from 2D curvilinear
 /// `(n_lat, n_lon)` cell center coordinates, unwrapping longitudes across the antimeridian
 /// and clamping latitudes to `[-90.0, 90.0]`.
@@ -598,9 +609,14 @@ pub fn infer_curvilinear_bounds(
         }
     }
 
-    for y in &mut lat_b {
-        if y.is_finite() {
-            *y = y.clamp(-90.0, 90.0);
+    let is_geo_lat = lat
+        .iter()
+        .all(|&y| !y.is_finite() || (-90.0..=90.0).contains(&y));
+    if is_geo_lat {
+        for y in &mut lat_b {
+            if y.is_finite() {
+                *y = y.clamp(-90.0, 90.0);
+            }
         }
     }
 
@@ -785,8 +801,20 @@ impl RegionArenaBuilder {
             let ext_bbox = compute_bbox(ext_lons, ext_lats).ok_or_else(|| {
                 CoreError::InvalidGeometry("failed to compute exterior ring bbox".to_string())
             })?;
-            let pole_mode = infer_pole_mode(ext_lons, ext_lats);
-            let crosses_antimeridian = ring_crosses_antimeridian(ext_lons);
+            let is_projected = ext_bbox.min_lon < -360.001
+                || ext_bbox.max_lon > 360.001
+                || ext_bbox.min_lat < -90.001
+                || ext_bbox.max_lat > 90.001;
+            let pole_mode = if is_projected {
+                PoleMode::None
+            } else {
+                infer_pole_mode(ext_lons, ext_lats)
+            };
+            let crosses_antimeridian = if is_projected {
+                false
+            } else {
+                ring_crosses_antimeridian(ext_lons)
+            };
 
             let v_start = self.arena.lons.len() as u32;
             self.arena.lons.extend_from_slice(ext_lons);

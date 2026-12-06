@@ -76,6 +76,9 @@ pub struct IngestOptions {
     pub snap_90s: Option<(Vec<usize>, f64)>,
     /// Optional tolerance for snapping antimeridian vertices to `+180.0°` where `max_lon > 179.0`.
     pub snap_180e_atol: Option<f64>,
+    /// Optional grouping column and `(source_value, abbrev, name)` table (e.g. continents by `CONTINENT`).
+    pub group_by_field: Option<String>,
+    pub group_by_entries: Vec<(String, String, String)>,
 }
 
 impl Default for IngestOptions {
@@ -101,6 +104,8 @@ impl Default for IngestOptions {
             merge_row_pairs: Vec::new(),
             snap_90s: None,
             snap_180e_atol: None,
+            group_by_field: None,
+            group_by_entries: Vec::new(),
         }
     }
 }
@@ -305,6 +310,21 @@ pub fn compile_shapefile(path: &Path, opts: &IngestOptions) -> Result<EncodedDat
             }
         }
 
+        let group_val = opts
+            .group_by_field
+            .as_deref()
+            .and_then(|col| dbf_get_string(&record, col));
+        if opts.group_by_field.is_some()
+            && !opts.group_by_entries.is_empty()
+            && !group_val.as_deref().is_some_and(|v| {
+                opts.group_by_entries
+                    .iter()
+                    .any(|(key, _, _)| key.eq_ignore_ascii_case(v))
+            })
+        {
+            continue;
+        }
+
         let seq_idx = records_raw.len();
         let default_num = if opts.reset_index_numbers {
             seq_idx as i32
@@ -316,11 +336,14 @@ pub fn compile_shapefile(path: &Path, opts: &IngestOptions) -> Result<EncodedDat
             .as_deref()
             .and_then(|col| dbf_get_i32(&record, col))
             .unwrap_or(default_num);
-        let name = opts
-            .name_field
-            .as_deref()
-            .and_then(|col| dbf_get_string(&record, col))
+        let name = group_val
             .filter(|s| !s.is_empty())
+            .or_else(|| {
+                opts.name_field
+                    .as_deref()
+                    .and_then(|col| dbf_get_string(&record, col))
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or_else(|| format!("Region{seq_idx}"));
         let abbrev = opts
             .abbrev_field
@@ -487,7 +510,7 @@ fn finalize_ingested_regions(
         }
     }
 
-    // 4. Optional combine_all (e.g. Natural Earth land_110 / land_50).
+    // 4. Optional combine_all or group_by_field (e.g. Natural Earth land_110 / continents).
     let raw_regions: Vec<RawRegion> = if opts.combine_all {
         let mut all_parts = Vec::new();
         for (_, reg) in records_raw {
@@ -500,6 +523,8 @@ fn finalize_ingested_regions(
             iso_a3: None,
             parts: all_parts,
         }]
+    } else if opts.group_by_field.is_some() {
+        group_regions(records_raw, &opts.group_by_entries)
     } else {
         records_raw.into_iter().map(|(_, reg)| reg).collect()
     };
@@ -832,6 +857,21 @@ fn feature_to_raw_region(
         }
     }
 
+    let group_val = opts
+        .group_by_field
+        .as_deref()
+        .and_then(|col| props.and_then(|p| json_get_string(p, col)));
+    if opts.group_by_field.is_some()
+        && !opts.group_by_entries.is_empty()
+        && !group_val.as_deref().is_some_and(|v| {
+            opts.group_by_entries
+                .iter()
+                .any(|(key, _, _)| key.eq_ignore_ascii_case(v))
+        })
+    {
+        return Ok(None);
+    }
+
     let default_num = if opts.reset_index_numbers {
         seq_idx as i32
     } else {
@@ -842,11 +882,14 @@ fn feature_to_raw_region(
         .as_deref()
         .and_then(|col| props.and_then(|p| json_get_i32(p, col)))
         .unwrap_or(default_num);
-    let name = opts
-        .name_field
-        .as_deref()
-        .and_then(|col| props.and_then(|p| json_get_string(p, col)))
+    let name = group_val
         .filter(|s| !s.is_empty())
+        .or_else(|| {
+            opts.name_field
+                .as_deref()
+                .and_then(|col| props.and_then(|p| json_get_string(p, col)))
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or_else(|| format!("Region{seq_idx}"));
     let abbrev = opts
         .abbrev_field
@@ -1181,6 +1224,111 @@ pub fn compile_prudence(quant_scale: f64) -> Result<EncodedDataset, FormatError>
         (8, "EA", "Eastern Europe", &[(16.0, 55.0), (30.0, 55.0), (30.0, 44.0), (16.0, 44.0)]),
     ];
     compile_static_polygon_table("prudence", "prudence-2007", defs, quant_scale)
+}
+
+/// Compiles the built-in NOAA/WMO climate oscillation indices (`climate_indices`, 11 regions).
+///
+/// Antimeridian-crossing boxes (`NINO4`, `PDO`) are encoded in continuous unwrapped longitudes
+/// (`[160..210]` and `[110..260]`) with `PART_FLAG_ANTIMERIDIAN` so both `[-180, 180]` and `[0, 360]`
+/// grids rasterize cleanly.
+pub fn compile_climate_indices(quant_scale: f64) -> Result<EncodedDataset, FormatError> {
+    #[rustfmt::skip]
+    let defs: &[StaticPolyDef<'_>] = &[
+        (0, "NINO12", "Nino 1+2", &[(-90.0, -10.0), (-80.0, -10.0), (-80.0, 0.0), (-90.0, 0.0)]),
+        (1, "NINO3", "Nino 3", &[(-150.0, -5.0), (-90.0, -5.0), (-90.0, 5.0), (-150.0, 5.0)]),
+        (2, "NINO34", "Nino 3.4", &[(-170.0, -5.0), (-120.0, -5.0), (-120.0, 5.0), (-170.0, 5.0)]),
+        (3, "NINO4", "Nino 4", &[(160.0, -5.0), (210.0, -5.0), (210.0, 5.0), (160.0, 5.0)]),
+        (4, "IODW", "IOD West", &[(50.0, -10.0), (70.0, -10.0), (70.0, 10.0), (50.0, 10.0)]),
+        (5, "IODE", "IOD East", &[(90.0, -10.0), (110.0, -10.0), (110.0, 0.0), (90.0, 0.0)]),
+        (6, "TNA", "TNA", &[(-55.0, 5.0), (-15.0, 5.0), (-15.0, 25.0), (-55.0, 25.0)]),
+        (7, "TSA", "TSA", &[(-30.0, -20.0), (10.0, -20.0), (10.0, 0.0), (-30.0, 0.0)]),
+        (8, "AMO", "AMO", &[(-80.0, 0.0), (0.0, 0.0), (0.0, 60.0), (-80.0, 60.0)]),
+        (9, "PDO", "PDO", &[(110.0, 20.0), (260.0, 20.0), (260.0, 70.0), (110.0, 70.0)]),
+        (10, "WP", "WP", &[(120.0, -10.0), (160.0, -10.0), (160.0, 10.0), (120.0, 10.0)]),
+    ];
+    compile_static_polygon_table(
+        "climate_indices",
+        "noaa-wmo-climate-indices",
+        defs,
+        quant_scale,
+    )
+}
+
+/// Compiles the built-in HTAP Tier-1 receptor regions (`htap`, 15 non-overlapping domains).
+pub fn compile_htap(quant_scale: f64) -> Result<EncodedDataset, FormatError> {
+    #[rustfmt::skip]
+    let defs: &[StaticPolyDef<'_>] = &[
+        (0, "NAM", "North America", &[(-170.0, 50.0), (-170.0, 66.0), (-40.0, 66.0), (-40.0, 25.0), (-97.0, 25.0), (-106.0, 31.0), (-125.0, 31.0)]),
+        (1, "EUR", "Europe", &[(-25.0, 37.0), (11.0, 37.0), (11.0, 35.0), (35.0, 35.0), (35.0, 36.0), (45.0, 36.0), (45.0, 42.0), (30.0, 42.0), (30.0, 45.0), (24.0, 45.0), (24.0, 56.0), (30.0, 56.0), (30.0, 66.0), (-25.0, 66.0)]),
+        (2, "SAS", "South Asia", &[(63.0, 5.0), (92.0, 5.0), (92.0, 28.0), (97.0, 28.0), (97.0, 30.0), (75.0, 30.0), (75.0, 35.0), (63.0, 35.0)]),
+        (3, "EAS", "East Asia", &[(75.0, 30.0), (97.0, 30.0), (97.0, 18.0), (150.0, 18.0), (150.0, 46.0), (135.0, 46.0), (135.0, 42.0), (130.0, 42.0), (130.0, 48.0), (85.0, 48.0), (85.0, 35.0), (75.0, 35.0)]),
+        (4, "SEA", "Southeast Asia", &[(92.0, -12.0), (155.0, -12.0), (155.0, 18.0), (97.0, 18.0), (97.0, 28.0), (92.0, 28.0)]),
+        (5, "PAN", "Pacific, Australia and New Zealand", &[(110.0, -60.0), (200.0, -60.0), (200.0, -12.0), (110.0, -12.0)]),
+        (6, "NAF", "Northern Africa", &[(-20.0, 15.0), (35.0, 15.0), (35.0, 35.0), (11.0, 35.0), (11.0, 37.0), (-20.0, 37.0)]),
+        (7, "SAF", "Sub-Saharan Africa", &[(-20.0, -40.0), (55.0, -40.0), (55.0, 12.0), (43.0, 12.0), (43.0, 15.0), (-20.0, 15.0)]),
+        (8, "MDE", "Middle East", &[(35.0, 15.0), (43.0, 15.0), (43.0, 12.0), (63.0, 12.0), (63.0, 37.5), (53.0, 37.5), (53.0, 40.0), (45.0, 40.0), (45.0, 36.0), (35.0, 36.0)]),
+        (9, "CAS", "Central Asia", &[(47.0, 40.0), (53.0, 40.0), (53.0, 37.5), (63.0, 37.5), (63.0, 35.0), (85.0, 35.0), (85.0, 55.0), (47.0, 55.0)]),
+        (10, "RBU", "Russia, Belarus and Ukraine", &[(24.0, 45.0), (30.0, 45.0), (30.0, 42.0), (45.0, 42.0), (45.0, 40.0), (47.0, 40.0), (47.0, 55.0), (85.0, 55.0), (85.0, 48.0), (130.0, 48.0), (130.0, 42.0), (135.0, 42.0), (135.0, 46.0), (180.0, 46.0), (180.0, 66.0), (30.0, 66.0), (30.0, 56.0), (24.0, 56.0)]),
+        (11, "SAM", "South America", &[(-90.0, -60.0), (-30.0, -60.0), (-30.0, 5.0), (-90.0, 5.0)]),
+        (12, "MCA", "Mexico and Central America", &[(-125.0, 5.0), (-40.0, 5.0), (-40.0, 25.0), (-97.0, 25.0), (-106.0, 31.0), (-125.0, 31.0)]),
+        (13, "ARC", "Arctic", &[(-180.0, 66.0), (180.0, 66.0), (180.0, 90.0), (-180.0, 90.0)]),
+        (14, "ANT", "Antarctica", &[(-180.0, -90.0), (180.0, -90.0), (180.0, -60.0), (-180.0, -60.0)]),
+    ];
+    compile_static_polygon_table("htap", "htap2-tier1", defs, quant_scale)
+}
+
+fn group_regions(
+    records_raw: Vec<(usize, RawRegion)>,
+    entries: &[(String, String, String)],
+) -> Vec<RawRegion> {
+    if entries.is_empty() {
+        let mut order: Vec<String> = Vec::new();
+        let mut grouped: HashMap<String, Vec<RawPolygonPart>> = HashMap::new();
+        for (_, reg) in records_raw {
+            if !grouped.contains_key(&reg.name) {
+                order.push(reg.name.clone());
+            }
+            grouped.entry(reg.name).or_default().extend(reg.parts);
+        }
+        return order
+            .into_iter()
+            .enumerate()
+            .map(|(idx, name)| {
+                let parts = grouped.remove(&name).unwrap_or_default();
+                let abbrev = name.clone();
+                RawRegion {
+                    number: idx as i32,
+                    name,
+                    abbrev,
+                    iso_a3: None,
+                    parts,
+                }
+            })
+            .collect();
+    }
+
+    let mut buckets: Vec<Vec<RawPolygonPart>> = vec![Vec::new(); entries.len()];
+    for (_, reg) in records_raw {
+        if let Some(pos) = entries
+            .iter()
+            .position(|(key, _, _)| key.eq_ignore_ascii_case(&reg.name))
+        {
+            buckets[pos].extend(reg.parts);
+        }
+    }
+    entries
+        .iter()
+        .zip(buckets)
+        .enumerate()
+        .filter(|(_, (_, parts))| !parts.is_empty())
+        .map(|(idx, ((_, abbrev, name), parts))| RawRegion {
+            number: idx as i32,
+            name: name.clone(),
+            abbrev: abbrev.clone(),
+            iso_a3: None,
+            parts,
+        })
+        .collect()
 }
 
 fn compile_static_polygon_table(

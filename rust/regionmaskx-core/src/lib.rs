@@ -472,6 +472,97 @@ impl PreparedRegions {
         fractional::mask_rectilinear_3d_frac_f64_active(self, lon, lat, opts)
     }
 
+    /// Computes a 2D `i32` region-index mask (`-1` sentinel) over 1D rectilinear `(lon, lat)`
+    /// filtered by `min_frac` analytical overlap threshold.
+    pub fn mask_rectilinear_i32_min_frac(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        min_frac: f64,
+        opts: MaskOptions,
+    ) -> Result<Vec<i32>, CoreError> {
+        fractional::mask_rectilinear_i32_min_frac(self, lon, lat, min_frac, opts)
+    }
+
+    /// Computes a dense 3D `(region, lat, lon)` boolean (`0`/`1` `u8`) mask over 1D rectilinear `(lon, lat)`
+    /// filtered by `min_frac` analytical overlap threshold.
+    pub fn mask_rectilinear_3d_bool_min_frac(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        min_frac: f64,
+        opts: MaskOptions,
+    ) -> Result<Vec<u8>, CoreError> {
+        fractional::mask_rectilinear_3d_bool_min_frac(self, lon, lat, min_frac, opts)
+    }
+
+    /// Computes a dense 3D `(region, lat, lon)` boolean (`0`/`1` `u8`) mask filtered by `min_frac`
+    /// directly into caller-allocated `out`.
+    pub fn mask_rectilinear_3d_bool_min_frac_into(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        min_frac: f64,
+        opts: MaskOptions,
+        out: &mut [u8],
+    ) -> Result<(), CoreError> {
+        fractional::mask_rectilinear_3d_bool_min_frac_into(self, lon, lat, min_frac, opts, out)
+    }
+
+    /// Detects active region indices satisfying `min_frac` over a 1D rectilinear `(lon, lat)` grid.
+    pub fn active_rectilinear_min_frac_regions(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        min_frac: f64,
+        opts: MaskOptions,
+    ) -> Result<Vec<usize>, CoreError> {
+        fractional::active_rectilinear_min_frac_regions(self, lon, lat, min_frac, opts)
+    }
+
+    /// Rasterizes only `active_indices` regions filtered by `min_frac` directly into `out`.
+    pub fn mask_rectilinear_3d_bool_min_frac_subset_into(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        min_frac: f64,
+        opts: MaskOptions,
+        active_indices: &[usize],
+        out: &mut [u8],
+    ) -> Result<(), CoreError> {
+        fractional::mask_rectilinear_3d_bool_min_frac_subset_into(
+            self,
+            lon,
+            lat,
+            min_frac,
+            opts,
+            active_indices,
+            out,
+        )
+    }
+
+    /// Computes a packed 3D `(active_region, lat, lon)` `0`/`1` `u8` mask filtered by `min_frac`.
+    pub fn mask_rectilinear_3d_bool_min_frac_active(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        min_frac: f64,
+        opts: MaskOptions,
+    ) -> Result<(Vec<usize>, Vec<u8>), CoreError> {
+        fractional::mask_rectilinear_3d_bool_min_frac_active(self, lon, lat, min_frac, opts)
+    }
+
+    /// Computes a CSR sparse 3D boolean mask filtered by `min_frac`.
+    pub fn mask_rectilinear_3d_sparse_min_frac(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        min_frac: f64,
+        opts: MaskOptions,
+    ) -> Result<SparseMask3D, CoreError> {
+        fractional::mask_rectilinear_3d_sparse_min_frac(self, lon, lat, min_frac, opts)
+    }
+
     /// Computes a CSR sparse 3D `(region, lat, lon)` mask.
     pub fn mask_rectilinear_3d_sparse(
         &self,
@@ -607,6 +698,44 @@ impl PreparedRegions {
         opts: MaskOptions,
     ) -> Result<(Vec<usize>, Vec<f64>), CoreError> {
         fractional::mask_curvilinear_3d_frac_f64_active(self, lon_b, lat_b, shape, opts)
+    }
+
+    /// Computes a 2D `i32` region-index mask over 2D curvilinear cell bounds filtered by `min_frac`.
+    pub fn mask_curvilinear_i32_min_frac(
+        &self,
+        lon_b: &[f64],
+        lat_b: &[f64],
+        shape: (usize, usize),
+        min_frac: f64,
+        opts: MaskOptions,
+    ) -> Result<Vec<i32>, CoreError> {
+        fractional::mask_curvilinear_i32_min_frac(self, lon_b, lat_b, shape, min_frac, opts)
+    }
+
+    /// Computes a dense 3D boolean mask over 2D curvilinear cell bounds filtered by `min_frac`.
+    pub fn mask_curvilinear_3d_bool_min_frac(
+        &self,
+        lon_b: &[f64],
+        lat_b: &[f64],
+        shape: (usize, usize),
+        min_frac: f64,
+        opts: MaskOptions,
+    ) -> Result<Vec<u8>, CoreError> {
+        fractional::mask_curvilinear_3d_bool_min_frac(self, lon_b, lat_b, shape, min_frac, opts)
+    }
+
+    /// Computes a packed 3D boolean mask over 2D curvilinear cell bounds filtered by `min_frac`.
+    pub fn mask_curvilinear_3d_bool_min_frac_active(
+        &self,
+        lon_b: &[f64],
+        lat_b: &[f64],
+        shape: (usize, usize),
+        min_frac: f64,
+        opts: MaskOptions,
+    ) -> Result<(Vec<usize>, Vec<u8>), CoreError> {
+        fractional::mask_curvilinear_3d_bool_min_frac_active(
+            self, lon_b, lat_b, shape, min_frac, opts,
+        )
     }
 
     /// Computes a native `f64` analytical 2D `(region, ncells)` fractional overlap mask from explicit

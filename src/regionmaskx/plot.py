@@ -31,6 +31,46 @@ def _build_closed_segments(regions: Any) -> tuple[list[np.ndarray], list[int]]:
     return segments, owners
 
 
+def _resolve_label_offsets(
+    regions: Any,
+    label: str,
+    label_offset: tuple[float, float] | Sequence[float] | dict[Any, tuple[float, float]] | None,
+) -> list[tuple[float, float]]:
+    n_reg = len(regions)
+    if label_offset is None:
+        return [(0.0, 0.0)] * n_reg
+    if isinstance(label_offset, dict):
+        numbers = regions.numbers
+        abbrevs = regions.abbrevs
+        names = regions.names
+        offsets: list[tuple[float, float]] = []
+        for idx in range(n_reg):
+            if label == "abbrev":
+                keys: tuple[Any, ...] = (abbrevs[idx], numbers[idx], names[idx])
+            elif label == "name":
+                keys = (names[idx], abbrevs[idx], numbers[idx])
+            else:
+                keys = (numbers[idx], abbrevs[idx], names[idx])
+            off = None
+            for k in keys:
+                if k in label_offset:
+                    off = label_offset[k]
+                    break
+            if off is None:
+                offsets.append((0.0, 0.0))
+            else:
+                if len(off) != 2:
+                    raise ValueError(f"label_offset entry for {k!r} must have length 2, got {off!r}")
+                offsets.append((float(off[0]), float(off[1])))
+        return offsets
+    if isinstance(label_offset, (str, bytes)) or len(label_offset) != 2:
+        raise ValueError(
+            f"label_offset must be a (dx, dy) pair or dict mapping region keys to (dx, dy); got {label_offset!r}"
+        )
+    dx, dy = float(label_offset[0]), float(label_offset[1])
+    return [(dx, dy)] * n_reg
+
+
 def _draw_labels(
     ax: Any,
     regions: Any,
@@ -38,6 +78,7 @@ def _draw_labels(
     label: str = "number",
     text_kws: dict[str, Any] | None = None,
     transform: Any = None,
+    label_offset: tuple[float, float] | Sequence[float] | dict[Any, tuple[float, float]] | None = None,
 ) -> None:
     if label == "number":
         texts = [str(n) for n in regions.numbers]
@@ -48,14 +89,15 @@ def _draw_labels(
     else:
         raise ValueError(f"label must be 'number', 'abbrev', or 'name'; got {label!r}")
 
+    offsets = _resolve_label_offsets(regions, label, label_offset)
     kws = {"ha": "center", "va": "center", "fontsize": 8}
     if text_kws:
         kws.update(text_kws)
     if transform is not None:
         kws.setdefault("transform", transform)
 
-    for (cx, cy), txt in zip(regions.centroids, texts):
-        ax.text(cx, cy, txt, **kws)
+    for (cx, cy), (dx, dy), txt in zip(regions.centroids, offsets, texts):
+        ax.text(cx + dx, cy + dy, txt, **kws)
 
 
 def plot_regions_axes(
@@ -67,6 +109,7 @@ def plot_regions_axes(
     line_kws: dict[str, Any] | None = None,
     text_kws: dict[str, Any] | None = None,
     transform: Any = None,
+    label_offset: tuple[float, float] | Sequence[float] | dict[Any, tuple[float, float]] | None = None,
 ) -> Any:
     """Plot closed region polygons on a standard Matplotlib Axes."""
     import matplotlib.pyplot as plt
@@ -94,7 +137,14 @@ def plot_regions_axes(
     ax.autoscale_view()
 
     if add_label:
-        _draw_labels(ax, regions, label=label, text_kws=text_kws, transform=transform)
+        _draw_labels(
+            ax,
+            regions,
+            label=label,
+            text_kws=text_kws,
+            transform=transform,
+            label_offset=label_offset,
+        )
     return ax
 
 
@@ -110,6 +160,7 @@ def plot_regions_cartopy(
     line_kws: dict[str, Any] | None = None,
     text_kws: dict[str, Any] | None = None,
     transform: Any = None,
+    label_offset: tuple[float, float] | Sequence[float] | dict[Any, tuple[float, float]] | None = None,
 ) -> Any:
     """Plot closed region polygons on a Cartopy GeoAxes (supporting ``transform``, PR ``#530``)."""
     import cartopy.crs as ccrs
@@ -144,7 +195,14 @@ def plot_regions_cartopy(
     ax.add_collection(pc)
 
     if add_label:
-        _draw_labels(ax, regions, label=label, text_kws=text_kws, transform=data_crs)
+        _draw_labels(
+            ax,
+            regions,
+            label=label,
+            text_kws=text_kws,
+            transform=data_crs,
+            label_offset=label_offset,
+        )
     return ax
 
 

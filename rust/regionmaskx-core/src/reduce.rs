@@ -2,6 +2,7 @@
 //! `Min`, `Max`, `Quantile`) over rectilinear, curvilinear, unstructured, and HEALPix grids
 //! without intermediate `.where()` copies.
 
+use std::collections::HashMap;
 use std::f64::consts::PI;
 
 use rayon::prelude::*;
@@ -36,6 +37,199 @@ impl SampleFloat for f32 {
     #[inline]
     fn to_f64(self) -> f64 {
         self as f64
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MaskWeightMode<'a> {
+    Unit,
+    PerCell(&'a [f64]),
+    PerLat(&'a [f64], usize),
+}
+
+impl<'a> MaskWeightMode<'a> {
+    #[inline]
+    fn get(self, cell_idx: usize) -> f64 {
+        match self {
+            Self::Unit => 1.0,
+            Self::PerCell(w) => w[cell_idx],
+            Self::PerLat(w, n_lon) => w[cell_idx / n_lon],
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MaskLatMode<'a> {
+    None,
+    PerCell(&'a [f64]),
+    PerLat(&'a [f64], usize),
+}
+
+impl<'a> MaskLatMode<'a> {
+    #[inline]
+    fn cos_weight(self, cell_idx: usize) -> f64 {
+        match self {
+            Self::None => 1.0,
+            Self::PerCell(l) => (l[cell_idx] * DEG2RAD).cos().max(0.0),
+            Self::PerLat(l, n_lon) => (l[cell_idx / n_lon] * DEG2RAD).cos().max(0.0),
+        }
+    }
+}
+
+fn resolve_mask_weights_and_lat<'a>(
+    spatial_shape: &[usize],
+    lat: Option<&'a [f64]>,
+    weights: Option<&'a [f64]>,
+    cos_lat: bool,
+) -> Result<(usize, MaskWeightMode<'a>, MaskLatMode<'a>), CoreError> {
+    if spatial_shape.is_empty() {
+        return Err(CoreError::InvalidGrid(
+            "spatial_shape must not be empty".to_string(),
+        ));
+    }
+    let n_cells = spatial_shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| CoreError::InvalidGrid("grid cell count overflow".to_string()))?;
+    if n_cells > u32::MAX as usize {
+        return Err(CoreError::InvalidGrid(
+            "grid cell count exceeds u32::MAX".to_string(),
+        ));
+    }
+
+    let lat_dim_2d = if spatial_shape.len() == 2 && spatial_shape[0] > 0 && spatial_shape[1] > 0 {
+        Some((spatial_shape[0], spatial_shape[1]))
+    } else {
+        None
+    };
+
+    let w_mode = match weights {
+        None => MaskWeightMode::Unit,
+        Some(w) if w.len() == n_cells => MaskWeightMode::PerCell(w),
+        Some(w) => {
+            if let Some((n_lat, n_lon)) = lat_dim_2d {
+                if w.len() == n_lat {
+                    MaskWeightMode::PerLat(w, n_lon)
+                } else {
+                    return Err(CoreError::InvalidGrid(format!(
+                        "weights length ({}) must match n_cells ({}) or n_lat ({})",
+                        w.len(),
+                        n_cells,
+                        n_lat
+                    )));
+                }
+            } else {
+                return Err(CoreError::InvalidGrid(format!(
+                    "weights length ({}) must match n_cells ({})",
+                    w.len(),
+                    n_cells
+                )));
+            }
+        }
+    };
+
+    let l_mode = if cos_lat {
+        match lat {
+            Some(l) if l.len() == n_cells => MaskLatMode::PerCell(l),
+            Some(l) => {
+                if let Some((n_lat, n_lon)) = lat_dim_2d {
+                    if l.len() == n_lat {
+                        MaskLatMode::PerLat(l, n_lon)
+                    } else {
+                        return Err(CoreError::InvalidGrid(format!(
+                            "lat length ({}) must match n_cells ({}) or n_lat ({}) for cos_lat",
+                            l.len(),
+                            n_cells,
+                            n_lat
+                        )));
+                    }
+                } else {
+                    return Err(CoreError::InvalidGrid(format!(
+                        "lat length ({}) must match n_cells ({}) for cos_lat",
+                        l.len(),
+                        n_cells
+                    )));
+                }
+            }
+            None => {
+                return Err(CoreError::InvalidGrid(
+                    "lat slice is required when cos_lat is enabled".to_string(),
+                ));
+            }
+        }
+    } else {
+        MaskLatMode::None
+    };
+
+    Ok((n_cells, w_mode, l_mode))
+}
+
+enum RegionNumberLookup {
+    Dense { offset: i64, table: Vec<i32> },
+    Sparse(HashMap<i32, usize>),
+}
+
+impl RegionNumberLookup {
+    fn build(region_numbers: &[i32]) -> Result<Self, CoreError> {
+        if region_numbers.is_empty() {
+            return Ok(Self::Dense {
+                offset: 0,
+                table: Vec::new(),
+            });
+        }
+        let mut min_v = i64::MAX;
+        let mut max_v = i64::MIN;
+        for &num in region_numbers {
+            let v = num as i64;
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+        }
+        let span = max_v - min_v + 1;
+        if span <= 65_536 {
+            let mut table = vec![-1i32; span as usize];
+            for (idx, &num) in region_numbers.iter().enumerate() {
+                let slot = (num as i64 - min_v) as usize;
+                if table[slot] >= 0 {
+                    return Err(CoreError::InvalidGrid(format!(
+                        "duplicate region number {num} in region_numbers"
+                    )));
+                }
+                table[slot] = idx as i32;
+            }
+            Ok(Self::Dense {
+                offset: min_v,
+                table,
+            })
+        } else {
+            let mut map = HashMap::with_capacity(region_numbers.len());
+            for (idx, &num) in region_numbers.iter().enumerate() {
+                if map.insert(num, idx).is_some() {
+                    return Err(CoreError::InvalidGrid(format!(
+                        "duplicate region number {num} in region_numbers"
+                    )));
+                }
+            }
+            Ok(Self::Sparse(map))
+        }
+    }
+
+    #[inline]
+    fn get(&self, num: i32) -> Option<usize> {
+        match self {
+            Self::Dense { offset, table } => {
+                let idx = (num as i64).checked_sub(*offset)?;
+                if idx < 0 || (idx as usize) >= table.len() {
+                    return None;
+                }
+                let mapped = table[idx as usize];
+                if mapped >= 0 {
+                    Some(mapped as usize)
+                } else {
+                    None
+                }
+            }
+            Self::Sparse(map) => map.get(&num).copied(),
+        }
     }
 }
 
@@ -82,59 +276,8 @@ impl ReductionPlan {
         cos_lat: bool,
     ) -> Result<Self, CoreError> {
         let n_regions = sparse.n_regions;
-        let n_lat = sparse.n_lat;
-        let n_lon = sparse.n_lon;
-        let n_cells = n_lat
-            .checked_mul(n_lon)
-            .ok_or_else(|| CoreError::InvalidGrid("grid cell count overflow".to_string()))?;
-
-        enum WeightMode<'a> {
-            Unit,
-            PerCell(&'a [f64]),
-            PerLat(&'a [f64]),
-        }
-
-        let w_mode = match weights {
-            None => WeightMode::Unit,
-            Some(w) if w.len() == n_cells => WeightMode::PerCell(w),
-            Some(w) if w.len() == n_lat && n_lat > 0 => WeightMode::PerLat(w),
-            Some(w) => {
-                return Err(CoreError::InvalidGrid(format!(
-                    "weights length ({}) must match n_cells ({}) or n_lat ({})",
-                    w.len(),
-                    n_cells,
-                    n_lat
-                )));
-            }
-        };
-
-        enum LatMode<'a> {
-            None,
-            PerCell(&'a [f64]),
-            PerLat(&'a [f64]),
-        }
-
-        let l_mode = if cos_lat {
-            match lat {
-                Some(l) if l.len() == n_cells => LatMode::PerCell(l),
-                Some(l) if l.len() == n_lat && n_lat > 0 => LatMode::PerLat(l),
-                Some(l) => {
-                    return Err(CoreError::InvalidGrid(format!(
-                        "lat length ({}) must match n_cells ({}) or n_lat ({}) for cos_lat",
-                        l.len(),
-                        n_cells,
-                        n_lat
-                    )));
-                }
-                None => {
-                    return Err(CoreError::InvalidGrid(
-                        "lat slice is required when cos_lat is enabled".to_string(),
-                    ));
-                }
-            }
-        } else {
-            LatMode::None
-        };
+        let (n_cells, w_mode, l_mode) =
+            resolve_mask_weights_and_lat(&[sparse.n_lat, sparse.n_lon], lat, weights, cos_lat)?;
 
         let mut indptr = Vec::with_capacity(n_regions + 1);
         let mut cell_indices = Vec::with_capacity(sparse.nnz());
@@ -154,19 +297,11 @@ impl ReductionPlan {
                 if !mask_w.is_finite() || mask_w <= 0.0 {
                     continue;
                 }
-                let user_w = match w_mode {
-                    WeightMode::Unit => 1.0,
-                    WeightMode::PerCell(w) => w[c_idx],
-                    WeightMode::PerLat(w) => w[c_idx / n_lon],
-                };
+                let user_w = w_mode.get(c_idx);
                 if !user_w.is_finite() || user_w <= 0.0 {
                     continue;
                 }
-                let cos_w = match l_mode {
-                    LatMode::None => 1.0,
-                    LatMode::PerCell(l) => (l[c_idx] * DEG2RAD).cos().max(0.0),
-                    LatMode::PerLat(l) => (l[c_idx / n_lon] * DEG2RAD).cos().max(0.0),
-                };
+                let cos_w = l_mode.cos_weight(c_idx);
                 let combined = mask_w * user_w * cos_w;
                 if combined.is_finite() && combined > 0.0 {
                     cell_indices.push(cell);
@@ -183,6 +318,214 @@ impl ReductionPlan {
             cell_indices,
             weights: plan_weights,
         })
+    }
+
+    /// Builds a [`ReductionPlan`] directly from a 1D/2D/N-D dense `i32` region mask array,
+    /// mapping `region_numbers` (ignoring `fill_value`) and optionally weighting by `cos(lat)`
+    /// and/or user cell/latitude weights.
+    pub fn from_dense_mask_i32(
+        mask: &[i32],
+        spatial_shape: &[usize],
+        region_numbers: &[i32],
+        fill_value: i32,
+        lat: Option<&[f64]>,
+        weights: Option<&[f64]>,
+        cos_lat: bool,
+    ) -> Result<Self, CoreError> {
+        let (n_cells, w_mode, l_mode) =
+            resolve_mask_weights_and_lat(spatial_shape, lat, weights, cos_lat)?;
+        if mask.len() != n_cells {
+            return Err(CoreError::InvalidGrid(format!(
+                "mask length ({}) does not match spatial_shape product ({})",
+                mask.len(),
+                n_cells
+            )));
+        }
+        let n_regions = region_numbers.len();
+        if n_regions == 0 || n_cells == 0 {
+            return Ok(Self::empty(n_regions, n_cells));
+        }
+
+        let lookup = RegionNumberLookup::build(region_numbers)?;
+        let mut counts = vec![0usize; n_regions];
+        for (c_idx, &val) in mask.iter().enumerate() {
+            if val == fill_value {
+                continue;
+            }
+            let Some(r_idx) = lookup.get(val) else {
+                continue;
+            };
+            let user_w = w_mode.get(c_idx);
+            if !user_w.is_finite() || user_w <= 0.0 {
+                continue;
+            }
+            let combined = user_w * l_mode.cos_weight(c_idx);
+            if combined.is_finite() && combined > 0.0 {
+                counts[r_idx] += 1;
+            }
+        }
+
+        let mut indptr = Vec::with_capacity(n_regions + 1);
+        let mut total_nnz = 0usize;
+        indptr.push(0);
+        for &c in &counts {
+            total_nnz += c;
+            indptr.push(total_nnz);
+        }
+
+        let mut cell_indices = vec![0u32; total_nnz];
+        let mut plan_weights = vec![0.0f64; total_nnz];
+        let mut write_pos = indptr[..n_regions].to_vec();
+
+        for (c_idx, &val) in mask.iter().enumerate() {
+            if val == fill_value {
+                continue;
+            }
+            let Some(r_idx) = lookup.get(val) else {
+                continue;
+            };
+            let user_w = w_mode.get(c_idx);
+            if !user_w.is_finite() || user_w <= 0.0 {
+                continue;
+            }
+            let combined = user_w * l_mode.cos_weight(c_idx);
+            if combined.is_finite() && combined > 0.0 {
+                let pos = write_pos[r_idx];
+                cell_indices[pos] = c_idx as u32;
+                plan_weights[pos] = combined;
+                write_pos[r_idx] = pos + 1;
+            }
+        }
+
+        Ok(Self {
+            n_regions,
+            n_cells,
+            indptr,
+            cell_indices,
+            weights: plan_weights,
+        })
+    }
+
+    fn from_dense_mask_3d_generic<T, F>(
+        mask: &[T],
+        n_regions: usize,
+        spatial_shape: &[usize],
+        lat: Option<&[f64]>,
+        weights: Option<&[f64]>,
+        cos_lat: bool,
+        mask_weight: F,
+    ) -> Result<Self, CoreError>
+    where
+        T: Copy + Sync,
+        F: Fn(T) -> f64 + Sync,
+    {
+        let (n_cells, w_mode, l_mode) =
+            resolve_mask_weights_and_lat(spatial_shape, lat, weights, cos_lat)?;
+        let expected_len = n_regions
+            .checked_mul(n_cells)
+            .ok_or_else(|| CoreError::InvalidGrid("3D mask size overflow".to_string()))?;
+        if mask.len() != expected_len {
+            return Err(CoreError::InvalidGrid(format!(
+                "mask length ({}) does not match n_regions * n_cells ({})",
+                mask.len(),
+                expected_len
+            )));
+        }
+        if n_regions == 0 || n_cells == 0 {
+            return Ok(Self::empty(n_regions, n_cells));
+        }
+
+        let eval_plane = |plane: &[T]| -> (Vec<u32>, Vec<f64>) {
+            let mut cells = Vec::new();
+            let mut ws = Vec::new();
+            for (c_idx, &raw) in plane.iter().enumerate() {
+                let mw = mask_weight(raw);
+                if !mw.is_finite() || mw <= 0.0 {
+                    continue;
+                }
+                let user_w = w_mode.get(c_idx);
+                if !user_w.is_finite() || user_w <= 0.0 {
+                    continue;
+                }
+                let combined = mw * user_w * l_mode.cos_weight(c_idx);
+                if combined.is_finite() && combined > 0.0 {
+                    cells.push(c_idx as u32);
+                    ws.push(combined);
+                }
+            }
+            (cells, ws)
+        };
+
+        let per_region: Vec<(Vec<u32>, Vec<f64>)> = if n_regions >= 4 && expected_len >= 16_384 {
+            mask.par_chunks_exact(n_cells).map(eval_plane).collect()
+        } else {
+            mask.chunks_exact(n_cells).map(eval_plane).collect()
+        };
+
+        let mut indptr = Vec::with_capacity(n_regions + 1);
+        let mut total_nnz = 0usize;
+        indptr.push(0);
+        for (cells, _) in &per_region {
+            total_nnz += cells.len();
+            indptr.push(total_nnz);
+        }
+
+        let mut cell_indices = Vec::with_capacity(total_nnz);
+        let mut plan_weights = Vec::with_capacity(total_nnz);
+        for (cells, ws) in per_region {
+            cell_indices.extend_from_slice(&cells);
+            plan_weights.extend_from_slice(&ws);
+        }
+
+        Ok(Self {
+            n_regions,
+            n_cells,
+            indptr,
+            cell_indices,
+            weights: plan_weights,
+        })
+    }
+
+    /// Builds a [`ReductionPlan`] from a 3D `(n_regions, ...)` dense boolean (`0`/`!=0` `u8`) mask,
+    /// optionally weighted by `cos(lat)` and/or user cell/latitude weights.
+    pub fn from_dense_mask_3d_bool(
+        mask: &[u8],
+        n_regions: usize,
+        spatial_shape: &[usize],
+        lat: Option<&[f64]>,
+        weights: Option<&[f64]>,
+        cos_lat: bool,
+    ) -> Result<Self, CoreError> {
+        Self::from_dense_mask_3d_generic(
+            mask,
+            n_regions,
+            spatial_shape,
+            lat,
+            weights,
+            cos_lat,
+            |v| if v != 0 { 1.0 } else { 0.0 },
+        )
+    }
+
+    /// Builds a [`ReductionPlan`] from a 3D `(n_regions, ...)` dense `f64` fractional mask,
+    /// optionally weighted by `cos(lat)` and/or user cell/latitude weights.
+    pub fn from_dense_mask_3d_f64(
+        mask: &[f64],
+        n_regions: usize,
+        spatial_shape: &[usize],
+        lat: Option<&[f64]>,
+        weights: Option<&[f64]>,
+        cos_lat: bool,
+    ) -> Result<Self, CoreError> {
+        Self::from_dense_mask_3d_generic(
+            mask,
+            n_regions,
+            spatial_shape,
+            lat,
+            weights,
+            cos_lat,
+            |v| v,
+        )
     }
 
     /// Builds a sparse reduction plan over a 1D rectilinear `(lon, lat)` grid.

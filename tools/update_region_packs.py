@@ -89,18 +89,204 @@ TIER2_SOURCES = {
         "url": "https://naturalearth.s3.amazonaws.com/5.1.2/10m_cultural/ne_10m_admin_0_countries.zip",
         "fname": "ne_5.1.2_10m_admin_0_countries.zip",
         "sha256": None,
+        "format": "shapefile",
     },
     "ne_512_land_10": {
         "url": "https://naturalearth.s3.amazonaws.com/5.1.2/10m_physical/ne_10m_land.zip",
         "fname": "ne_5.1.2_10m_land.zip",
         "sha256": None,
+        "format": "shapefile",
     },
     "ne_512_us_states_10": {
         "url": "https://naturalearth.s3.amazonaws.com/5.1.2/10m_cultural/ne_10m_admin_1_states_provinces_lakes.zip",
         "fname": "ne_5.1.2_10m_admin_1_states_provinces_lakes.zip",
         "sha256": None,
+        "format": "shapefile",
+    },
+    "ne_512_admin_1_states_provinces_50": {
+        "url": "https://naturalearth.s3.amazonaws.com/5.1.2/50m_cultural/ne_50m_admin_1_states_provinces.zip",
+        "fname": "ne_5.1.2_50m_admin_1_states_provinces.zip",
+        "sha256": None,
+        "format": "shapefile",
+    },
+    "ne_512_admin_1_states_provinces_10": {
+        "url": "https://naturalearth.s3.amazonaws.com/5.1.2/10m_cultural/ne_10m_admin_1_states_provinces.zip",
+        "fname": "ne_5.1.2_10m_admin_1_states_provinces.zip",
+        "sha256": None,
+        "format": "shapefile",
+    },
+    "eurostat_nuts_2021_10m": {
+        "url": "https://gisco-services.ec.europa.eu/distribution/v2/nuts/geojson/NUTS_RG_10M_2021_4326.geojson",
+        "fname": "NUTS_RG_10M_2021_4326.geojson",
+        "sha256": None,
+        "format": "geojson",
+    },
+    "eurostat_nuts_2021_20m": {
+        "url": "https://gisco-services.ec.europa.eu/distribution/v2/nuts/geojson/NUTS_RG_20M_2021_4326.geojson",
+        "fname": "NUTS_RG_20M_2021_4326.geojson",
+        "sha256": None,
+        "format": "geojson",
+    },
+    "eurostat_nuts_2021_10m_levl_0": {
+        "url": "https://gisco-services.ec.europa.eu/distribution/v2/nuts/geojson/NUTS_RG_10M_2021_4326_LEVL_0.geojson",
+        "fname": "NUTS_RG_10M_2021_4326_LEVL_0.geojson",
+        "sha256": None,
+        "format": "geojson",
+    },
+    "eurostat_nuts_2021_10m_levl_1": {
+        "url": "https://gisco-services.ec.europa.eu/distribution/v2/nuts/geojson/NUTS_RG_10M_2021_4326_LEVL_1.geojson",
+        "fname": "NUTS_RG_10M_2021_4326_LEVL_1.geojson",
+        "sha256": None,
+        "format": "geojson",
+    },
+    "eurostat_nuts_2021_10m_levl_2": {
+        "url": "https://gisco-services.ec.europa.eu/distribution/v2/nuts/geojson/NUTS_RG_10M_2021_4326_LEVL_2.geojson",
+        "fname": "NUTS_RG_10M_2021_4326_LEVL_2.geojson",
+        "sha256": None,
+        "format": "geojson",
+    },
+    "eurostat_nuts_2021_10m_levl_3": {
+        "url": "https://gisco-services.ec.europa.eu/distribution/v2/nuts/geojson/NUTS_RG_10M_2021_4326_LEVL_3.geojson",
+        "fname": "NUTS_RG_10M_2021_4326_LEVL_3.geojson",
+        "sha256": None,
+        "format": "geojson",
     },
 }
+
+TIER2_PRESETS: dict[str, tuple[str, str, str, dict]] = {
+    "countries_10": (
+        "ne_512_countries_10",
+        "natural_earth_v5_1_2.countries_10",
+        "5.1.2",
+        {
+            "name_field": "NAME",
+            "abbrev_field": "POSTAL",
+            "iso_a3_field": "ISO_A3",
+            "iso_a3_fallback_field": "ISO_A3_EH",
+        },
+    ),
+    "land_10": (
+        "ne_512_land_10",
+        "natural_earth_v5_1_2.land_10",
+        "5.1.2",
+        {
+            "combine_all": True,
+            "combine_number": 0,
+            "combine_name": "land",
+            "combine_abbrev": "lnd",
+        },
+    ),
+    "us_states_10": (
+        "ne_512_us_states_10",
+        "natural_earth_v5_1_2.us_states_10",
+        "5.1.2",
+        {
+            "name_field": "name",
+            "abbrev_field": "postal",
+            "field_filter": ["admin", "United States of America"],
+            "bbox_filter": [-180.0, 18.0, -45.0, 72.0],
+            "reset_index_numbers": True,
+        },
+    ),
+    "admin_1_states_provinces_50": (
+        "ne_512_admin_1_states_provinces_50",
+        "natural_earth_v5_1_2.admin_1_states_provinces_50",
+        "5.1.2",
+        {
+            "name_field": "name",
+            "abbrev_field": "iso_3166_2",
+            "iso_a3_field": "adm0_a3",
+            "reset_index_numbers": True,
+        },
+    ),
+    "admin_1_states_provinces_10": (
+        "ne_512_admin_1_states_provinces_10",
+        "natural_earth_v5_1_2.admin_1_states_provinces_10",
+        "5.1.2",
+        {
+            "name_field": "name",
+            "abbrev_field": "iso_3166_2",
+            "iso_a3_field": "adm0_a3",
+            "reset_index_numbers": True,
+        },
+    ),
+    "nuts_2021_10m": (
+        "eurostat_nuts_2021_10m",
+        "eurostat.nuts_2021_10m",
+        "NUTS-2021",
+        {
+            "name_field": "NAME_LATN",
+            "abbrev_field": "NUTS_ID",
+            "iso_a3_field": "ISO3_CODE",
+            "reset_index_numbers": True,
+        },
+    ),
+    "nuts_2021_20m": (
+        "eurostat_nuts_2021_20m",
+        "eurostat.nuts_2021_20m",
+        "NUTS-2021",
+        {
+            "name_field": "NAME_LATN",
+            "abbrev_field": "NUTS_ID",
+            "iso_a3_field": "ISO3_CODE",
+            "reset_index_numbers": True,
+        },
+    ),
+    "nuts_2021_10m_levl_0": (
+        "eurostat_nuts_2021_10m_levl_0",
+        "eurostat.nuts_2021_10m_levl_0",
+        "NUTS-2021",
+        {
+            "name_field": "NAME_LATN",
+            "abbrev_field": "NUTS_ID",
+            "iso_a3_field": "ISO3_CODE",
+            "reset_index_numbers": True,
+        },
+    ),
+    "nuts_2021_10m_levl_1": (
+        "eurostat_nuts_2021_10m_levl_1",
+        "eurostat.nuts_2021_10m_levl_1",
+        "NUTS-2021",
+        {
+            "name_field": "NAME_LATN",
+            "abbrev_field": "NUTS_ID",
+            "iso_a3_field": "ISO3_CODE",
+            "reset_index_numbers": True,
+        },
+    ),
+    "nuts_2021_10m_levl_2": (
+        "eurostat_nuts_2021_10m_levl_2",
+        "eurostat.nuts_2021_10m_levl_2",
+        "NUTS-2021",
+        {
+            "name_field": "NAME_LATN",
+            "abbrev_field": "NUTS_ID",
+            "iso_a3_field": "ISO3_CODE",
+            "reset_index_numbers": True,
+        },
+    ),
+    "nuts_2021_10m_levl_3": (
+        "eurostat_nuts_2021_10m_levl_3",
+        "eurostat.nuts_2021_10m_levl_3",
+        "NUTS-2021",
+        {
+            "name_field": "NAME_LATN",
+            "abbrev_field": "NUTS_ID",
+            "iso_a3_field": "ISO3_CODE",
+            "reset_index_numbers": True,
+        },
+    ),
+}
+
+CONTINENTS_SPEC = [
+    ("Africa", "AF", "Africa"),
+    ("Antarctica", "AN", "Antarctica"),
+    ("Asia", "AS", "Asia"),
+    ("Europe", "EU", "Europe"),
+    ("North America", "NA", "North America"),
+    ("Oceania", "OC", "Oceania"),
+    ("South America", "SA", "South America"),
+]
 
 
 def clean_proxy_env() -> dict[str, str]:
@@ -190,8 +376,57 @@ def parse_inspect_output(stdout: str) -> tuple[dict[str, str], dict[str, dict[st
     return summary, datasets
 
 
+def build_continents_entry(countries_110_shp: pathlib.Path, workdir: pathlib.Path) -> dict:
+    """Build dissolved 7-continent GeoJSON from Natural Earth 110m countries when shapely/geopandas
+    are available, or fall back to pure-Rust group_by_field compilation."""
+    try:
+        import geopandas as gpd
+        import shapely
+
+        gdf = gpd.read_file(countries_110_shp)
+        features = []
+        for idx, (cont_val, abbrev, name) in enumerate(CONTINENTS_SPEC):
+            sub = gdf[gdf["CONTINENT"] == cont_val]
+            geom = shapely.unary_union(sub.geometry)
+            features.append(
+                {
+                    "type": "Feature",
+                    "properties": {"number": idx, "abbrev": abbrev, "name": name},
+                    "geometry": json.loads(shapely.to_geojson(geom)),
+                }
+            )
+        gj_path = workdir / "continents_110.geojson"
+        gj_path.write_text(
+            json.dumps({"type": "FeatureCollection", "features": features}),
+            encoding="utf-8",
+        )
+        return {
+            "kind": "geojson",
+            "path": str(gj_path),
+            "dataset_id": "continents",
+            "upstream_version": "5.1.2",
+            "number_field": "number",
+            "name_field": "name",
+            "abbrev_field": "abbrev",
+            "snap_90s_rows": [1],
+            "snap_90s_atol": 0.0011,
+        }
+    except ImportError:
+        return {
+            "kind": "shapefile",
+            "path": str(countries_110_shp),
+            "dataset_id": "continents",
+            "upstream_version": "5.1.2",
+            "group_by_field": "CONTINENT",
+            "group_by_entries": [list(item) for item in CONTINENTS_SPEC],
+            "snap_90s_rows": [159],
+            "snap_90s_atol": 0.0011,
+        }
+
+
 def build_tier1_manifest(
     shp_paths: dict[str, pathlib.Path],
+    workdir: pathlib.Path,
     zstd_level: int,
     max_bytes: int,
     include_v500: bool,
@@ -201,6 +436,9 @@ def build_tier1_manifest(
         {"kind": "giorgi"},
         {"kind": "srex"},
         {"kind": "prudence"},
+        {"kind": "climate_indices"},
+        build_continents_entry(shp_paths["ne_512_countries_110"], workdir),
+        {"kind": "htap"},
         {
             "kind": "shapefile",
             "path": str(shp_paths["ar6_v4"]),
@@ -363,7 +601,17 @@ def main() -> int:
     parser.add_argument("--no-v500", action="store_true", help="Exclude natural_earth_v5_0_0.countries_110")
     parser.add_argument("--source-dir", type=pathlib.Path, default=None, help="Reuse/cache upstream zip dir")
     parser.add_argument("--defc-bin", type=str, default=None, help="Prebuilt regionmaskx-defc binary")
-    parser.add_argument("--tier2-dir", type=pathlib.Path, default=None, help="Optional dir for 10m Tier 2 packs")
+    parser.add_argument("--tier2-dir", type=pathlib.Path, default=None, help="Optional dir for Tier 2 packs")
+    parser.add_argument(
+        "--tier2-presets",
+        type=str,
+        default="countries_10,land_10,us_states_10",
+        help=(
+            "Comma-separated Tier 2 preset names (or 'all') when --tier2-dir is set. "
+            f"Available: {', '.join(TIER2_PRESETS)}"
+        ),
+    )
+    parser.add_argument("--skip-tier1", action="store_true", help="Only build Tier 2 packs")
     parser.add_argument("--dry-run", action="store_true", help="Compile and diff without overwriting --out")
     args = parser.parse_args()
 
@@ -378,82 +626,89 @@ def main() -> int:
         zip_dir.mkdir(parents=True, exist_ok=True)
         ext_dir = workdir / "extracted"
 
-        keys_to_fetch = [k for k in UPSTREAM_SOURCES if not (args.no_v500 and k == "ne_500_countries_110")]
-        shp_paths: dict[str, pathlib.Path] = {}
+        if not args.skip_tier1:
+            keys_to_fetch = [k for k in UPSTREAM_SOURCES if not (args.no_v500 and k == "ne_500_countries_110")]
+            shp_paths: dict[str, pathlib.Path] = {}
 
-        for key in keys_to_fetch:
-            spec = UPSTREAM_SOURCES[key]
-            zpath = zip_dir / spec["fname"]
-            print(f"Syncing {key} -> {spec['fname']}...")
-            download_direct(spec["url"], zpath, spec["sha256"])
-            shp_paths[key] = extract_zip_find_shp(zpath, ext_dir / key)
+            for key in keys_to_fetch:
+                spec = UPSTREAM_SOURCES[key]
+                zpath = zip_dir / spec["fname"]
+                print(f"Syncing {key} -> {spec['fname']}...")
+                download_direct(spec["url"], zpath, spec["sha256"])
+                shp_paths[key] = extract_zip_find_shp(zpath, ext_dir / key)
 
-        manifest = build_tier1_manifest(
-            shp_paths=shp_paths,
-            zstd_level=args.zstd_level,
-            max_bytes=args.max_bytes,
-            include_v500=not args.no_v500,
-            format_version=args.format_version,
-        )
-        manifest_path = workdir / "tier1_manifest.json"
-        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+            manifest = build_tier1_manifest(
+                shp_paths=shp_paths,
+                workdir=workdir,
+                zstd_level=args.zstd_level,
+                max_bytes=args.max_bytes,
+                include_v500=not args.no_v500,
+                format_version=args.format_version,
+            )
+            manifest_path = workdir / "tier1_manifest.json"
+            manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
-        staged_out = workdir / "builtin-regions.rmx.zst"
-        compile_res = run_defc(
-            [
-                "--compile-manifest",
-                str(manifest_path),
-                "--out",
-                str(staged_out),
-                "--format-version",
-                str(args.format_version),
-            ],
-            args.defc_bin,
-            env,
-        )
-        print(compile_res.stdout.strip())
+            staged_out = workdir / "builtin-regions.rmx.zst"
+            compile_res = run_defc(
+                [
+                    "--compile-manifest",
+                    str(manifest_path),
+                    "--out",
+                    str(staged_out),
+                    "--format-version",
+                    str(args.format_version),
+                ],
+                args.defc_bin,
+                env,
+            )
+            print(compile_res.stdout.strip())
 
-        old_summary: dict[str, str] = {}
-        old_datasets: dict[str, dict[str, str]] = {}
-        if args.out.exists():
-            old_insp = run_defc(["--inspect", str(args.out)], args.defc_bin, env)
-            old_summary, old_datasets = parse_inspect_output(old_insp.stdout)
+            old_summary: dict[str, str] = {}
+            old_datasets: dict[str, dict[str, str]] = {}
+            if args.out.exists():
+                old_insp = run_defc(["--inspect", str(args.out)], args.defc_bin, env)
+                old_summary, old_datasets = parse_inspect_output(old_insp.stdout)
 
-        new_insp = run_defc(["--inspect", str(staged_out)], args.defc_bin, env)
-        new_summary, new_datasets = parse_inspect_output(new_insp.stdout)
-        run_defc(["--verify", str(staged_out)], args.defc_bin, env)
+            new_insp = run_defc(["--inspect", str(staged_out)], args.defc_bin, env)
+            new_summary, new_datasets = parse_inspect_output(new_insp.stdout)
+            run_defc(["--verify", str(staged_out)], args.defc_bin, env)
 
-        report_diff(old_summary, old_datasets, new_summary, new_datasets)
+            report_diff(old_summary, old_datasets, new_summary, new_datasets)
 
-        if not args.dry_run:
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            tmp_dst = args.out.with_name(f".{args.out.name}.tmp.{os.getpid()}")
-            shutil.copyfile(staged_out, tmp_dst)
-            os.replace(tmp_dst, args.out)
-            print(f"\nAtomically updated {args.out} ({args.out.stat().st_size:,} bytes)")
+            if not args.dry_run:
+                args.out.parent.mkdir(parents=True, exist_ok=True)
+                tmp_dst = args.out.with_name(f".{args.out.name}.tmp.{os.getpid()}")
+                shutil.copyfile(staged_out, tmp_dst)
+                os.replace(tmp_dst, args.out)
+                print(f"\nAtomically updated {args.out} ({args.out.stat().st_size:,} bytes)")
 
         if args.tier2_dir is not None:
             args.tier2_dir.mkdir(parents=True, exist_ok=True)
-            tier2_specs = [
-                ("ne_512_countries_10", "natural_earth_v5_1_2.countries_10", {"name_field": "NAME", "abbrev_field": "POSTAL", "iso_a3_field": "ISO_A3", "iso_a3_fallback_field": "ISO_A3_EH"}),
-                ("ne_512_land_10", "natural_earth_v5_1_2.land_10", {"combine_all": True, "combine_number": 0, "combine_name": "land", "combine_abbrev": "lnd"}),
-                ("ne_512_us_states_10", "natural_earth_v5_1_2.us_states_10", {"name_field": "name", "abbrev_field": "postal", "field_filter": ["admin", "United States of America"], "bbox_filter": [-180.0, 18.0, -45.0, 72.0], "reset_index_numbers": True}),
-            ]
-            for key, ds_id, extra in tier2_specs:
+            if args.tier2_presets.strip().lower() == "all":
+                selected_presets = list(TIER2_PRESETS.keys())
+            else:
+                selected_presets = [p.strip() for p in args.tier2_presets.split(",") if p.strip()]
+                unknown = [p for p in selected_presets if p not in TIER2_PRESETS]
+                if unknown:
+                    raise SystemExit(f"Unknown Tier 2 preset(s): {unknown}. Valid: {list(TIER2_PRESETS)}")
+
+            for preset_name in selected_presets:
+                key, ds_id, upstream_ver, extra = TIER2_PRESETS[preset_name]
                 spec = TIER2_SOURCES[key]
-                zpath = zip_dir / spec["fname"]
-                print(f"Syncing Tier 2 {key}...")
-                download_direct(spec["url"], zpath, spec["sha256"])
-                shp = extract_zip_find_shp(zpath, ext_dir / key)
+                src_path = zip_dir / spec["fname"]
+                print(f"Syncing Tier 2 {preset_name} ({key})...")
+                download_direct(spec["url"], src_path, spec["sha256"])
+                fmt = spec.get("format", "shapefile")
+                input_path = extract_zip_find_shp(src_path, ext_dir / key) if fmt == "shapefile" else src_path
                 t2_manifest = {
                     "zstd_level": args.zstd_level,
                     "format_version": args.format_version,
                     "datasets": [
                         {
-                            "kind": "shapefile",
-                            "path": str(shp),
+                            "kind": fmt,
+                            "path": str(input_path),
                             "dataset_id": ds_id,
-                            "upstream_version": "5.1.2",
+                            "upstream_version": upstream_ver,
                             **extra,
                         }
                     ],

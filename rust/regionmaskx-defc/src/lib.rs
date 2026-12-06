@@ -10,8 +10,8 @@ pub use format::{
     FORMAT_VERSION_V2, MAGIC, PART_FLAG_ANTIMERIDIAN, PART_FLAG_POLE_NORTH, PART_FLAG_POLE_SOUTH,
 };
 pub use ingest::{
-    bundle_digest_map, compile_dataset, compile_empty_dataset, compile_geojson_file,
-    compile_geojson_str, compile_giorgi, compile_prudence, compile_shapefile, compile_srex,
-    compile_wkb_records, parse_geojson_str, parse_wkb_parts, IngestOptions, RawPolygonPart,
-    RawRegion, RawRing, WkbRegionInput,
+    bundle_digest_map, compile_climate_indices, compile_dataset, compile_empty_dataset,
+    compile_geojson_file, compile_geojson_str, compile_giorgi, compile_htap, compile_prudence,
+    compile_shapefile, compile_srex, compile_wkb_records, parse_geojson_str, parse_wkb_parts,
+    IngestOptions, RawPolygonPart, RawRegion, RawRing, WkbRegionInput,
 };

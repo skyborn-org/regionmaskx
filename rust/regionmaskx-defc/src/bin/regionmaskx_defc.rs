@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 use regionmaskx_defc::{
-    compile_geojson_file, compile_giorgi, compile_prudence, compile_shapefile, compile_srex,
-    DatasetHeader, EncodedDataset, EncodedRegistryBundle, EncodedRegistryToc, IngestOptions,
-    DEFAULT_QUANT_SCALE, FORMAT_VERSION_V2, MAGIC,
+    compile_climate_indices, compile_geojson_file, compile_giorgi, compile_htap, compile_prudence,
+    compile_shapefile, compile_srex, DatasetHeader, EncodedDataset, EncodedRegistryBundle,
+    EncodedRegistryToc, IngestOptions, DEFAULT_QUANT_SCALE, FORMAT_VERSION_V2, MAGIC,
 };
 use serde::Deserialize;
 
@@ -37,6 +37,8 @@ enum ManifestDatasetEntry {
     Giorgi,
     Srex,
     Prudence,
+    ClimateIndices,
+    Htap,
     Shapefile(FileDatasetSpec),
     Geojson(FileDatasetSpec),
 }
@@ -85,6 +87,10 @@ struct FileDatasetSpec {
     snap_90s_atol: Option<f64>,
     #[serde(default)]
     snap_180e_atol: Option<f64>,
+    #[serde(default)]
+    group_by_field: Option<String>,
+    #[serde(default)]
+    group_by_entries: Vec<[String; 3]>,
 }
 
 fn default_version() -> String {
@@ -134,6 +140,12 @@ impl FileDatasetSpec {
             merge_row_pairs: self.merge_row_pairs.iter().map(|&[a, b]| (a, b)).collect(),
             snap_90s: None,
             snap_180e_atol: self.snap_180e_atol,
+            group_by_field: self.group_by_field.clone(),
+            group_by_entries: self
+                .group_by_entries
+                .iter()
+                .map(|[k, a, n]| (k.clone(), a.clone(), n.clone()))
+                .collect(),
         };
         if !self.snap_90s_rows.is_empty() {
             opts.snap_90s = Some((
@@ -291,6 +303,11 @@ fn cmd_compile_manifest(
             }
             ManifestDatasetEntry::Prudence => {
                 compile_prudence(DEFAULT_QUANT_SCALE).expect("failed to compile prudence")
+            }
+            ManifestDatasetEntry::ClimateIndices => compile_climate_indices(DEFAULT_QUANT_SCALE)
+                .expect("failed to compile climate_indices"),
+            ManifestDatasetEntry::Htap => {
+                compile_htap(DEFAULT_QUANT_SCALE).expect("failed to compile htap")
             }
             ManifestDatasetEntry::Shapefile(spec) => {
                 let opts = spec.to_ingest_options();

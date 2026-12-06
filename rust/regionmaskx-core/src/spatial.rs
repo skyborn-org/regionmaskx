@@ -130,6 +130,13 @@ impl RegionSpatialIndex {
         let mut polar_parts = Vec::new();
         let mut global_bbox: Option<BBox> = None;
 
+        let arena_is_projected = arena.parts.iter().any(|p| {
+            p.bbox.min_lon < -360.001
+                || p.bbox.max_lon > 360.001
+                || p.bbox.min_lat < -90.001
+                || p.bbox.max_lat > 90.001
+        });
+
         for (part_idx, part) in arena.parts.iter().enumerate() {
             let p_ring_start = rings.len() as u32;
             let p_edge_start = edges.len() as u32;
@@ -137,10 +144,13 @@ impl RegionSpatialIndex {
             let r_start = part.ring_start as usize;
             let r_end = (r_start + part.ring_count as usize).min(arena.rings.len());
 
-            // Determine effective pole mode (respect explicit PoleMode; also detect open polar loops
-            // and explicitly closed 360° polar caps touching ±90°).
-            let mut effective_pole = part.pole_mode;
-            if effective_pole == PoleMode::None {
+            // Determine effective pole mode (skip geographic pole/antimeridian unwrapping for projected CRSs).
+            let mut effective_pole = if arena_is_projected {
+                PoleMode::None
+            } else {
+                part.pole_mode
+            };
+            if !arena_is_projected && effective_pole == PoleMode::None {
                 for r_idx in r_start..r_end {
                     let r_meta = arena.rings[r_idx];
                     if !r_meta.is_hole {
@@ -156,7 +166,11 @@ impl RegionSpatialIndex {
             }
 
             let mut part_bbox: Option<BBox> = None;
-            let mut any_antimeridian = part.crosses_antimeridian;
+            let mut any_antimeridian = if arena_is_projected {
+                false
+            } else {
+                part.crosses_antimeridian
+            };
             let mut ext_ring_count = 0usize;
             let mut hole_count = 0usize;
 
@@ -191,12 +205,15 @@ impl RegionSpatialIndex {
                 let xs_slice = &raw_xs[..n_unique];
                 let ys_slice = &raw_ys[..n_unique];
 
-                if !any_antimeridian && ring_crosses_antimeridian(xs_slice) {
+                if !arena_is_projected && !any_antimeridian && ring_crosses_antimeridian(xs_slice) {
                     any_antimeridian = true;
                 }
 
-                let unwrapped_xs =
-                    unwrap_ring_lons_with_pole(xs_slice, ring_pole != PoleMode::None);
+                let unwrapped_xs = if arena_is_projected {
+                    xs_slice.to_vec()
+                } else {
+                    unwrap_ring_lons_with_pole(xs_slice, ring_pole != PoleMode::None)
+                };
                 let ring_edge_start = edges.len() as u32;
                 let clip_v_start = clip_lons.len() as u32;
 

@@ -1,0 +1,130 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 512 512" role="img" aria-label="regionmaskx geometric globe and scanline clipping emblem">
+  <defs>
+    <!-- Oceanic teal -> deep cobalt squircle backdrop aligned with skyborn-org -->
+    <linearGradient id="rmx-bg" x1="20" y1="16" x2="492" y2="496" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#0D9488"/>
+      <stop offset="0.48" stop-color="#0D4F8B"/>
+      <stop offset="1" stop-color="#061936"/>
+    </linearGradient>
+
+    <!-- Radial atmospheric & ocean core glow -->
+    <radialGradient id="rmx-glow" cx="48%" cy="44%" r="54%">
+      <stop offset="0" stop-color="#2DD4BF" stop-opacity="0.34"/>
+      <stop offset="0.55" stop-color="#38BDF8" stop-opacity="0.12"/>
+      <stop offset="1" stop-color="#061936" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Upper-left specular sheen -->
+    <linearGradient id="rmx-sheen" x1="0" y1="0" x2="380" y2="320" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="0.45" stop-color="#FFFFFF" stop-opacity="0.04"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Inner glass rim stroke -->
+    <linearGradient id="rmx-rim" x1="0" y1="0" x2="0" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.44"/>
+      <stop offset="0.5" stop-color="#99F6E4" stop-opacity="0.16"/>
+      <stop offset="1" stop-color="#020B1A" stop-opacity="0.50"/>
+    </linearGradient>
+
+    <!-- Clipped continental polygon fill -->
+    <linearGradient id="rmx-poly" x1="150" y1="145" x2="365" y2="355" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#99F6E4"/>
+      <stop offset="0.5" stop-color="#2DD4BF"/>
+      <stop offset="1" stop-color="#0D9488"/>
+    </linearGradient>
+
+    <!-- Active latitude scanline beam -->
+    <linearGradient id="rmx-scan" x1="88" y1="256" x2="424" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#38BDF8" stop-opacity="0.15"/>
+      <stop offset="0.22" stop-color="#7DD3FC" stop-opacity="0.95"/>
+      <stop offset="0.5" stop-color="#FFFFFF" stop-opacity="1"/>
+      <stop offset="0.78" stop-color="#5EEAD4" stop-opacity="0.95"/>
+      <stop offset="1" stop-color="#2DD4BF" stop-opacity="0.15"/>
+    </linearGradient>
+
+    <filter id="rmx-shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#020E24" flood-opacity="0.42"/>
+    </filter>
+
+    <clipPath id="rmx-squircle-clip">
+      <rect x="0" y="0" width="512" height="512" rx="112"/>
+    </clipPath>
+
+    <clipPath id="rmx-globe-clip">
+      <circle cx="256" cy="256" r="154"/>
+    </clipPath>
+  </defs>
+
+  <title>regionmaskx</title>
+
+  <g clip-path="url(#rmx-squircle-clip)">
+    <!-- Squircle backdrop -->
+    <rect x="0" y="0" width="512" height="512" rx="112" fill="url(#rmx-bg)"/>
+    <rect x="0" y="0" width="512" height="512" rx="112" fill="url(#rmx-glow)"/>
+    <path d="M0 0 L512 0 L512 224 C385 186 196 248 0 304 Z" fill="url(#rmx-sheen)"/>
+
+    <!-- Subtle outer orbital ring -->
+    <circle cx="256" cy="256" r="190" fill="none" stroke="#99F6E4" stroke-opacity="0.18" stroke-width="2.5" stroke-dasharray="220 90 220 90" transform="rotate(-15 256 256)"/>
+
+    <!-- Cardinal coordinate ticks -->
+    <g stroke="#7DD3FC" stroke-opacity="0.50" stroke-width="4" stroke-linecap="round">
+      <line x1="256" y1="36" x2="256" y2="56"/>
+      <line x1="256" y1="456" x2="256" y2="476"/>
+      <line x1="36" y1="256" x2="56" y2="256"/>
+      <line x1="456" y1="256" x2="476" y2="256"/>
+    </g>
+
+    <!-- Globe surface & graticule clipped inside r=154 sphere -->
+    <circle cx="256" cy="256" r="154" fill="#061D3D" fill-opacity="0.62" stroke="#BAE6FD" stroke-opacity="0.48" stroke-width="3.5"/>
+
+    <g clip-path="url(#rmx-globe-clip)">
+      <!-- Elliptic meridians -->
+      <ellipse cx="256" cy="256" rx="102" ry="154" fill="none" stroke="#BAE6FD" stroke-opacity="0.22" stroke-width="2.2"/>
+      <ellipse cx="256" cy="256" rx="50" ry="154" fill="none" stroke="#BAE6FD" stroke-opacity="0.22" stroke-width="2.2"/>
+      <line x1="256" y1="102" x2="256" y2="410" stroke="#BAE6FD" stroke-opacity="0.22" stroke-width="2.2"/>
+
+      <!-- Latitude raster scanlines -->
+      <line x1="102" y1="154" x2="410" y2="154" stroke="#BAE6FD" stroke-opacity="0.22" stroke-width="2.2"/>
+      <line x1="102" y1="205" x2="410" y2="205" stroke="#BAE6FD" stroke-opacity="0.24" stroke-width="2.2"/>
+      <line x1="102" y1="307" x2="410" y2="307" stroke="#BAE6FD" stroke-opacity="0.24" stroke-width="2.2"/>
+      <line x1="102" y1="358" x2="410" y2="358" stroke="#BAE6FD" stroke-opacity="0.22" stroke-width="2.2"/>
+
+      <!-- Sutherland-Hodgman analytical clipped region polygon -->
+      <polygon
+        points="178,154 274,142 350,205 332,292 268,358 192,316 154,242"
+        fill="url(#rmx-poly)"
+        fill-opacity="0.82"
+        stroke="#FFFFFF"
+        stroke-width="4"
+        stroke-linejoin="round"
+        filter="url(#rmx-shadow)"
+      />
+
+      <!-- Highlighted fractional cell grid square clipped against polygon edge -->
+      <rect x="205" y="205" width="51" height="51" fill="#FFFFFF" fill-opacity="0.18" stroke="#FFFFFF" stroke-opacity="0.72" stroke-width="2.5"/>
+      <rect x="256" y="205" width="51" height="51" fill="#38BDF8" fill-opacity="0.20" stroke="#BAE6FD" stroke-opacity="0.58" stroke-width="2"/>
+      <rect x="205" y="256" width="51" height="51" fill="#38BDF8" fill-opacity="0.16" stroke="#BAE6FD" stroke-opacity="0.58" stroke-width="2"/>
+
+      <!-- Active horizontal scanline sweep (Active Edge Table) -->
+      <line x1="88" y1="256" x2="424" y2="256" stroke="url(#rmx-scan)" stroke-width="5.5" stroke-linecap="round"/>
+
+      <!-- Scanline polygon edge intersection nodes -->
+      <circle cx="161" cy="256" r="8.5" fill="#061936" stroke="#FFFFFF" stroke-width="3.5"/>
+      <circle cx="339" cy="256" r="8.5" fill="#061936" stroke="#FFFFFF" stroke-width="3.5"/>
+    </g>
+
+    <!-- Crisp globe perimeter ring -->
+    <circle cx="256" cy="256" r="154" fill="none" stroke="#E0F2FE" stroke-opacity="0.55" stroke-width="3"/>
+
+    <!-- Center grid registration reticle -->
+    <circle cx="256" cy="256" r="13" fill="#061936" fill-opacity="0.68"/>
+    <circle cx="256" cy="256" r="8.5" fill="#FFFFFF"/>
+    <circle cx="256" cy="256" r="3.5" fill="#0D9488"/>
+  </g>
+
+  <!-- Crisp inner glass rim border -->
+  <rect x="1.25" y="1.25" width="509.5" height="509.5" rx="110.75" fill="none" stroke="url(#rmx-rim)" stroke-width="2.5"/>
+</svg>

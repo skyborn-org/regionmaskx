@@ -534,6 +534,38 @@ fn c_contiguous_slice_2d<'a, T: numpy::Element>(
     }
 }
 
+fn extract_optional_f64_vec(
+    obj: Option<&Bound<'_, PyAny>>,
+    name: &str,
+) -> PyResult<Option<Vec<f64>>> {
+    let Some(val) = obj else {
+        return Ok(None);
+    };
+    if val.is_none() {
+        return Ok(None);
+    }
+    if let Ok(arr) = val.extract::<PyReadonlyArrayDyn<'_, f64>>() {
+        if let Some(s) = c_contiguous_slice(&arr) {
+            return Ok(Some(s.to_vec()));
+        }
+        return Ok(Some(arr.as_array().iter().copied().collect()));
+    }
+    if let Ok(arr) = val.extract::<PyReadonlyArrayDyn<'_, f32>>() {
+        return Ok(Some(arr.as_array().iter().map(|&x| x as f64).collect()));
+    }
+    Err(PyValueError::new_err(format!(
+        "{name} must be a float32 or float64 NumPy array"
+    )))
+}
+
+fn grid_kind_for_shape(spatial_shape: &[usize]) -> String {
+    match spatial_shape.len() {
+        1 => "unstructured".to_string(),
+        2 => "rectilinear".to_string(),
+        _ => "nd".to_string(),
+    }
+}
+
 /// Reusable pre-compiled sparse reduction plan for repeated regional reductions.
 #[pyclass(name = "ReductionPlan", module = "regionmaskx._regionmaskx_rs", frozen)]
 #[derive(Clone)]
@@ -545,6 +577,153 @@ pub struct PyReductionPlan {
 
 #[pymethods]
 impl PyReductionPlan {
+    #[classmethod]
+    #[pyo3(signature = (mask, spatial_shape, region_numbers, fill_value=-1, lat=None, weights=None, cos_lat=false))]
+    #[allow(clippy::too_many_arguments)]
+    fn from_dense_mask_i32(
+        _cls: &Bound<'_, pyo3::types::PyType>,
+        py: Python<'_>,
+        mask: PyReadonlyArrayDyn<'_, i32>,
+        spatial_shape: Vec<usize>,
+        region_numbers: Vec<i32>,
+        fill_value: i32,
+        lat: Option<&Bound<'_, PyAny>>,
+        weights: Option<&Bound<'_, PyAny>>,
+        cos_lat: bool,
+    ) -> PyResult<Self> {
+        let lat_vec = extract_optional_f64_vec(lat, "lat")?;
+        let w_vec = extract_optional_f64_vec(weights, "weights")?;
+        let mask_owned;
+        let mask_slice = if let Some(s) = c_contiguous_slice(&mask) {
+            s
+        } else {
+            mask_owned = mask.as_array().iter().copied().collect::<Vec<i32>>();
+            mask_owned.as_slice()
+        };
+        let n_cells = mask_slice.len();
+        let shape_c = spatial_shape.clone();
+        let plan = maybe_detach(py, n_cells, move || {
+            ReductionPlan::from_dense_mask_i32(
+                mask_slice,
+                &shape_c,
+                &region_numbers,
+                fill_value,
+                lat_vec.as_deref(),
+                w_vec.as_deref(),
+                cos_lat,
+            )
+        })
+        .map_err(core_err_to_py)?;
+        let grid_kind = grid_kind_for_shape(&spatial_shape);
+        Ok(Self {
+            inner: Arc::new(plan),
+            grid_kind,
+            grid_shape: spatial_shape,
+        })
+    }
+
+    #[classmethod]
+    #[pyo3(signature = (mask, spatial_shape, lat=None, weights=None, cos_lat=false))]
+    #[allow(clippy::too_many_arguments)]
+    fn from_dense_mask_3d_bool(
+        _cls: &Bound<'_, pyo3::types::PyType>,
+        py: Python<'_>,
+        mask: PyReadonlyArrayDyn<'_, bool>,
+        spatial_shape: Vec<usize>,
+        lat: Option<&Bound<'_, PyAny>>,
+        weights: Option<&Bound<'_, PyAny>>,
+        cos_lat: bool,
+    ) -> PyResult<Self> {
+        if mask.ndim() < 2 {
+            return Err(PyValueError::new_err(
+                "3D boolean mask must have at least 2 dimensions (n_regions, ...)",
+            ));
+        }
+        let n_regions = mask.shape()[0];
+        let lat_vec = extract_optional_f64_vec(lat, "lat")?;
+        let w_vec = extract_optional_f64_vec(weights, "weights")?;
+        let mask_owned: Vec<u8>;
+        let mask_slice: &[u8] = if let Some(s) = c_contiguous_slice(&mask) {
+            if std::mem::size_of::<bool>() == 1 {
+                // SAFETY: `bool` has size 1 and values 0 or 1, matching &[u8] layout.
+                unsafe { std::slice::from_raw_parts(s.as_ptr().cast::<u8>(), s.len()) }
+            } else {
+                mask_owned = s.iter().map(|&b| u8::from(b)).collect();
+                mask_owned.as_slice()
+            }
+        } else {
+            mask_owned = mask.as_array().iter().map(|&b| u8::from(b)).collect();
+            mask_owned.as_slice()
+        };
+        let total = mask_slice.len();
+        let shape_c = spatial_shape.clone();
+        let plan = maybe_detach(py, total, move || {
+            ReductionPlan::from_dense_mask_3d_bool(
+                mask_slice,
+                n_regions,
+                &shape_c,
+                lat_vec.as_deref(),
+                w_vec.as_deref(),
+                cos_lat,
+            )
+        })
+        .map_err(core_err_to_py)?;
+        let grid_kind = grid_kind_for_shape(&spatial_shape);
+        Ok(Self {
+            inner: Arc::new(plan),
+            grid_kind,
+            grid_shape: spatial_shape,
+        })
+    }
+
+    #[classmethod]
+    #[pyo3(signature = (mask, spatial_shape, lat=None, weights=None, cos_lat=false))]
+    #[allow(clippy::too_many_arguments)]
+    fn from_dense_mask_3d_f64(
+        _cls: &Bound<'_, pyo3::types::PyType>,
+        py: Python<'_>,
+        mask: PyReadonlyArrayDyn<'_, f64>,
+        spatial_shape: Vec<usize>,
+        lat: Option<&Bound<'_, PyAny>>,
+        weights: Option<&Bound<'_, PyAny>>,
+        cos_lat: bool,
+    ) -> PyResult<Self> {
+        if mask.ndim() < 2 {
+            return Err(PyValueError::new_err(
+                "3D fractional mask must have at least 2 dimensions (n_regions, ...)",
+            ));
+        }
+        let n_regions = mask.shape()[0];
+        let lat_vec = extract_optional_f64_vec(lat, "lat")?;
+        let w_vec = extract_optional_f64_vec(weights, "weights")?;
+        let mask_owned;
+        let mask_slice = if let Some(s) = c_contiguous_slice(&mask) {
+            s
+        } else {
+            mask_owned = mask.as_array().iter().copied().collect::<Vec<f64>>();
+            mask_owned.as_slice()
+        };
+        let total = mask_slice.len();
+        let shape_c = spatial_shape.clone();
+        let plan = maybe_detach(py, total, move || {
+            ReductionPlan::from_dense_mask_3d_f64(
+                mask_slice,
+                n_regions,
+                &shape_c,
+                lat_vec.as_deref(),
+                w_vec.as_deref(),
+                cos_lat,
+            )
+        })
+        .map_err(core_err_to_py)?;
+        let grid_kind = grid_kind_for_shape(&spatial_shape);
+        Ok(Self {
+            inner: Arc::new(plan),
+            grid_kind,
+            grid_shape: spatial_shape,
+        })
+    }
+
     #[getter]
     fn n_regions(&self) -> usize {
         self.inner.n_regions
@@ -1198,7 +1377,7 @@ impl PyPreparedRegions {
     // 1D Rectilinear masking
     // -----------------------------------------------------------------------
 
-    #[pyo3(signature = (lon, lat, map_numbers=true, fill_value=-1, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true))]
+    #[pyo3(signature = (lon, lat, map_numbers=true, fill_value=-1, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, min_frac=None))]
     #[allow(clippy::too_many_arguments)]
     fn mask_rectilinear_i16<'py>(
         &self,
@@ -1212,6 +1391,7 @@ impl PyPreparedRegions {
         wrap_lon: bool,
         use_overlap_resolution: bool,
         parallel: bool,
+        min_frac: Option<f64>,
     ) -> PyResult<Bound<'py, PyArray2<i16>>> {
         let opts = build_mask_options(
             area_mode,
@@ -1243,9 +1423,11 @@ impl PyPreparedRegions {
         let numbers = Arc::clone(&self.cached_numbers);
 
         maybe_detach(py, n_cells, move || -> Result<(), String> {
-            let raw = prep
-                .mask_rectilinear_i32(lon_slice, lat_slice, opts)
-                .map_err(|e| e.to_string())?;
+            let raw = match min_frac {
+                Some(mf) => prep.mask_rectilinear_i32_min_frac(lon_slice, lat_slice, mf, opts),
+                None => prep.mask_rectilinear_i32(lon_slice, lat_slice, opts),
+            }
+            .map_err(|e| e.to_string())?;
             let dst = unsafe { dst_ptr.as_mut_slice(n_cells) };
             map_indices_to_i16(&raw, &numbers, map_numbers, fill_value, dst, opts.parallel)
         })
@@ -1254,7 +1436,7 @@ impl PyPreparedRegions {
         Ok(out)
     }
 
-    #[pyo3(signature = (lon, lat, map_numbers=true, fill_value=-1, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true))]
+    #[pyo3(signature = (lon, lat, map_numbers=true, fill_value=-1, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, min_frac=None))]
     #[allow(clippy::too_many_arguments)]
     fn mask_rectilinear_i32<'py>(
         &self,
@@ -1268,6 +1450,7 @@ impl PyPreparedRegions {
         wrap_lon: bool,
         use_overlap_resolution: bool,
         parallel: bool,
+        min_frac: Option<f64>,
     ) -> PyResult<Bound<'py, PyArray2<i32>>> {
         let opts = build_mask_options(
             area_mode,
@@ -1296,7 +1479,10 @@ impl PyPreparedRegions {
         let numbers = Arc::clone(&self.cached_numbers);
 
         let raw = maybe_detach(py, n_lat * n_lon, move || {
-            let mut v = prep.mask_rectilinear_i32(lon_slice, lat_slice, opts)?;
+            let mut v = match min_frac {
+                Some(mf) => prep.mask_rectilinear_i32_min_frac(lon_slice, lat_slice, mf, opts)?,
+                None => prep.mask_rectilinear_i32(lon_slice, lat_slice, opts)?,
+            };
             map_indices_to_i32_inplace(&mut v, &numbers, map_numbers, fill_value, opts.parallel);
             Ok::<Vec<i32>, CoreError>(v)
         })
@@ -1305,7 +1491,7 @@ impl PyPreparedRegions {
         PyArray1::from_vec(py, raw).reshape([n_lat, n_lon])
     }
 
-    #[pyo3(signature = (lon, lat, map_numbers=true, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true))]
+    #[pyo3(signature = (lon, lat, map_numbers=true, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, min_frac=None))]
     #[allow(clippy::too_many_arguments)]
     fn mask_rectilinear_f64<'py>(
         &self,
@@ -1318,6 +1504,7 @@ impl PyPreparedRegions {
         wrap_lon: bool,
         use_overlap_resolution: bool,
         parallel: bool,
+        min_frac: Option<f64>,
     ) -> PyResult<Bound<'py, PyArray2<f64>>> {
         let opts = build_mask_options(
             area_mode,
@@ -1349,7 +1536,10 @@ impl PyPreparedRegions {
         let numbers = Arc::clone(&self.cached_numbers);
 
         maybe_detach(py, n_cells, move || -> Result<(), CoreError> {
-            let raw = prep.mask_rectilinear_i32(lon_slice, lat_slice, opts)?;
+            let raw = match min_frac {
+                Some(mf) => prep.mask_rectilinear_i32_min_frac(lon_slice, lat_slice, mf, opts)?,
+                None => prep.mask_rectilinear_i32(lon_slice, lat_slice, opts)?,
+            };
             let dst = unsafe { dst_ptr.as_mut_slice(n_cells) };
             map_indices_to_f64(&raw, &numbers, map_numbers, dst, opts.parallel);
             Ok(())
@@ -1359,7 +1549,7 @@ impl PyPreparedRegions {
         Ok(out)
     }
 
-    #[pyo3(signature = (lon, lat, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true))]
+    #[pyo3(signature = (lon, lat, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, min_frac=None))]
     #[allow(clippy::too_many_arguments)]
     fn mask_rectilinear_3d_bool<'py>(
         &self,
@@ -1371,6 +1561,7 @@ impl PyPreparedRegions {
         wrap_lon: bool,
         use_overlap_resolution: bool,
         parallel: bool,
+        min_frac: Option<f64>,
     ) -> PyResult<Bound<'py, PyArray3<bool>>> {
         let opts = build_mask_options(
             area_mode,
@@ -1403,7 +1594,12 @@ impl PyPreparedRegions {
 
         maybe_detach(py, total, move || {
             let dst = unsafe { dst_ptr.as_mut_slice(total) };
-            prep.mask_rectilinear_3d_bool_into(lon_slice, lat_slice, opts, dst)
+            match min_frac {
+                Some(mf) => {
+                    prep.mask_rectilinear_3d_bool_min_frac_into(lon_slice, lat_slice, mf, opts, dst)
+                }
+                None => prep.mask_rectilinear_3d_bool_into(lon_slice, lat_slice, opts, dst),
+            }
         })
         .map_err(core_err_to_py)?;
 
@@ -1458,7 +1654,7 @@ impl PyPreparedRegions {
         PyArray1::from_vec(py, raw).reshape([n_reg, n_lat, n_lon])
     }
 
-    #[pyo3(signature = (lon, lat, fractional=false, area_mode="spherical", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true))]
+    #[pyo3(signature = (lon, lat, fractional=false, area_mode="spherical", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, min_frac=None))]
     #[allow(clippy::too_many_arguments)]
     fn mask_rectilinear_3d_sparse(
         &self,
@@ -1471,6 +1667,7 @@ impl PyPreparedRegions {
         wrap_lon: bool,
         use_overlap_resolution: bool,
         parallel: bool,
+        min_frac: Option<f64>,
     ) -> PyResult<PySparseMask3D> {
         let opts = build_mask_options(
             area_mode,
@@ -1495,8 +1692,11 @@ impl PyPreparedRegions {
         };
         let work = self.inner.len().max(1) * lon_slice.len() * lat_slice.len();
         let prep = Arc::clone(&self.inner);
-        let sparse = maybe_detach(py, work, move || {
-            prep.mask_rectilinear_3d_sparse(lon_slice, lat_slice, fractional, opts)
+        let sparse = maybe_detach(py, work, move || match min_frac {
+            Some(mf) if !fractional => {
+                prep.mask_rectilinear_3d_sparse_min_frac(lon_slice, lat_slice, mf, opts)
+            }
+            _ => prep.mask_rectilinear_3d_sparse(lon_slice, lat_slice, fractional, opts),
         })
         .map_err(core_err_to_py)?;
         Ok(PySparseMask3D {
@@ -1504,7 +1704,7 @@ impl PyPreparedRegions {
         })
     }
 
-    #[pyo3(signature = (lon, lat, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true))]
+    #[pyo3(signature = (lon, lat, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, min_frac=None))]
     #[allow(clippy::too_many_arguments)]
     fn mask_rectilinear_3d_bool_active<'py>(
         &self,
@@ -1516,6 +1716,7 @@ impl PyPreparedRegions {
         wrap_lon: bool,
         use_overlap_resolution: bool,
         parallel: bool,
+        min_frac: Option<f64>,
     ) -> PyResult<(Vec<usize>, Bound<'py, PyArray3<bool>>)> {
         let opts = build_mask_options(
             area_mode,
@@ -1542,8 +1743,9 @@ impl PyPreparedRegions {
         let n_lon = lon_slice.len();
         let work = self.inner.len().max(1) * n_lat * n_lon;
         let prep = Arc::clone(&self.inner);
-        let active_indices = maybe_detach(py, work, || {
-            prep.active_rectilinear_regions(lon_slice, lat_slice, opts)
+        let active_indices = maybe_detach(py, work, || match min_frac {
+            Some(mf) => prep.active_rectilinear_min_frac_regions(lon_slice, lat_slice, mf, opts),
+            None => prep.active_rectilinear_regions(lon_slice, lat_slice, opts),
         })
         .map_err(core_err_to_py)?;
         let n_active = active_indices.len();
@@ -1554,13 +1756,23 @@ impl PyPreparedRegions {
             let active_slice = active_indices.as_slice();
             maybe_detach(py, total, move || {
                 let dst = unsafe { dst_ptr.as_mut_slice(total) };
-                prep.mask_rectilinear_3d_bool_subset_into(
-                    lon_slice,
-                    lat_slice,
-                    opts,
-                    active_slice,
-                    dst,
-                )
+                match min_frac {
+                    Some(mf) => prep.mask_rectilinear_3d_bool_min_frac_subset_into(
+                        lon_slice,
+                        lat_slice,
+                        mf,
+                        opts,
+                        active_slice,
+                        dst,
+                    ),
+                    None => prep.mask_rectilinear_3d_bool_subset_into(
+                        lon_slice,
+                        lat_slice,
+                        opts,
+                        active_slice,
+                        dst,
+                    ),
+                }
             })
             .map_err(core_err_to_py)?;
         }
@@ -1898,7 +2110,7 @@ impl PyPreparedRegions {
     // 2D Curvilinear & 1D Unstructured masking
     // -----------------------------------------------------------------------
 
-    #[pyo3(signature = (lon, lat, map_numbers=true, fill_value=-1, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true))]
+    #[pyo3(signature = (lon, lat, map_numbers=true, fill_value=-1, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, min_frac=None))]
     #[allow(clippy::too_many_arguments)]
     fn mask_curvilinear_i16<'py>(
         &self,
@@ -1912,6 +2124,7 @@ impl PyPreparedRegions {
         wrap_lon: bool,
         use_overlap_resolution: bool,
         parallel: bool,
+        min_frac: Option<f64>,
     ) -> PyResult<Bound<'py, PyArray2<i16>>> {
         let shape = lon.shape();
         if shape != lat.shape() {
@@ -1950,9 +2163,15 @@ impl PyPreparedRegions {
         let numbers = Arc::clone(&self.cached_numbers);
 
         maybe_detach(py, n_cells, move || -> Result<(), String> {
-            let raw = prep
-                .mask_curvilinear_i32(lon_slice, lat_slice, (n_lat, n_lon), opts)
-                .map_err(|e| e.to_string())?;
+            let raw = match min_frac {
+                Some(mf) => {
+                    let (lb, pb) = infer_curvilinear_bounds(lon_slice, lat_slice, (n_lat, n_lon))
+                        .map_err(|e| e.to_string())?;
+                    prep.mask_curvilinear_i32_min_frac(&lb, &pb, (n_lat, n_lon), mf, opts)
+                }
+                None => prep.mask_curvilinear_i32(lon_slice, lat_slice, (n_lat, n_lon), opts),
+            }
+            .map_err(|e| e.to_string())?;
             let dst = unsafe { dst_ptr.as_mut_slice(n_cells) };
             map_indices_to_i16(&raw, &numbers, map_numbers, fill_value, dst, opts.parallel)
         })
@@ -1961,7 +2180,7 @@ impl PyPreparedRegions {
         Ok(out)
     }
 
-    #[pyo3(signature = (lon, lat, map_numbers=true, fill_value=-1, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true))]
+    #[pyo3(signature = (lon, lat, map_numbers=true, fill_value=-1, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, min_frac=None))]
     #[allow(clippy::too_many_arguments)]
     fn mask_curvilinear_i32<'py>(
         &self,
@@ -1975,6 +2194,7 @@ impl PyPreparedRegions {
         wrap_lon: bool,
         use_overlap_resolution: bool,
         parallel: bool,
+        min_frac: Option<f64>,
     ) -> PyResult<Bound<'py, PyArray2<i32>>> {
         let shape = lon.shape();
         if shape != lat.shape() {
@@ -2010,7 +2230,13 @@ impl PyPreparedRegions {
         let numbers = Arc::clone(&self.cached_numbers);
 
         let raw = maybe_detach(py, n_lat * n_lon, move || {
-            let mut v = prep.mask_curvilinear_i32(lon_slice, lat_slice, (n_lat, n_lon), opts)?;
+            let mut v = match min_frac {
+                Some(mf) => {
+                    let (lb, pb) = infer_curvilinear_bounds(lon_slice, lat_slice, (n_lat, n_lon))?;
+                    prep.mask_curvilinear_i32_min_frac(&lb, &pb, (n_lat, n_lon), mf, opts)?
+                }
+                None => prep.mask_curvilinear_i32(lon_slice, lat_slice, (n_lat, n_lon), opts)?,
+            };
             map_indices_to_i32_inplace(&mut v, &numbers, map_numbers, fill_value, opts.parallel);
             Ok::<Vec<i32>, CoreError>(v)
         })
@@ -2019,7 +2245,7 @@ impl PyPreparedRegions {
         PyArray1::from_vec(py, raw).reshape([n_lat, n_lon])
     }
 
-    #[pyo3(signature = (lon, lat, map_numbers=true, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true))]
+    #[pyo3(signature = (lon, lat, map_numbers=true, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, min_frac=None))]
     #[allow(clippy::too_many_arguments)]
     fn mask_curvilinear_f64<'py>(
         &self,
@@ -2032,6 +2258,7 @@ impl PyPreparedRegions {
         wrap_lon: bool,
         use_overlap_resolution: bool,
         parallel: bool,
+        min_frac: Option<f64>,
     ) -> PyResult<Bound<'py, PyArray2<f64>>> {
         let shape = lon.shape();
         if shape != lat.shape() {
@@ -2070,7 +2297,13 @@ impl PyPreparedRegions {
         let numbers = Arc::clone(&self.cached_numbers);
 
         maybe_detach(py, n_cells, move || -> Result<(), CoreError> {
-            let raw = prep.mask_curvilinear_i32(lon_slice, lat_slice, (n_lat, n_lon), opts)?;
+            let raw = match min_frac {
+                Some(mf) => {
+                    let (lb, pb) = infer_curvilinear_bounds(lon_slice, lat_slice, (n_lat, n_lon))?;
+                    prep.mask_curvilinear_i32_min_frac(&lb, &pb, (n_lat, n_lon), mf, opts)?
+                }
+                None => prep.mask_curvilinear_i32(lon_slice, lat_slice, (n_lat, n_lon), opts)?,
+            };
             let dst = unsafe { dst_ptr.as_mut_slice(n_cells) };
             map_indices_to_f64(&raw, &numbers, map_numbers, dst, opts.parallel);
             Ok(())
@@ -2251,7 +2484,7 @@ impl PyPreparedRegions {
         Ok(out)
     }
 
-    #[pyo3(signature = (lon, lat, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true))]
+    #[pyo3(signature = (lon, lat, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, min_frac=None))]
     #[allow(clippy::too_many_arguments)]
     fn mask_curvilinear_3d_bool<'py>(
         &self,
@@ -2263,6 +2496,7 @@ impl PyPreparedRegions {
         wrap_lon: bool,
         use_overlap_resolution: bool,
         parallel: bool,
+        min_frac: Option<f64>,
     ) -> PyResult<Bound<'py, PyArray3<bool>>> {
         let shape = lon.shape();
         if shape != lat.shape() {
@@ -2302,7 +2536,22 @@ impl PyPreparedRegions {
 
         maybe_detach(py, total, move || {
             let dst = unsafe { dst_ptr.as_mut_slice(total) };
-            prep.mask_curvilinear_3d_bool_into(lon_slice, lat_slice, (n_lat, n_lon), opts, dst)
+            match min_frac {
+                Some(mf) => {
+                    let (lb, pb) = infer_curvilinear_bounds(lon_slice, lat_slice, (n_lat, n_lon))?;
+                    let packed =
+                        prep.mask_curvilinear_3d_bool_min_frac(&lb, &pb, (n_lat, n_lon), mf, opts)?;
+                    dst.copy_from_slice(&packed);
+                    Ok(())
+                }
+                None => prep.mask_curvilinear_3d_bool_into(
+                    lon_slice,
+                    lat_slice,
+                    (n_lat, n_lon),
+                    opts,
+                    dst,
+                ),
+            }
         })
         .map_err(core_err_to_py)?;
 
@@ -2364,7 +2613,7 @@ impl PyPreparedRegions {
         Ok(out)
     }
 
-    #[pyo3(signature = (lon, lat, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true))]
+    #[pyo3(signature = (lon, lat, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, min_frac=None))]
     #[allow(clippy::too_many_arguments)]
     fn mask_curvilinear_3d_bool_active<'py>(
         &self,
@@ -2376,6 +2625,7 @@ impl PyPreparedRegions {
         wrap_lon: bool,
         use_overlap_resolution: bool,
         parallel: bool,
+        min_frac: Option<f64>,
     ) -> PyResult<(Vec<usize>, Bound<'py, PyArray3<bool>>)> {
         let shape = lon.shape();
         if shape != lat.shape() {
@@ -2411,10 +2661,23 @@ impl PyPreparedRegions {
         let n_reg = self.inner.len();
         let prep = Arc::clone(&self.inner);
 
-        let (active_indices, packed) = maybe_detach(py, n_reg.max(1) * n_cells, move || {
-            prep.mask_curvilinear_3d_bool_active(lon_slice, lat_slice, (n_lat, n_lon), opts)
-        })
-        .map_err(core_err_to_py)?;
+        let (active_indices, packed) =
+            maybe_detach(py, n_reg.max(1) * n_cells, move || match min_frac {
+                Some(mf) => {
+                    let (lb, pb) = infer_curvilinear_bounds(lon_slice, lat_slice, (n_lat, n_lon))?;
+                    prep.mask_curvilinear_3d_bool_min_frac_active(
+                        &lb,
+                        &pb,
+                        (n_lat, n_lon),
+                        mf,
+                        opts,
+                    )
+                }
+                None => {
+                    prep.mask_curvilinear_3d_bool_active(lon_slice, lat_slice, (n_lat, n_lon), opts)
+                }
+            })
+            .map_err(core_err_to_py)?;
 
         let n_active = active_indices.len();
         let total = n_active * n_cells;

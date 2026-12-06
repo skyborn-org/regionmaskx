@@ -1404,7 +1404,11 @@ pub fn detect_part_flags(rings: &[QuantizedRing], quant_scale: f64) -> u8 {
         let _ = x;
     }
 
-    if has_lon_jump || (min_lon <= -179.999 && max_lon >= 179.999) {
+    if has_lon_jump
+        || min_lon < -180.0
+        || max_lon > 180.0
+        || (min_lon <= -179.999 && max_lon >= 179.999)
+    {
         flags |= PART_FLAG_ANTIMERIDIAN;
     }
 

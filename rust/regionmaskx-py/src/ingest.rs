@@ -170,11 +170,20 @@ pub fn push_region_parts(
 
             let rbox = compute_bbox(lons, lats)
                 .ok_or_else(|| "empty ring after validation".to_string())?;
-            if part.explicit_antimeridian.is_none() && infer_antimeridian(lons) {
-                part_antimeridian = true;
-            }
-            if ring_i == 0 && part.explicit_pole.is_none() {
-                part_pole = infer_pole_from_ring(lons, lats, rbox);
+            let is_projected = rbox.min_lon < -360.001
+                || rbox.max_lon > 360.001
+                || rbox.min_lat < -90.001
+                || rbox.max_lat > 90.001;
+            if is_projected {
+                part_antimeridian = false;
+                part_pole = PoleMode::None;
+            } else {
+                if part.explicit_antimeridian.is_none() && infer_antimeridian(lons) {
+                    part_antimeridian = true;
+                }
+                if ring_i == 0 && part.explicit_pole.is_none() {
+                    part_pole = infer_pole_from_ring(lons, lats, rbox);
+                }
             }
             if ring_i == 0 && !*is_hole {
                 let area = ring_signed_area(lons, lats).abs();

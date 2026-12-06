@@ -310,6 +310,33 @@ class _DefinedRegions:
             fallback_source="Christensen & Christensen (2007)",
         )
 
+    @property
+    def climate_indices(self) -> Regions:
+        return _load_dataset(
+            ("climate_indices", "climate_oscillations"),
+            display_name="NOAA/WMO Climate Indices",
+            overlap=True,
+            fallback_source="NOAA / WMO Climate Oscillation Indices",
+        )
+
+    @property
+    def continents(self) -> Regions:
+        return _load_dataset(
+            "continents",
+            display_name="World Continents (Natural Earth 110m)",
+            overlap=False,
+            fallback_source="Natural Earth v5.1.2 (110m)",
+        )
+
+    @property
+    def htap(self) -> Regions:
+        return _load_dataset(
+            ("htap", "htap2"),
+            display_name="HTAP Tier-1 receptor regions",
+            overlap=False,
+            fallback_source="TF HTAP Tier-1 / HTAP2",
+        )
+
     def __getattr__(self, name: str) -> Any:
         _discover_entry_points()
         loader = _CUSTOM_PROVIDERS.get(name)
@@ -341,8 +368,9 @@ class _DefinedRegions:
         providers = list_providers()
         extra = f", providers={providers}" if providers else ""
         return (
-            "<regionmaskx.defined_regions: giorgi, srex, prudence, ar6, "
-            f"natural_earth, natural_earth_v5_1_2, natural_earth_v5_0_0{extra}>"
+            "<regionmaskx.defined_regions: giorgi, srex, prudence, climate_indices, "
+            "continents, htap, ar6, natural_earth, natural_earth_v5_1_2, "
+            f"natural_earth_v5_0_0{extra}>"
         )
 
 

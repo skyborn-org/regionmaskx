@@ -122,6 +122,8 @@ fn build_default_aliases(by_id: &HashMap<String, usize>) -> HashMap<String, usiz
             "natural_earth_v5_0_0.land_110",
             "natural_earth_v5_1_2.land_110",
         ),
+        ("climate_oscillations", "climate_indices"),
+        ("htap2", "htap"),
     ];
     for (alias, target) in alias_pairs {
         if let Some(&idx) = by_id.get(target) {

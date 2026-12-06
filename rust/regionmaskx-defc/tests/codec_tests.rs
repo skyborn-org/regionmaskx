@@ -1,8 +1,9 @@
 use regionmaskx_defc::{
-    compile_dataset, compile_geojson_str, compile_giorgi, compile_prudence, compile_srex,
-    compile_wkb_records, EncodedRegistryBundle, EncodedRegistryToc, FormatError, IngestOptions,
-    RawPolygonPart, RawRegion, RawRing, WkbRegionInput, DEFAULT_QUANT_SCALE, FORMAT_VERSION_V2,
-    MAGIC, PART_FLAG_ANTIMERIDIAN, PART_FLAG_POLE_NORTH, PART_FLAG_POLE_SOUTH,
+    compile_climate_indices, compile_dataset, compile_geojson_str, compile_giorgi, compile_htap,
+    compile_prudence, compile_srex, compile_wkb_records, EncodedRegistryBundle, EncodedRegistryToc,
+    FormatError, IngestOptions, RawPolygonPart, RawRegion, RawRing, WkbRegionInput,
+    DEFAULT_QUANT_SCALE, FORMAT_VERSION_V2, MAGIC, PART_FLAG_ANTIMERIDIAN, PART_FLAG_POLE_NORTH,
+    PART_FLAG_POLE_SOUTH,
 };
 
 fn build_wkb_polygon_le(rings: &[&[(f64, f64)]]) -> Vec<u8> {
@@ -48,6 +49,40 @@ fn builtin_rect_datasets_compile_and_roundtrip() {
     assert_eq!(idx.get_by_number(17), Some(16));
     assert_eq!(idx.get_all_by_abbrev("EAS"), &[16]);
     assert_eq!(idx.binary_search_name("East Asia"), Some(16));
+
+    let ci = compile_climate_indices(DEFAULT_QUANT_SCALE).unwrap();
+    assert_eq!(ci.regions.len(), 11);
+    assert_eq!(ci.regions[0].abbrev, "NINO12");
+    assert_eq!(ci.regions[3].abbrev, "NINO4");
+    assert_ne!(
+        ci.parts[ci.regions[3].part_start as usize].flags & PART_FLAG_ANTIMERIDIAN,
+        0
+    );
+    assert_eq!(ci.regions[9].abbrev, "PDO");
+    assert_ne!(
+        ci.parts[ci.regions[9].part_start as usize].flags & PART_FLAG_ANTIMERIDIAN,
+        0
+    );
+    assert_eq!(ci.regions[10].abbrev, "WP");
+
+    let htap = compile_htap(DEFAULT_QUANT_SCALE).unwrap();
+    assert_eq!(htap.regions.len(), 15);
+    assert_eq!(htap.regions[0].abbrev, "NAM");
+    assert_eq!(htap.regions[5].abbrev, "PAN");
+    assert_ne!(
+        htap.parts[htap.regions[5].part_start as usize].flags & PART_FLAG_ANTIMERIDIAN,
+        0
+    );
+    assert_eq!(htap.regions[13].abbrev, "ARC");
+    assert_ne!(
+        htap.parts[htap.regions[13].part_start as usize].flags & PART_FLAG_POLE_NORTH,
+        0
+    );
+    assert_eq!(htap.regions[14].abbrev, "ANT");
+    assert_ne!(
+        htap.parts[htap.regions[14].part_start as usize].flags & PART_FLAG_POLE_SOUTH,
+        0
+    );
 }
 
 #[test]

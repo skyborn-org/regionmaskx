@@ -11,7 +11,11 @@ from numpy.typing import NDArray
 
 from . import _regionmaskx_rs as _rs
 from .coords import (
+    _LAT_CANDIDATES,
     GridCoords,
+    _as_f64_contiguous,
+    _find_cf_coord,
+    _maybe_convert_radians,
     dask_mask_healpix,
     dask_mask_rectilinear,
     dask_mask_unstructured,
@@ -95,6 +99,34 @@ def _format_disambiguation_error(
     return "\n".join(lines)
 
 
+def set_region_indexes(obj: Any) -> Any:
+    """Attach xarray coordinate indexes on ``abbrevs`` and ``names`` when present and unique."""
+    if not is_xarray_object(obj) or not hasattr(obj, "set_xindex"):
+        return obj
+    coords = getattr(obj, "coords", {})
+    out = obj
+    for cname in ("abbrevs", "names"):
+        if cname in coords and cname not in getattr(out, "xindexes", {}):
+            vals = np.asarray(coords[cname].values)
+            if vals.size == np.unique(vals).size:
+                try:
+                    out = out.set_xindex(cname)
+                except Exception:
+                    pass
+    return out
+
+
+def _validate_min_frac(min_frac: float | None) -> float | None:
+    if min_frac is None:
+        return None
+    if isinstance(min_frac, bool) or not isinstance(min_frac, (int, float, np.floating)):
+        raise TypeError(f"min_frac must be a float in [0.0, 1.0] or None; got {type(min_frac).__name__}")
+    mf = float(min_frac)
+    if not np.isfinite(mf) or mf < 0.0 or mf > 1.0:
+        raise ValueError(f"min_frac must be finite and within [0.0, 1.0]; got {min_frac!r}")
+    return mf
+
+
 def _normalize_mask_dtype(
     dtype: Any,
     numbers: list[int],
@@ -102,6 +134,8 @@ def _normalize_mask_dtype(
 ) -> tuple[str, int]:
     if dtype is None:
         dtype = get_options()["mask_dtype"]
+    if dtype == "str" or dtype is str or dtype is np.str_:
+        return "str", -1
     if dtype is np.int16 or dtype == "int16" or dtype == "i2":
         req = "int16"
     elif dtype is np.int32 or dtype == "int32" or dtype == "i4" or dtype is int:
@@ -112,7 +146,7 @@ def _normalize_mask_dtype(
         req = "int16"
     else:
         raise ValueError(
-            f"Unsupported mask dtype {dtype!r}; expected 'int16', 'int32', 'float64', or 'auto'"
+            f"Unsupported mask dtype {dtype!r}; expected 'int16', 'int32', 'float64', 'str', or 'auto'"
         )
 
     fv = int(fill_value)
@@ -153,12 +187,15 @@ def _wrap_2d_mask_xarray(
     fill_value: int | None = None,
 ) -> Any:
     attrs: dict[str, Any] = {}
+    is_str = arr.dtype.kind in ("U", "S", "T")
     if flag == "abbrevs":
-        attrs["flag_values"] = np.asarray(numbers)
-        attrs["flag_meanings"] = " ".join(a.replace(" ", "_") for a in abbrevs)
+        if not is_str:
+            attrs["flag_values"] = np.asarray(numbers)
+            attrs["flag_meanings"] = " ".join(a.replace(" ", "_") for a in abbrevs)
     elif flag == "names":
-        attrs["flag_values"] = np.asarray(numbers)
-        attrs["flag_meanings"] = " ".join(n.replace(" ", "_") for n in names)
+        if not is_str:
+            attrs["flag_values"] = np.asarray(numbers)
+            attrs["flag_meanings"] = " ".join(n.replace(" ", "_") for n in names)
     elif flag is not None:
         raise ValueError(f"flag must be 'abbrevs', 'names', or None; got {flag!r}")
 
@@ -178,13 +215,15 @@ def _wrap_3d_mask_xarray(
     abbrevs: list[str],
     names: list[str],
     name: str = "mask",
+    index_coords: bool = False,
 ) -> Any:
     coords = dict(grid.coords)
     coords["region"] = ("region", np.asarray(numbers, dtype=np.int64))
     coords["abbrevs"] = ("region", np.asarray(abbrevs))
     coords["names"] = ("region", np.asarray(names))
     dims = ("region", *grid.dims)
-    return xr.DataArray(arr, dims=dims, coords=coords, name=name)
+    da = xr.DataArray(arr, dims=dims, coords=coords, name=name)
+    return set_region_indexes(da) if index_coords else da
 
 
 def _order_xarray_for_grid(da: Any, grid: GridCoords) -> tuple[Any, tuple[str, ...]]:
@@ -271,7 +310,7 @@ def _is_multi_spatial_chunk(da_ordered: Any, grid: GridCoords) -> bool:
 
 
 def _finalize_drop_and_wrap(
-    regions: Regions,
+    meta: Regions | ReductionPlan,
     out: NDArray[np.float64],
     *,
     kind: str,
@@ -280,8 +319,9 @@ def _finalize_drop_and_wrap(
     da_ordered: Any = None,
     lead_dims: tuple[str, ...] = (),
     orig_data: Any = None,
+    index_coords: bool = False,
 ) -> Any:
-    keep_indices = list(range(len(regions)))
+    keep_indices = list(range(len(meta._numbers)))
     if drop:
         if kind == "count":
             keep_mask = np.any(out > 0, axis=tuple(range(out.ndim - 1)))
@@ -299,17 +339,18 @@ def _finalize_drop_and_wrap(
         }
         lead_coords["region"] = (
             "region",
-            np.asarray([regions._numbers[i] for i in keep_indices], dtype=np.int64),
+            np.asarray([meta._numbers[i] for i in keep_indices], dtype=np.int64),
         )
-        lead_coords["abbrevs"] = ("region", np.asarray([regions._abbrevs[i] for i in keep_indices]))
-        lead_coords["names"] = ("region", np.asarray([regions._names[i] for i in keep_indices]))
-        return xr.DataArray(
+        lead_coords["abbrevs"] = ("region", np.asarray([meta._abbrevs[i] for i in keep_indices]))
+        lead_coords["names"] = ("region", np.asarray([meta._names[i] for i in keep_indices]))
+        da = xr.DataArray(
             out,
             dims=(*lead_dims, "region"),
             coords=lead_coords,
             name=getattr(orig_data, "name", None),
             attrs=dict(getattr(orig_data, "attrs", {})),
         )
+        return set_region_indexes(da) if index_coords else da
     return out
 
 
@@ -318,6 +359,9 @@ class ReductionPlan:
 
     __slots__ = (
         "_regions",
+        "_numbers",
+        "_names",
+        "_abbrevs",
         "_rs_plan",
         "_grid",
         "_weights_np",
@@ -331,10 +375,13 @@ class ReductionPlan:
 
     def __init__(
         self,
-        regions: Regions,
+        regions: Regions | None,
         rs_plan: _rs.ReductionPlan,
         grid: GridCoords,
         *,
+        numbers: Sequence[int] | None = None,
+        names: Sequence[str] | None = None,
+        abbrevs: Sequence[str] | None = None,
         weights_np: NDArray[Any] | None = None,
         cos_lat: bool = False,
         fractional: bool = False,
@@ -344,6 +391,23 @@ class ReductionPlan:
         use_overlap_resolution: bool = True,
     ) -> None:
         self._regions = regions
+        if regions is not None:
+            self._numbers = list(regions._numbers)
+            self._names = list(regions._names)
+            self._abbrevs = list(regions._abbrevs)
+        else:
+            n_reg = rs_plan.n_regions
+            self._numbers = list(range(n_reg)) if numbers is None else [int(x) for x in numbers]
+            self._names = (
+                [f"Region{n}" for n in self._numbers]
+                if names is None
+                else [str(x) for x in names]
+            )
+            self._abbrevs = (
+                [f"r{n}" for n in self._numbers]
+                if abbrevs is None
+                else [str(x) for x in abbrevs]
+            )
         self._rs_plan = rs_plan
         self._grid = grid
         self._weights_np = weights_np
@@ -354,8 +418,243 @@ class ReductionPlan:
         self._wrap_lon = wrap_lon
         self._use_overlap_resolution = use_overlap_resolution
 
+    @classmethod
+    def from_mask_array(
+        cls,
+        mask: Any,
+        *,
+        lat: Any = None,
+        weights: Any = None,
+        region_numbers: Sequence[int] | None = None,
+        names: Sequence[str] | None = None,
+        abbrevs: Sequence[str] | None = None,
+        fill_value: int = -1,
+    ) -> ReductionPlan:
+        """Compile a :class:`ReductionPlan` directly from a 1D/2D integer mask or 3D boolean/fractional mask."""
+        is_xr = is_xarray_object(mask)
+        mask_obj = mask
+        if is_dask_collection(mask_obj):
+            if hasattr(mask_obj, "compute"):
+                mask_obj = mask_obj.compute()
+            else:
+                raise TypeError("Pass a computed NumPy array or xarray.DataArray for mask")
+
+        arr = np.asarray(mask_obj.data if is_xr else mask_obj)
+        if arr.ndim == 0 or arr.size == 0:
+            raise ValueError("mask array must be non-empty")
+
+        inferred_nums = region_numbers
+        inferred_names = names
+        inferred_abbrevs = abbrevs
+
+        if is_xr and "region" in mask_obj.dims:
+            if mask_obj.dims[0] != "region":
+                other_dims = [d for d in mask_obj.dims if d != "region"]
+                mask_obj = mask_obj.transpose("region", *other_dims)
+                arr = np.asarray(mask_obj.data)
+            spatial_dims = tuple(str(d) for d in mask_obj.dims[1:])
+            spatial_shape = tuple(int(s) for s in arr.shape[1:])
+            if inferred_nums is None and "region" in mask_obj.coords:
+                inferred_nums = [int(v) for v in np.asarray(mask_obj.coords["region"].values)]
+            if inferred_names is None and "names" in mask_obj.coords:
+                inferred_names = [str(v) for v in np.asarray(mask_obj.coords["names"].values)]
+            if inferred_abbrevs is None and "abbrevs" in mask_obj.coords:
+                inferred_abbrevs = [str(v) for v in np.asarray(mask_obj.coords["abbrevs"].values)]
+            is_3d_mask = True
+        elif arr.dtype == np.bool_:
+            if arr.ndim >= 3:
+                is_3d_mask = True
+                spatial_shape = tuple(int(s) for s in arr.shape[1:])
+                spatial_dims = (
+                    tuple(str(d) for d in mask_obj.dims[1:])
+                    if is_xr
+                    else (("y", "x") if len(spatial_shape) == 2 else tuple(f"dim_{i}" for i in range(len(spatial_shape))))
+                )
+            elif arr.ndim == 2 and inferred_nums is not None and len(inferred_nums) == arr.shape[0]:
+                is_3d_mask = True
+                spatial_shape = (int(arr.shape[1]),)
+                spatial_dims = (str(mask_obj.dims[1]),) if is_xr else ("cell",)
+            else:
+                arr = arr[np.newaxis, ...]
+                is_3d_mask = True
+                spatial_shape = tuple(int(s) for s in arr.shape[1:])
+                spatial_dims = (
+                    tuple(str(d) for d in mask_obj.dims)
+                    if is_xr
+                    else (("y", "x") if len(spatial_shape) == 2 else ("cell",))
+                )
+        elif arr.ndim >= 3 and np.issubdtype(arr.dtype, np.floating):
+            is_3d_mask = True
+            spatial_shape = tuple(int(s) for s in arr.shape[1:])
+            spatial_dims = (
+                tuple(str(d) for d in mask_obj.dims[1:])
+                if is_xr
+                else (("y", "x") if len(spatial_shape) == 2 else tuple(f"dim_{i}" for i in range(len(spatial_shape))))
+            )
+        else:
+            is_3d_mask = False
+            spatial_shape = tuple(int(s) for s in arr.shape)
+            spatial_dims = (
+                tuple(str(d) for d in mask_obj.dims)
+                if is_xr
+                else (
+                    ("y", "x")
+                    if len(spatial_shape) == 2
+                    else (("cell",) if len(spatial_shape) == 1 else tuple(f"dim_{i}" for i in range(len(spatial_shape))))
+                )
+            )
+
+        if is_xr:
+            spatial_coords = {
+                cname: cval
+                for cname, cval in mask_obj.coords.items()
+                if all(d in spatial_dims for d in cval.dims)
+            }
+        else:
+            spatial_coords = {}
+
+        cos_lat = False
+        w_np: NDArray[np.float64] | None = None
+        if isinstance(weights, str):
+            w_key = weights.lower()
+            if w_key in ("cos_lat", "area"):
+                cos_lat = True
+            else:
+                raise ValueError(
+                    f"Unknown weights preset {weights!r}; expected 'cos_lat', 'area', array, or None"
+                )
+        elif weights is not None:
+            w_obj = weights
+            if is_xarray_object(w_obj) and len(spatial_shape) == 2 and w_obj.ndim == 2:
+                if tuple(w_obj.dims) == (spatial_dims[1], spatial_dims[0]):
+                    w_obj = w_obj.transpose(*spatial_dims)
+                elif is_xr and tuple(w_obj.dims) != spatial_dims:
+                    raise ValueError(
+                        f"weights dims {w_obj.dims} incompatible with mask spatial dims {spatial_dims}"
+                    )
+            w_raw = getattr(w_obj, "data", w_obj)
+            if hasattr(w_raw, "compute"):
+                w_raw = w_raw.compute()
+            w_np = np.ascontiguousarray(np.asarray(w_raw), dtype=np.float64)
+            if w_np.ndim > 1:
+                w_np = np.ascontiguousarray(w_np.ravel())
+
+        lat_obj = lat
+        if lat_obj is None and cos_lat and is_xr:
+            try:
+                lat_obj = _find_cf_coord(mask_obj, "Y", "latitude", "degrees_north", _LAT_CANDIDATES)
+            except KeyError:
+                lat_obj = None
+
+        lat_np: NDArray[np.float64] | None = None
+        if lat_obj is not None:
+            lat_raw = _as_f64_contiguous(getattr(lat_obj, "data", lat_obj), "lat")
+            lat_deg = _maybe_convert_radians(
+                lat_raw, lat_obj, getattr(lat_obj, "name", "lat") or "lat"
+            )
+            lat_np = np.ascontiguousarray(lat_deg.ravel(), dtype=np.float64)
+
+        if is_3d_mask:
+            n_reg = int(arr.shape[0])
+            num_list = list(range(n_reg)) if inferred_nums is None else [int(x) for x in inferred_nums]
+            if len(num_list) != n_reg:
+                raise ValueError(
+                    f"region_numbers length ({len(num_list)}) != mask first dimension ({n_reg})"
+                )
+            if arr.dtype == np.bool_:
+                mask_bool = np.ascontiguousarray(arr, dtype=np.bool_)
+                rs_plan = _rs.ReductionPlan.from_dense_mask_3d_bool(
+                    mask_bool,
+                    list(spatial_shape),
+                    lat=lat_np,
+                    weights=w_np,
+                    cos_lat=cos_lat,
+                )
+            else:
+                mask_f64 = np.ascontiguousarray(arr, dtype=np.float64)
+                rs_plan = _rs.ReductionPlan.from_dense_mask_3d_f64(
+                    mask_f64,
+                    list(spatial_shape),
+                    lat=lat_np,
+                    weights=w_np,
+                    cos_lat=cos_lat,
+                )
+        else:
+            fv = int(fill_value)
+            if np.issubdtype(arr.dtype, np.floating):
+                fin = arr[np.isfinite(arr)]
+                if fin.size > 0 and not np.all(np.floor(fin) == fin):
+                    raise ValueError(
+                        "2D float mask must contain integer region numbers and NaN for unmasked cells"
+                    )
+                if fin.size > 0 and np.any(fin == fv):
+                    cand = -999_999
+                    while np.any(fin == cand):
+                        cand -= 1
+                    fv = cand
+                mask_i32 = np.ascontiguousarray(np.where(np.isfinite(arr), arr, fv), dtype=np.int32)
+            else:
+                mask_i32 = np.ascontiguousarray(arr, dtype=np.int32)
+
+            if inferred_nums is None:
+                uniq = np.unique(mask_i32)
+                num_list = [int(v) for v in uniq if int(v) != fv]
+            else:
+                num_list = [int(x) for x in inferred_nums]
+
+            rs_plan = _rs.ReductionPlan.from_dense_mask_i32(
+                mask_i32,
+                list(spatial_shape),
+                num_list,
+                fill_value=fv,
+                lat=lat_np,
+                weights=w_np,
+                cos_lat=cos_lat,
+            )
+
+        n_reg = len(num_list)
+        name_list = (
+            [f"Region{n}" for n in num_list]
+            if inferred_names is None
+            else [str(x) for x in inferred_names]
+        )
+        abbrev_list = (
+            [f"r{n}" for n in num_list]
+            if inferred_abbrevs is None
+            else [str(x) for x in inferred_abbrevs]
+        )
+        if len(name_list) != n_reg or len(abbrev_list) != n_reg:
+            raise ValueError("names and abbrevs must have the same length as region_numbers")
+
+        gkind = (
+            "rectilinear"
+            if len(spatial_shape) == 2
+            else ("unstructured" if len(spatial_shape) == 1 else "nd")
+        )
+        grid = GridCoords(
+            kind=gkind,
+            lon=np.empty(0, dtype=np.float64),
+            lat=lat_np if lat_np is not None else np.empty(0, dtype=np.float64),
+            dims=spatial_dims,
+            coords=spatial_coords,
+            is_xarray=is_xr,
+            is_dask=False,
+            spatial_shape=spatial_shape,
+        )
+        return cls(
+            None,
+            rs_plan,
+            grid,
+            numbers=num_list,
+            names=name_list,
+            abbrevs=abbrev_list,
+            weights_np=w_np,
+            cos_lat=cos_lat,
+            fractional=False,
+        )
+
     @property
-    def regions(self) -> Regions:
+    def regions(self) -> Regions | None:
         return self._regions
 
     @property
@@ -400,6 +699,7 @@ class ReductionPlan:
         drop: bool,
         ddof: int = 0,
         q: float | None = None,
+        index_coords: bool = False,
     ) -> Any:
         parallel = bool(get_options()["parallel"])
         if is_dask_collection(da_ordered):
@@ -408,8 +708,13 @@ class ReductionPlan:
                     "drop=True is not supported for lazy Dask reductions because active non-NaN "
                     "regions depend on deferred data values; pass drop=False or call .compute() first."
                 )
-            return dask_reduce(
-                self._regions._prepared,
+            if self._regions is None and _is_multi_spatial_chunk(da_ordered, self._grid) and self._grid.kind not in ("rectilinear", "curvilinear"):
+                raise ValueError(
+                    "Multi-spatial-chunk Dask reductions on 1D/ND raw-mask ReductionPlans require "
+                    "a single spatial chunk or explicit .compute()."
+                )
+            res = dask_reduce(
+                self._regions._prepared if self._regions is not None else None,
                 da_ordered,
                 self._grid,
                 kind=kind,
@@ -424,12 +729,13 @@ class ReductionPlan:
                 ddof=ddof,
                 q=q,
                 region_coords={
-                    "region": ("region", np.asarray(self._regions._numbers, dtype=np.int64)),
-                    "abbrevs": ("region", np.asarray(self._regions._abbrevs)),
-                    "names": ("region", np.asarray(self._regions._names)),
+                    "region": ("region", np.asarray(self._numbers, dtype=np.int64)),
+                    "abbrevs": ("region", np.asarray(self._abbrevs)),
+                    "names": ("region", np.asarray(self._names)),
                 },
                 rs_plan=self._rs_plan,
             )
+            return set_region_indexes(res) if index_coords else res
 
         arr_np = np.asarray(da_ordered.data)
         if arr_np.dtype not in (np.float32, np.float64):
@@ -439,7 +745,7 @@ class ReductionPlan:
             arr_np = np.reshape(arr_np, (*arr_np.shape[:n_lead], self._rs_plan.n_cells))
         out = self._rs_plan.reduce(arr_np, kind=kind, ddof=ddof, q=q, parallel=parallel)
         return _finalize_drop_and_wrap(
-            self._regions,
+            self,
             out,
             kind=kind,
             drop=drop,
@@ -447,7 +753,16 @@ class ReductionPlan:
             da_ordered=da_ordered,
             lead_dims=lead_dims,
             orig_data=orig_da,
+            index_coords=index_coords,
         )
+
+    def _order_xarray_for_plan(self, da: Any) -> tuple[Any, tuple[str, ...]]:
+        if self._grid.is_xarray or all(d in da.dims for d in self._grid.dims):
+            return _order_xarray_for_grid(da, self._grid)
+        sdim = len(self.grid_shape)
+        if da.ndim >= sdim and tuple(da.shape[-sdim:]) == self.grid_shape:
+            return da, tuple(str(d) for d in da.dims[:-sdim])
+        return _order_xarray_for_grid(da, self._grid)
 
     def _reduce(
         self,
@@ -457,15 +772,23 @@ class ReductionPlan:
         drop: bool = False,
         ddof: int = 0,
         q: float | None = None,
+        index_coords: bool = False,
     ) -> Any:
         if is_xarray_object(data):
             if hasattr(data, "data_vars"):
                 xr = _try_import_xarray()
                 out_vars: dict[Any, Any] = {}
                 reduced_any = False
+                sdim = len(self.grid_shape)
                 for vname, da in data.data_vars.items():
-                    if all(d in da.dims for d in self._grid.dims):
-                        da_ordered, lead_dims = _order_xarray_for_grid(da, self._grid)
+                    matches_dims = all(d in da.dims for d in self._grid.dims)
+                    matches_tail = (
+                        not self._grid.is_xarray
+                        and da.ndim >= sdim
+                        and tuple(da.shape[-sdim:]) == self.grid_shape
+                    )
+                    if matches_dims or matches_tail:
+                        da_ordered, lead_dims = self._order_xarray_for_plan(da)
                         out_vars[vname] = self._reduce_ordered_da(
                             da_ordered,
                             lead_dims,
@@ -474,6 +797,7 @@ class ReductionPlan:
                             drop=drop,
                             ddof=ddof,
                             q=q,
+                            index_coords=False,
                         )
                         reduced_any = True
                     else:
@@ -482,9 +806,10 @@ class ReductionPlan:
                     raise ValueError(
                         f"No variables in Dataset contain plan spatial dims {self._grid.dims}"
                     )
-                return xr.Dataset(out_vars, attrs=dict(data.attrs))
+                ds_out = xr.Dataset(out_vars, attrs=dict(data.attrs))
+                return set_region_indexes(ds_out) if index_coords else ds_out
 
-            da_ordered, lead_dims = _order_xarray_for_grid(data, self._grid)
+            da_ordered, lead_dims = self._order_xarray_for_plan(data)
             return self._reduce_ordered_da(
                 da_ordered,
                 lead_dims,
@@ -493,6 +818,7 @@ class ReductionPlan:
                 drop=drop,
                 ddof=ddof,
                 q=q,
+                index_coords=index_coords,
             )
 
         if is_dask_collection(data):
@@ -508,40 +834,42 @@ class ReductionPlan:
         parallel = bool(get_options()["parallel"])
         out = self._rs_plan.reduce(arr_np, kind=kind, ddof=ddof, q=q, parallel=parallel)
         return _finalize_drop_and_wrap(
-            self._regions, out, kind=kind, drop=drop, is_xr=False
+            self, out, kind=kind, drop=drop, is_xr=False
         )
 
-    def mean(self, data: Any, drop: bool = False) -> Any:
+    def mean(self, data: Any, drop: bool = False, *, index_coords: bool = False) -> Any:
         """Compute NaN-safe weighted regional mean using this pre-compiled plan."""
-        return self._reduce(data, kind="mean", drop=drop)
+        return self._reduce(data, kind="mean", drop=drop, index_coords=index_coords)
 
-    def sum(self, data: Any, drop: bool = False) -> Any:
+    def sum(self, data: Any, drop: bool = False, *, index_coords: bool = False) -> Any:
         """Compute NaN-safe weighted regional sum using this pre-compiled plan."""
-        return self._reduce(data, kind="sum", drop=drop)
+        return self._reduce(data, kind="sum", drop=drop, index_coords=index_coords)
 
-    def count(self, data: Any, drop: bool = False) -> Any:
+    def count(self, data: Any, drop: bool = False, *, index_coords: bool = False) -> Any:
         """Count valid (non-NaN) grid cells per region using this pre-compiled plan."""
-        return self._reduce(data, kind="count", drop=drop)
+        return self._reduce(data, kind="count", drop=drop, index_coords=index_coords)
 
-    def std(self, data: Any, ddof: int = 0, drop: bool = False) -> Any:
+    def std(self, data: Any, ddof: int = 0, drop: bool = False, *, index_coords: bool = False) -> Any:
         """Compute NaN-safe weighted/unweighted regional standard deviation."""
-        return self._reduce(data, kind="std", ddof=ddof, drop=drop)
+        return self._reduce(data, kind="std", ddof=ddof, drop=drop, index_coords=index_coords)
 
-    def var(self, data: Any, ddof: int = 0, drop: bool = False) -> Any:
+    def var(self, data: Any, ddof: int = 0, drop: bool = False, *, index_coords: bool = False) -> Any:
         """Compute NaN-safe weighted/unweighted regional variance."""
-        return self._reduce(data, kind="var", ddof=ddof, drop=drop)
+        return self._reduce(data, kind="var", ddof=ddof, drop=drop, index_coords=index_coords)
 
-    def min(self, data: Any, drop: bool = False) -> Any:
+    def min(self, data: Any, drop: bool = False, *, index_coords: bool = False) -> Any:
         """Compute NaN-safe regional minimum."""
-        return self._reduce(data, kind="min", drop=drop)
+        return self._reduce(data, kind="min", drop=drop, index_coords=index_coords)
 
-    def max(self, data: Any, drop: bool = False) -> Any:
+    def max(self, data: Any, drop: bool = False, *, index_coords: bool = False) -> Any:
         """Compute NaN-safe regional maximum."""
-        return self._reduce(data, kind="max", drop=drop)
+        return self._reduce(data, kind="max", drop=drop, index_coords=index_coords)
 
-    def quantile(self, data: Any, q: float = 0.5, drop: bool = False) -> Any:
+    def quantile(
+        self, data: Any, q: float = 0.5, drop: bool = False, *, index_coords: bool = False
+    ) -> Any:
         """Compute NaN-safe weighted/unweighted regional quantile in ``[0.0, 1.0]``."""
-        return self._reduce(data, kind="quantile", q=float(q), drop=drop)
+        return self._reduce(data, kind="quantile", q=float(q), drop=drop, index_coords=index_coords)
 
     def __repr__(self) -> str:
         return (
@@ -553,11 +881,12 @@ class ReductionPlan:
 class _OneRegion:
     """Lightweight view of a single region within a :class:`Regions` collection."""
 
-    __slots__ = ("_parent", "_idx")
+    __slots__ = ("_parent", "_idx", "_regions_cache")
 
     def __init__(self, parent: Regions, idx: int) -> None:
         self._parent = parent
         self._idx = idx
+        self._regions_cache: Regions | None = None
 
     @property
     def number(self) -> int:
@@ -600,7 +929,65 @@ class _OneRegion:
         return np.column_stack((lons, lats))
 
     def to_regions(self) -> Regions:
-        return self._parent._subset_by_indices([self._idx])
+        if self._regions_cache is None:
+            self._regions_cache = self._parent._subset_by_indices([self._idx])
+        return self._regions_cache
+
+    def mask(self, lon_or_obj: Any, lat: Any = None, **kwargs: Any) -> Any:
+        """Create a 2D mask for this single region."""
+        return self.to_regions().mask(lon_or_obj, lat, **kwargs)
+
+    def mask_3D(self, lon_or_obj: Any, lat: Any = None, **kwargs: Any) -> Any:
+        """Create a 3D ``(region, ...)`` boolean mask for this single region."""
+        return self.to_regions().mask_3D(lon_or_obj, lat, **kwargs)
+
+    def mask_3D_frac(self, lon_or_obj: Any = None, lat: Any = None, **kwargs: Any) -> Any:
+        """Compute analytical cell-polygon fractional overlap for this single region."""
+        return self.to_regions().mask_3D_frac(lon_or_obj, lat, **kwargs)
+
+    def compile_reducer(self, lon_or_obj: Any, lat: Any = None, **kwargs: Any) -> ReductionPlan:
+        """Compile a reusable :class:`ReductionPlan` for this single region."""
+        return self.to_regions().compile_reducer(lon_or_obj, lat, **kwargs)
+
+    def regional_mean(self, data: Any, lon: Any = None, lat: Any = None, **kwargs: Any) -> Any:
+        """Compute fused NaN-safe weighted regional mean for this single region."""
+        return self.to_regions().regional_mean(data, lon, lat, **kwargs)
+
+    def regional_sum(self, data: Any, lon: Any = None, lat: Any = None, **kwargs: Any) -> Any:
+        """Compute fused NaN-safe weighted regional sum for this single region."""
+        return self.to_regions().regional_sum(data, lon, lat, **kwargs)
+
+    def regional_count(self, data: Any, lon: Any = None, lat: Any = None, **kwargs: Any) -> Any:
+        """Count valid (non-NaN) grid cells for this single region."""
+        return self.to_regions().regional_count(data, lon, lat, **kwargs)
+
+    def regional_std(self, data: Any, lon: Any = None, lat: Any = None, **kwargs: Any) -> Any:
+        """Compute fused NaN-safe regional standard deviation for this single region."""
+        return self.to_regions().regional_std(data, lon, lat, **kwargs)
+
+    def regional_var(self, data: Any, lon: Any = None, lat: Any = None, **kwargs: Any) -> Any:
+        """Compute fused NaN-safe regional variance for this single region."""
+        return self.to_regions().regional_var(data, lon, lat, **kwargs)
+
+    def regional_min(self, data: Any, lon: Any = None, lat: Any = None, **kwargs: Any) -> Any:
+        """Compute fused NaN-safe regional minimum for this single region."""
+        return self.to_regions().regional_min(data, lon, lat, **kwargs)
+
+    def regional_max(self, data: Any, lon: Any = None, lat: Any = None, **kwargs: Any) -> Any:
+        """Compute fused NaN-safe regional maximum for this single region."""
+        return self.to_regions().regional_max(data, lon, lat, **kwargs)
+
+    def regional_quantile(self, data: Any, lon: Any = None, lat: Any = None, **kwargs: Any) -> Any:
+        """Compute fused NaN-safe regional quantile for this single region."""
+        return self.to_regions().regional_quantile(data, lon, lat, **kwargs)
+
+    def plot(self, **kwargs: Any) -> Any:
+        """Plot this single region on a Cartopy GeoAxes."""
+        return self.to_regions().plot(**kwargs)
+
+    def plot_regions(self, **kwargs: Any) -> Any:
+        """Plot this single region on a standard Matplotlib Axes."""
+        return self.to_regions().plot_regions(**kwargs)
 
     def __add__(self, other: Regions | _OneRegion) -> Regions:
         rhs = other.to_regions() if isinstance(other, _OneRegion) else other
@@ -1164,6 +1551,73 @@ class Regions:
         df = self.to_dataframe()
         return gpd.GeoDataFrame(df, geometry=self.polygons, crs=self._crs or "EPSG:4326")
 
+    def _is_projected_crs(self) -> bool:
+        """Return True if ``self._crs`` denotes a non-geographic (projected) CRS without importing pyproj."""
+        crs = self._crs
+        if crs is None:
+            return False
+        s = str(crs).strip()
+        if not s:
+            return False
+        low = s.lower()
+        if low in ("epsg:4326", "epsg:4269", "epsg:4267", "ogc:crs84", "crs:84", "wgs84", "wgs 84", "nad83"):
+            return False
+        if "geogcs" in low or "+proj=longlat" in low or "+proj=lonlat" in low:
+            return False
+        if low.startswith("projcs") or "+proj=" in low or low.startswith(("epsg:", "esri:", "iau:")):
+            return True
+        b = self.bounds_global
+        return b[0] < -360.001 or b[2] > 360.001 or b[1] < -90.001 or b[3] > 90.001
+
+    def _resolve_wrap_lon(self, wrap_lon: bool | None) -> bool:
+        if wrap_lon is not None:
+            return bool(wrap_lon)
+        return not self._is_projected_crs()
+
+    def to_crs(self, target_crs: Any) -> Regions:
+        """Reproject all region polygon rings to *target_crs* (lazy ``pyproj`` import)."""
+        try:
+            import pyproj
+        except ImportError as exc:
+            raise ImportError(
+                "pyproj is required for Regions.to_crs(); install it with `pip install pyproj`."
+            ) from exc
+
+        if self._crs is None:
+            raise ValueError("Cannot reproject Regions with crs=None")
+
+        transformer = pyproj.Transformer.from_crs(self._crs, target_crs, always_xy=True)
+        new_geoms: list[dict[str, Any]] = []
+        for idx in range(len(self)):
+            parts = self._prepared.ring_coords(idx)
+            poly_coords: list[list[NDArray[np.float64]]] = []
+            for part in parts:
+                rings_coords: list[NDArray[np.float64]] = []
+                for lons, lats in part:
+                    tx, ty = transformer.transform(
+                        np.asarray(lons, dtype=np.float64),
+                        np.asarray(lats, dtype=np.float64),
+                    )
+                    rings_coords.append(np.column_stack((tx, ty)))
+                poly_coords.append(rings_coords)
+            if len(poly_coords) == 1:
+                new_geoms.append({"type": "Polygon", "coordinates": poly_coords[0]})
+            else:
+                new_geoms.append({"type": "MultiPolygon", "coordinates": poly_coords})
+
+        return Regions(
+            new_geoms,
+            numbers=self._numbers,
+            names=self._names,
+            abbrevs=self._abbrevs,
+            name=self._name,
+            source=self._source,
+            overlap=self._overlap,
+            crs=str(target_crs),
+            iso_a3s=self._iso_a3s,
+            metadata=self._metadata,
+        )
+
     # ------------------------------------------------------------------
     # Masking API
     # ------------------------------------------------------------------
@@ -1188,19 +1642,32 @@ class Regions:
         overlap: bool | None = None,
         unstructured: bool = False,
         as_numpy: bool | None = None,
+        min_frac: float | None = None,
     ) -> Any:
-        """Create a 2D integer (``int16``/``int32``, ``-1`` sentinel) or ``float64`` region mask."""
+        """Create a 2D integer (``int16``/``int32``, ``-1`` sentinel), ``float64``, or ``str`` region mask."""
         effective_overlap = self._overlap if overlap is None else bool(overlap)
         if effective_overlap:
             raise ValueError(
                 "Creating a 2D mask with overlapping regions yields ambiguous results. "
                 "Use mask_3D() instead, or pass overlap=False to force overlap resolution."
             )
+        mf = _validate_min_frac(min_frac)
         opts = get_options()
-        wrap = True if wrap_lon is None else bool(wrap_lon)
+        wrap = self._resolve_wrap_lon(wrap_lon)
         parallel = bool(opts["parallel"])
         use_ov_res = self._effective_overlap_resolution(overlap)
         req_dtype, eff_fill = _normalize_mask_dtype(dtype, self._numbers, fill_value)
+        is_str_dtype = req_dtype == "str"
+        if is_str_dtype:
+            if flag in ("abbrevs", None):
+                str_labels = tuple(self._abbrevs)
+            elif flag == "names":
+                str_labels = tuple(self._names)
+            else:
+                raise ValueError(f"flag must be 'abbrevs', 'names', or None; got {flag!r}")
+        else:
+            str_labels = None
+        area_mode_eff = "planar" if (mf is not None and self._is_projected_crs()) else "spherical"
 
         # Dask spatial chunk fast path when lon_or_obj is a Dask-backed DataArray
         if (
@@ -1211,6 +1678,10 @@ class Regions:
         ):
             grid = extract_grid_coords(lon_or_obj, use_cf=use_cf, unstructured=unstructured)
             validate_bounds_and_crs(grid.lon, grid.lat, self.bounds_global, wrap, self._crs)
+            if mf is not None and grid.kind not in ("rectilinear", "curvilinear"):
+                raise NotImplementedError(
+                    f"min_frac is supported on 1D rectilinear and 2D curvilinear grids; got {grid.kind!r}"
+                )
             if grid.kind == "rectilinear":
                 lat_dim, lon_dim = grid.dims
                 chunksizes = getattr(lon_or_obj, "chunksizes", {})
@@ -1223,13 +1694,16 @@ class Regions:
                     grid.lon_source,
                     grid.lat_source,
                     mode="2d",
-                    map_numbers=True,
+                    map_numbers=not is_str_dtype,
                     fill_value=eff_fill,
                     dtype=req_dtype,
+                    area_mode=area_mode_eff,
                     edge_rule=edge_rule,
                     wrap_lon=wrap,
                     use_overlap_resolution=use_ov_res,
                     parallel=parallel,
+                    min_frac=mf,
+                    str_labels=str_labels,
                     spatial_chunks=spatial_chunks,
                 )
             if grid.kind == "unstructured":
@@ -1240,13 +1714,14 @@ class Regions:
                     self._prepared,
                     grid,
                     mode="2d",
-                    map_numbers=True,
+                    map_numbers=not is_str_dtype,
                     fill_value=eff_fill,
                     dtype=req_dtype,
                     edge_rule=edge_rule,
                     wrap_lon=wrap,
                     use_overlap_resolution=use_ov_res,
                     parallel=parallel,
+                    str_labels=str_labels,
                     cell_chunks=c_chunks,
                 )
             if grid.kind == "healpix":
@@ -1267,17 +1742,22 @@ class Regions:
                     cell_dim=cell_dim,
                     coords=grid.coords,
                     mode="2d",
-                    map_numbers=True,
+                    map_numbers=not is_str_dtype,
                     fill_value=eff_fill,
                     dtype=req_dtype,
                     edge_rule=edge_rule,
                     use_overlap_resolution=use_ov_res,
                     parallel=parallel,
+                    str_labels=str_labels,
                     cell_chunks=c_chunks,
                 )
         else:
             grid = extract_grid_coords(lon_or_obj, lat, use_cf=use_cf, unstructured=unstructured)
             validate_bounds_and_crs(grid.lon, grid.lat, self.bounds_global, wrap, self._crs)
+            if mf is not None and grid.kind not in ("rectilinear", "curvilinear"):
+                raise NotImplementedError(
+                    f"min_frac is supported on 1D rectilinear and 2D curvilinear grids; got {grid.kind!r}"
+                )
 
         if grid.kind == "healpix":
             assert grid.healpix_nside is not None
@@ -1285,23 +1765,39 @@ class Regions:
                 grid.healpix_nside,
                 nest=grid.healpix_nest,
                 cell_ids=grid.healpix_cell_ids,
-                req_dtype=req_dtype,
-                fill_value=eff_fill,
+                req_dtype="int32" if is_str_dtype else req_dtype,
+                map_numbers=not is_str_dtype,
+                fill_value=-1 if is_str_dtype else eff_fill,
                 edge_rule=edge_rule,
                 use_ov_res=use_ov_res,
                 parallel=parallel,
             )
         elif grid.kind == "rectilinear":
-            if req_dtype == "int16":
+            if is_str_dtype:
+                arr = self._prepared.mask_rectilinear_i32(
+                    grid.lon,
+                    grid.lat,
+                    map_numbers=False,
+                    fill_value=-1,
+                    area_mode=area_mode_eff,
+                    edge_rule=edge_rule,
+                    wrap_lon=wrap,
+                    use_overlap_resolution=use_ov_res,
+                    parallel=parallel,
+                    min_frac=mf,
+                )
+            elif req_dtype == "int16":
                 arr = self._prepared.mask_rectilinear_i16(
                     grid.lon,
                     grid.lat,
                     map_numbers=True,
                     fill_value=eff_fill,
+                    area_mode=area_mode_eff,
                     edge_rule=edge_rule,
                     wrap_lon=wrap,
                     use_overlap_resolution=use_ov_res,
                     parallel=parallel,
+                    min_frac=mf,
                 )
             elif req_dtype == "int32":
                 arr = self._prepared.mask_rectilinear_i32(
@@ -1309,32 +1805,51 @@ class Regions:
                     grid.lat,
                     map_numbers=True,
                     fill_value=eff_fill,
+                    area_mode=area_mode_eff,
                     edge_rule=edge_rule,
                     wrap_lon=wrap,
                     use_overlap_resolution=use_ov_res,
                     parallel=parallel,
+                    min_frac=mf,
                 )
             else:
                 arr = self._prepared.mask_rectilinear_f64(
                     grid.lon,
                     grid.lat,
                     map_numbers=True,
+                    area_mode=area_mode_eff,
                     edge_rule=edge_rule,
                     wrap_lon=wrap,
                     use_overlap_resolution=use_ov_res,
                     parallel=parallel,
+                    min_frac=mf,
                 )
         elif grid.kind == "curvilinear":
-            if req_dtype == "int16":
+            if is_str_dtype:
+                arr = self._prepared.mask_curvilinear_i32(
+                    grid.lon,
+                    grid.lat,
+                    map_numbers=False,
+                    fill_value=-1,
+                    area_mode=area_mode_eff,
+                    edge_rule=edge_rule,
+                    wrap_lon=wrap,
+                    use_overlap_resolution=use_ov_res,
+                    parallel=parallel,
+                    min_frac=mf,
+                )
+            elif req_dtype == "int16":
                 arr = self._prepared.mask_curvilinear_i16(
                     grid.lon,
                     grid.lat,
                     map_numbers=True,
                     fill_value=eff_fill,
+                    area_mode=area_mode_eff,
                     edge_rule=edge_rule,
                     wrap_lon=wrap,
                     use_overlap_resolution=use_ov_res,
                     parallel=parallel,
+                    min_frac=mf,
                 )
             elif req_dtype == "int32":
                 arr = self._prepared.mask_curvilinear_i32(
@@ -1342,23 +1857,38 @@ class Regions:
                     grid.lat,
                     map_numbers=True,
                     fill_value=eff_fill,
+                    area_mode=area_mode_eff,
                     edge_rule=edge_rule,
                     wrap_lon=wrap,
                     use_overlap_resolution=use_ov_res,
                     parallel=parallel,
+                    min_frac=mf,
                 )
             else:
                 arr = self._prepared.mask_curvilinear_f64(
                     grid.lon,
                     grid.lat,
                     map_numbers=True,
+                    area_mode=area_mode_eff,
+                    edge_rule=edge_rule,
+                    wrap_lon=wrap,
+                    use_overlap_resolution=use_ov_res,
+                    parallel=parallel,
+                    min_frac=mf,
+                )
+        else:
+            if is_str_dtype:
+                arr = self._prepared.mask_unstructured_i32(
+                    grid.lon,
+                    grid.lat,
+                    map_numbers=False,
+                    fill_value=-1,
                     edge_rule=edge_rule,
                     wrap_lon=wrap,
                     use_overlap_resolution=use_ov_res,
                     parallel=parallel,
                 )
-        else:
-            if req_dtype == "int16":
+            elif req_dtype == "int16":
                 arr = self._prepared.mask_unstructured_i16(
                     grid.lon,
                     grid.lat,
@@ -1393,6 +1923,10 @@ class Regions:
             if grid.kind == "nd" and grid.spatial_shape is not None:
                 arr = arr.reshape(grid.spatial_shape)
 
+        if is_str_dtype:
+            lut = np.asarray([*(str_labels or ()), ""], dtype=np.str_)
+            arr = lut[arr]
+
         if as_numpy is True:
             return arr
         if grid.is_xarray or as_numpy is False:
@@ -1406,7 +1940,7 @@ class Regions:
                     abbrevs=self._abbrevs,
                     names=self._names,
                     flag=flag,
-                    fill_value=None if req_dtype == "float64" else eff_fill,
+                    fill_value=None if req_dtype in ("float64", "str") else eff_fill,
                 )
         elif as_numpy is None:
             xr = _try_import_xarray()
@@ -1419,7 +1953,7 @@ class Regions:
                     abbrevs=self._abbrevs,
                     names=self._names,
                     flag=flag,
-                    fill_value=None if req_dtype == "float64" else eff_fill,
+                    fill_value=None if req_dtype in ("float64", "str") else eff_fill,
                 )
         return arr
 
@@ -1436,12 +1970,16 @@ class Regions:
         unstructured: bool = False,
         sparse: bool = False,
         as_numpy: bool | None = None,
+        min_frac: float | None = None,
+        index_coords: bool = False,
     ) -> Any:
         """Create a 3D ``(region, ...)`` boolean mask (or CSR :class:`SparseMask3D` when ``sparse=True``)."""
+        mf = _validate_min_frac(min_frac)
         opts = get_options()
-        wrap = True if wrap_lon is None else bool(wrap_lon)
+        wrap = self._resolve_wrap_lon(wrap_lon)
         parallel = bool(opts["parallel"])
         use_ov_res = self._effective_overlap_resolution(overlap)
+        area_mode_eff = "planar" if (mf is not None and self._is_projected_crs()) else "spherical"
 
         if (
             lat is None
@@ -1453,6 +1991,10 @@ class Regions:
         ):
             grid = extract_grid_coords(lon_or_obj, use_cf=use_cf, unstructured=unstructured)
             validate_bounds_and_crs(grid.lon, grid.lat, self.bounds_global, wrap, self._crs)
+            if mf is not None and grid.kind not in ("rectilinear", "curvilinear"):
+                raise NotImplementedError(
+                    f"min_frac is supported on 1D rectilinear and 2D curvilinear grids; got {grid.kind!r}"
+                )
             if grid.kind == "rectilinear":
                 lat_dim, lon_dim = grid.dims
                 chunksizes = getattr(lon_or_obj, "chunksizes", {})
@@ -1460,15 +2002,17 @@ class Regions:
                     tuple(chunksizes.get(lat_dim, (grid.lat.size,))),
                     tuple(chunksizes.get(lon_dim, (grid.lon.size,))),
                 )
-                return dask_mask_rectilinear(
+                da_out = dask_mask_rectilinear(
                     self._prepared,
                     grid.lon_source,
                     grid.lat_source,
                     mode="3d_bool",
+                    area_mode=area_mode_eff,
                     edge_rule=edge_rule,
                     wrap_lon=wrap,
                     use_overlap_resolution=use_ov_res,
                     parallel=parallel,
+                    min_frac=mf,
                     region_coords={
                         "region": ("region", np.asarray(self._numbers, dtype=np.int64)),
                         "abbrevs": ("region", np.asarray(self._abbrevs)),
@@ -1476,11 +2020,12 @@ class Regions:
                     },
                     spatial_chunks=spatial_chunks,
                 )
+                return set_region_indexes(da_out) if index_coords else da_out
             if grid.kind == "unstructured":
                 cell_dim = grid.dims[0]
                 chunksizes = getattr(lon_or_obj, "chunksizes", {})
                 c_chunks = tuple(chunksizes.get(cell_dim, (grid.lon.size,)))
-                return dask_mask_unstructured(
+                da_out = dask_mask_unstructured(
                     self._prepared,
                     grid,
                     mode="3d_bool",
@@ -1495,6 +2040,7 @@ class Regions:
                     },
                     cell_chunks=c_chunks,
                 )
+                return set_region_indexes(da_out) if index_coords else da_out
             if grid.kind == "healpix":
                 assert grid.healpix_nside is not None
                 cell_dim = grid.dims[0]
@@ -1505,7 +2051,7 @@ class Regions:
                     else 12 * grid.healpix_nside * grid.healpix_nside
                 )
                 c_chunks = tuple(chunksizes.get(cell_dim, (n_cells,)))
-                return dask_mask_healpix(
+                da_out = dask_mask_healpix(
                     self._prepared,
                     grid.healpix_nside,
                     nest=grid.healpix_nest,
@@ -1523,9 +2069,14 @@ class Regions:
                     },
                     cell_chunks=c_chunks,
                 )
+                return set_region_indexes(da_out) if index_coords else da_out
         else:
             grid = extract_grid_coords(lon_or_obj, lat, use_cf=use_cf, unstructured=unstructured)
             validate_bounds_and_crs(grid.lon, grid.lat, self.bounds_global, wrap, self._crs)
+            if mf is not None and grid.kind not in ("rectilinear", "curvilinear"):
+                raise NotImplementedError(
+                    f"min_frac is supported on 1D rectilinear and 2D curvilinear grids; got {grid.kind!r}"
+                )
 
         if sparse:
             if grid.kind != "rectilinear":
@@ -1534,10 +2085,12 @@ class Regions:
                 grid.lon,
                 grid.lat,
                 fractional=False,
+                area_mode=area_mode_eff,
                 edge_rule=edge_rule,
                 wrap_lon=wrap,
                 use_overlap_resolution=use_ov_res,
                 parallel=parallel,
+                min_frac=mf,
             )
 
         keep_indices: list[int]
@@ -1567,40 +2120,48 @@ class Regions:
                 keep_indices, arr = self._prepared.mask_rectilinear_3d_bool_active(
                     grid.lon,
                     grid.lat,
+                    area_mode=area_mode_eff,
                     edge_rule=edge_rule,
                     wrap_lon=wrap,
                     use_overlap_resolution=use_ov_res,
                     parallel=parallel,
+                    min_frac=mf,
                 )
             else:
                 keep_indices = list(range(len(self)))
                 arr = self._prepared.mask_rectilinear_3d_bool(
                     grid.lon,
                     grid.lat,
+                    area_mode=area_mode_eff,
                     edge_rule=edge_rule,
                     wrap_lon=wrap,
                     use_overlap_resolution=use_ov_res,
                     parallel=parallel,
+                    min_frac=mf,
                 )
         elif grid.kind == "curvilinear":
             if drop:
                 keep_indices, arr = self._prepared.mask_curvilinear_3d_bool_active(
                     grid.lon,
                     grid.lat,
+                    area_mode=area_mode_eff,
                     edge_rule=edge_rule,
                     wrap_lon=wrap,
                     use_overlap_resolution=use_ov_res,
                     parallel=parallel,
+                    min_frac=mf,
                 )
             else:
                 keep_indices = list(range(len(self)))
                 arr = self._prepared.mask_curvilinear_3d_bool(
                     grid.lon,
                     grid.lat,
+                    area_mode=area_mode_eff,
                     edge_rule=edge_rule,
                     wrap_lon=wrap,
                     use_overlap_resolution=use_ov_res,
                     parallel=parallel,
+                    min_frac=mf,
                 )
         else:
             if drop:
@@ -1637,6 +2198,7 @@ class Regions:
                     numbers=[self._numbers[i] for i in keep_indices],
                     abbrevs=[self._abbrevs[i] for i in keep_indices],
                     names=[self._names[i] for i in keep_indices],
+                    index_coords=index_coords,
                 )
         return arr
 
@@ -1647,6 +2209,7 @@ class Regions:
         nest: bool,
         cell_ids: NDArray[np.uint64] | None,
         req_dtype: str,
+        map_numbers: bool = True,
         fill_value: int,
         edge_rule: str,
         use_ov_res: bool,
@@ -1657,7 +2220,7 @@ class Regions:
                 nside,
                 nest=nest,
                 cell_ids=cell_ids,
-                map_numbers=True,
+                map_numbers=map_numbers,
                 fill_value=fill_value,
                 edge_rule=edge_rule,
                 use_overlap_resolution=use_ov_res,
@@ -1668,7 +2231,7 @@ class Regions:
                 nside,
                 nest=nest,
                 cell_ids=cell_ids,
-                map_numbers=True,
+                map_numbers=map_numbers,
                 fill_value=fill_value,
                 edge_rule=edge_rule,
                 use_overlap_resolution=use_ov_res,
@@ -1678,7 +2241,7 @@ class Regions:
             nside,
             nest=nest,
             cell_ids=cell_ids,
-            map_numbers=True,
+            map_numbers=map_numbers,
             edge_rule=edge_rule,
             use_overlap_resolution=use_ov_res,
             parallel=parallel,
@@ -1709,6 +2272,16 @@ class Regions:
         parallel = bool(opts["parallel"])
         use_ov_res = self._effective_overlap_resolution(overlap)
         req_dtype, eff_fill = _normalize_mask_dtype(dtype, self._numbers, fill_value)
+        is_str_dtype = req_dtype == "str"
+        if is_str_dtype:
+            if flag in ("abbrevs", None):
+                str_labels = tuple(self._abbrevs)
+            elif flag == "names":
+                str_labels = tuple(self._names)
+            else:
+                raise ValueError(f"flag must be 'abbrevs', 'names', or None; got {flag!r}")
+        else:
+            str_labels = None
         ids_np = (
             None
             if cell_ids is None
@@ -1725,12 +2298,13 @@ class Regions:
                 cell_dim="cell",
                 coords=coords,
                 mode="2d",
-                map_numbers=True,
+                map_numbers=not is_str_dtype,
                 fill_value=eff_fill,
                 dtype=req_dtype,
                 edge_rule=edge_rule,
                 use_overlap_resolution=use_ov_res,
                 parallel=parallel,
+                str_labels=str_labels,
                 cell_chunks=chunks,
             )
 
@@ -1738,12 +2312,16 @@ class Regions:
             int(nside),
             nest=bool(nest),
             cell_ids=ids_np,
-            req_dtype=req_dtype,
-            fill_value=eff_fill,
+            req_dtype="int32" if is_str_dtype else req_dtype,
+            map_numbers=not is_str_dtype,
+            fill_value=-1 if is_str_dtype else eff_fill,
             edge_rule=edge_rule,
             use_ov_res=use_ov_res,
             parallel=parallel,
         )
+        if is_str_dtype:
+            lut = np.asarray([*(str_labels or ()), ""], dtype=np.str_)
+            arr = lut[arr]
         if as_numpy is False:
             xr = _try_import_xarray()
             if xr is not None:
@@ -1768,7 +2346,7 @@ class Regions:
                     abbrevs=self._abbrevs,
                     names=self._names,
                     flag=flag,
-                    fill_value=None if req_dtype == "float64" else eff_fill,
+                    fill_value=None if req_dtype in ("float64", "str") else eff_fill,
                 )
         return arr
 
@@ -1788,10 +2366,11 @@ class Regions:
         dtype: Any = "float32",
         sparse: bool = False,
         as_numpy: bool | None = None,
+        index_coords: bool = False,
     ) -> Any:
         """Compute exact analytical cell-polygon fractional overlap in ``[0.0, 1.0]``."""
         opts = get_options()
-        wrap = True if wrap_lon is None else bool(wrap_lon)
+        wrap = self._resolve_wrap_lon(wrap_lon)
         parallel = bool(opts["parallel"])
         use_ov_res = self._effective_overlap_resolution(overlap)
 
@@ -1818,7 +2397,7 @@ class Regions:
                     tuple(chunksizes.get(lat_dim, (grid.lat.size,))),
                     tuple(chunksizes.get(lon_dim, (grid.lon.size,))),
                 )
-                return dask_mask_rectilinear(
+                da_out = dask_mask_rectilinear(
                     self._prepared,
                     grid.lon_source,
                     grid.lat_source,
@@ -1836,6 +2415,7 @@ class Regions:
                     },
                     spatial_chunks=spatial_chunks,
                 )
+                return set_region_indexes(da_out) if index_coords else da_out
 
         if lon_or_obj is None and lat is None and lon_b is not None and lat_b is not None:
             lb_arr = np.ascontiguousarray(np.asarray(getattr(lon_b, "data", lon_b)), dtype=np.float64)
@@ -1987,6 +2567,7 @@ class Regions:
                     numbers=[self._numbers[i] for i in keep_indices],
                     abbrevs=[self._abbrevs[i] for i in keep_indices],
                     names=[self._names[i] for i in keep_indices],
+                    index_coords=index_coords,
                 )
         return arr
 
@@ -1999,6 +2580,7 @@ class Regions:
         wrap_lon: bool | None = None,
         use_cf: bool | None = None,
         as_numpy: bool | None = None,
+        index_coords: bool = False,
     ) -> Any:
         """Drop-in alias using exact analytical ``mask_3D_frac`` (zero 10x10 supersampling bloat)."""
         return self.mask_3D_frac(
@@ -2009,6 +2591,7 @@ class Regions:
             wrap_lon=wrap_lon,
             use_cf=use_cf,
             as_numpy=as_numpy,
+            index_coords=index_coords,
         )
 
     # ------------------------------------------------------------------
@@ -2027,7 +2610,7 @@ class Regions:
         overlap: bool | None = None,
     ) -> ReductionPlan:
         opts = get_options()
-        wrap = True if wrap_lon is None else bool(wrap_lon)
+        wrap = self._resolve_wrap_lon(wrap_lon)
         parallel = bool(opts["parallel"])
         use_ov_res = self._effective_overlap_resolution(overlap)
         validate_bounds_and_crs(grid.lon, grid.lat, self.bounds_global, wrap, self._crs)
@@ -2171,6 +2754,7 @@ class Regions:
         drop: bool = False,
         ddof: int = 0,
         q: float | None = None,
+        index_coords: bool = False,
     ) -> Any:
         xr = _try_import_xarray()
         if not ds.data_vars:
@@ -2359,7 +2943,8 @@ class Regions:
                         q=q,
                     )
 
-        return xr.Dataset(out_vars, attrs=dict(ds.attrs))
+        ds_out = xr.Dataset(out_vars, attrs=dict(ds.attrs))
+        return set_region_indexes(ds_out) if index_coords else ds_out
 
     def _reduce(
         self,
@@ -2372,16 +2957,17 @@ class Regions:
         fractional: bool = False,
         area_mode: str = "spherical",
         edge_rule: str = "regionmask",
-        wrap_lon: bool | None = True,
+        wrap_lon: bool | None = None,
         overlap: bool | None = None,
         use_cf: bool | None = None,
         unstructured: bool = False,
         drop: bool = False,
         ddof: int = 0,
         q: float | None = None,
+        index_coords: bool = False,
     ) -> Any:
         opts = get_options()
-        wrap = True if wrap_lon is None else bool(wrap_lon)
+        wrap = self._resolve_wrap_lon(wrap_lon)
         parallel = bool(opts["parallel"])
         use_ov_res = self._effective_overlap_resolution(overlap)
 
@@ -2404,6 +2990,7 @@ class Regions:
                     drop=drop,
                     ddof=ddof,
                     q=q,
+                    index_coords=index_coords,
                 )
 
             grid = extract_grid_coords(
@@ -2424,7 +3011,7 @@ class Regions:
                 w_norm, cos_lat, eff_frac, eff_area_mode = _normalize_weights_for_grid(
                     weights, grid, fractional, area_mode
                 )
-                return dask_reduce(
+                da_res = dask_reduce(
                     self._prepared,
                     da_ordered,
                     grid,
@@ -2445,6 +3032,7 @@ class Regions:
                         "names": ("region", np.asarray(self._names)),
                     },
                 )
+                return set_region_indexes(da_res) if index_coords else da_res
 
             arr_np = np.asarray(da_ordered.data)
         else:
@@ -2565,6 +3153,7 @@ class Regions:
             da_ordered=da_ordered,
             lead_dims=lead_dims,
             orig_data=data,
+            index_coords=index_coords,
         )
 
     def regional_mean(
@@ -2577,11 +3166,12 @@ class Regions:
         fractional: bool = False,
         area_mode: str = "spherical",
         edge_rule: str = "regionmask",
-        wrap_lon: bool | None = True,
+        wrap_lon: bool | None = None,
         overlap: bool | None = None,
         use_cf: bool | None = None,
         unstructured: bool = False,
         drop: bool = False,
+        index_coords: bool = False,
     ) -> Any:
         """Compute fused NaN-safe weighted regional mean without materializing ``.where()`` copies."""
         return self._reduce(
@@ -2598,6 +3188,7 @@ class Regions:
             use_cf=use_cf,
             unstructured=unstructured,
             drop=drop,
+            index_coords=index_coords,
         )
 
     def regional_sum(
@@ -2610,11 +3201,12 @@ class Regions:
         fractional: bool = False,
         area_mode: str = "spherical",
         edge_rule: str = "regionmask",
-        wrap_lon: bool | None = True,
+        wrap_lon: bool | None = None,
         overlap: bool | None = None,
         use_cf: bool | None = None,
         unstructured: bool = False,
         drop: bool = False,
+        index_coords: bool = False,
     ) -> Any:
         """Compute fused NaN-safe weighted regional sum without materializing ``.where()`` copies."""
         return self._reduce(
@@ -2631,6 +3223,7 @@ class Regions:
             use_cf=use_cf,
             unstructured=unstructured,
             drop=drop,
+            index_coords=index_coords,
         )
 
     def regional_count(
@@ -2640,11 +3233,12 @@ class Regions:
         lat: Any = None,
         *,
         edge_rule: str = "regionmask",
-        wrap_lon: bool | None = True,
+        wrap_lon: bool | None = None,
         overlap: bool | None = None,
         use_cf: bool | None = None,
         unstructured: bool = False,
         drop: bool = False,
+        index_coords: bool = False,
     ) -> Any:
         """Count valid (non-NaN) grid cells per region without materializing ``.where()`` copies."""
         return self._reduce(
@@ -2660,6 +3254,7 @@ class Regions:
             use_cf=use_cf,
             unstructured=unstructured,
             drop=drop,
+            index_coords=index_coords,
         )
 
     def regional_std(
@@ -2673,11 +3268,12 @@ class Regions:
         fractional: bool = False,
         area_mode: str = "spherical",
         edge_rule: str = "regionmask",
-        wrap_lon: bool | None = True,
+        wrap_lon: bool | None = None,
         overlap: bool | None = None,
         use_cf: bool | None = None,
         unstructured: bool = False,
         drop: bool = False,
+        index_coords: bool = False,
     ) -> Any:
         """Compute fused NaN-safe weighted/unweighted regional standard deviation."""
         return self._reduce(
@@ -2695,6 +3291,7 @@ class Regions:
             unstructured=unstructured,
             drop=drop,
             ddof=ddof,
+            index_coords=index_coords,
         )
 
     def regional_var(
@@ -2708,11 +3305,12 @@ class Regions:
         fractional: bool = False,
         area_mode: str = "spherical",
         edge_rule: str = "regionmask",
-        wrap_lon: bool | None = True,
+        wrap_lon: bool | None = None,
         overlap: bool | None = None,
         use_cf: bool | None = None,
         unstructured: bool = False,
         drop: bool = False,
+        index_coords: bool = False,
     ) -> Any:
         """Compute fused NaN-safe weighted/unweighted regional variance."""
         return self._reduce(
@@ -2730,6 +3328,7 @@ class Regions:
             unstructured=unstructured,
             drop=drop,
             ddof=ddof,
+            index_coords=index_coords,
         )
 
     def regional_min(
@@ -2739,11 +3338,12 @@ class Regions:
         lat: Any = None,
         *,
         edge_rule: str = "regionmask",
-        wrap_lon: bool | None = True,
+        wrap_lon: bool | None = None,
         overlap: bool | None = None,
         use_cf: bool | None = None,
         unstructured: bool = False,
         drop: bool = False,
+        index_coords: bool = False,
     ) -> Any:
         """Compute fused NaN-safe regional minimum."""
         return self._reduce(
@@ -2759,6 +3359,7 @@ class Regions:
             use_cf=use_cf,
             unstructured=unstructured,
             drop=drop,
+            index_coords=index_coords,
         )
 
     def regional_max(
@@ -2768,11 +3369,12 @@ class Regions:
         lat: Any = None,
         *,
         edge_rule: str = "regionmask",
-        wrap_lon: bool | None = True,
+        wrap_lon: bool | None = None,
         overlap: bool | None = None,
         use_cf: bool | None = None,
         unstructured: bool = False,
         drop: bool = False,
+        index_coords: bool = False,
     ) -> Any:
         """Compute fused NaN-safe regional maximum."""
         return self._reduce(
@@ -2788,6 +3390,7 @@ class Regions:
             use_cf=use_cf,
             unstructured=unstructured,
             drop=drop,
+            index_coords=index_coords,
         )
 
     def regional_quantile(
@@ -2801,11 +3404,12 @@ class Regions:
         fractional: bool = False,
         area_mode: str = "spherical",
         edge_rule: str = "regionmask",
-        wrap_lon: bool | None = True,
+        wrap_lon: bool | None = None,
         overlap: bool | None = None,
         use_cf: bool | None = None,
         unstructured: bool = False,
         drop: bool = False,
+        index_coords: bool = False,
     ) -> Any:
         """Compute fused NaN-safe weighted/unweighted regional quantile in ``[0.0, 1.0]``."""
         if (
@@ -2831,6 +3435,7 @@ class Regions:
             unstructured=unstructured,
             drop=drop,
             q=float(q),
+            index_coords=index_coords,
         )
 
     # ------------------------------------------------------------------
@@ -2977,6 +3582,81 @@ def flatten_3D_mask(mask_3D: Any, *, dtype: Any = "int16", fill_value: int = -1)
         }
         return xr.DataArray(out, dims=spatial_dims, coords=spatial_coords, name="mask")
     return out
+
+
+def compare_regions(
+    left: Regions,
+    right: Regions,
+    lon_or_obj: Any,
+    lat: Any = None,
+    *,
+    wrap_lon: bool | None = None,
+    use_cf: bool | None = None,
+) -> dict[str, Any]:
+    """Compare two :class:`Regions` collections on a target grid (upstream ``regionmask#356``)."""
+    m_left = np.asarray(
+        left.mask_3D(lon_or_obj, lat, drop=False, wrap_lon=wrap_lon, use_cf=use_cf, as_numpy=True),
+        dtype=bool,
+    )
+    m_right = np.asarray(
+        right.mask_3D(lon_or_obj, lat, drop=False, wrap_lon=wrap_lon, use_cf=use_cf, as_numpy=True),
+        dtype=bool,
+    )
+
+    left_abbrevs_uniq = len(set(left._abbrevs)) == len(left)
+    right_abbrevs_uniq = len(set(right._abbrevs)) == len(right)
+    left_names_uniq = len(set(left._names)) == len(left)
+    right_names_uniq = len(set(right._names)) == len(right)
+
+    if left_abbrevs_uniq and right_abbrevs_uniq and (
+        bool(set(left._abbrevs) & set(right._abbrevs))
+        or not bool(set(left._numbers) & set(right._numbers))
+    ):
+        left_keys: list[Any] = list(left._abbrevs)
+        right_keys: list[Any] = list(right._abbrevs)
+    elif left_names_uniq and right_names_uniq and bool(set(left._names) & set(right._names)):
+        left_keys = list(left._names)
+        right_keys = list(right._names)
+    else:
+        left_keys = list(left._numbers)
+        right_keys = list(right._numbers)
+
+    left_map = {k: i for i, k in enumerate(left_keys)}
+    right_map = {k: j for j, k in enumerate(right_keys)}
+
+    only_in_left = [k for k in left_keys if k not in right_map]
+    only_in_right = [k for k in right_keys if k not in left_map]
+    common_keys = [k for k in left_keys if k in right_map]
+
+    spatial_shape = m_left.shape[1:]
+    diff_union = np.zeros(spatial_shape, dtype=bool)
+    per_region_iou: dict[Any, float] = {}
+    per_region_diff_cells: dict[Any, int] = {}
+
+    for k in common_keys:
+        a = m_left[left_map[k]]
+        b = m_right[right_map[k]]
+        diff_mask = a ^ b
+        diff_cnt = int(np.count_nonzero(diff_mask))
+        inter = int(np.count_nonzero(a & b))
+        union = int(np.count_nonzero(a | b))
+        per_region_iou[k] = 1.0 if union == 0 else inter / union
+        per_region_diff_cells[k] = diff_cnt
+        diff_union |= diff_mask
+
+    for k in only_in_left:
+        diff_union |= m_left[left_map[k]]
+    for k in only_in_right:
+        diff_union |= m_right[right_map[k]]
+
+    return {
+        "only_in_left": only_in_left,
+        "only_in_right": only_in_right,
+        "common_keys": common_keys,
+        "changed_cells": int(np.count_nonzero(diff_union)),
+        "per_region_iou": per_region_iou,
+        "per_region_diff_cells": per_region_diff_cells,
+    }
 
 
 def healpix_centers(

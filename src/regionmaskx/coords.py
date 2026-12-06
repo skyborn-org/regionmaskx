@@ -553,6 +553,8 @@ def dask_mask_rectilinear(
     wrap_lon: bool = True,
     use_overlap_resolution: bool = True,
     parallel: bool = True,
+    min_frac: float | None = None,
+    str_labels: tuple[str, ...] | None = None,
     region_coords: dict[str, Any] | None = None,
     spatial_chunks: tuple[tuple[int, ...], tuple[int, ...]] | None = None,
 ) -> Any:
@@ -578,46 +580,72 @@ def dask_mask_rectilinear(
     lon_dim = str(lon_da.dims[0])
 
     if mode == "2d":
-        np_dtype = {"int16": np.int16, "int32": np.int32, "float64": np.float64}[dtype]
+        if dtype == "str":
+            lut = np.asarray([*(str_labels or ()), ""], dtype=np.str_)
+            np_dtype: Any = lut.dtype
 
-        def _chunk_2d(lat_blk: np.ndarray, lon_blk: np.ndarray) -> np.ndarray:
-            if dtype == "int16":
-                return prepared.mask_rectilinear_i16(
+            def _chunk_2d_str(lat_blk: np.ndarray, lon_blk: np.ndarray) -> np.ndarray:
+                idx = prepared.mask_rectilinear_i32(
                     lon_blk,
                     lat_blk,
-                    map_numbers=map_numbers,
-                    fill_value=fill_value,
+                    map_numbers=False,
+                    fill_value=-1,
                     area_mode=area_mode,
                     edge_rule=edge_rule,
                     wrap_lon=wrap_lon,
                     use_overlap_resolution=use_overlap_resolution,
                     parallel=parallel,
+                    min_frac=min_frac,
                 )
-            if dtype == "int32":
-                return prepared.mask_rectilinear_i32(
+                return lut[idx]
+
+            _chunk_fn = _chunk_2d_str
+        else:
+            np_dtype = {"int16": np.int16, "int32": np.int32, "float64": np.float64}[dtype]
+
+            def _chunk_2d(lat_blk: np.ndarray, lon_blk: np.ndarray) -> np.ndarray:
+                if dtype == "int16":
+                    return prepared.mask_rectilinear_i16(
+                        lon_blk,
+                        lat_blk,
+                        map_numbers=map_numbers,
+                        fill_value=fill_value,
+                        area_mode=area_mode,
+                        edge_rule=edge_rule,
+                        wrap_lon=wrap_lon,
+                        use_overlap_resolution=use_overlap_resolution,
+                        parallel=parallel,
+                        min_frac=min_frac,
+                    )
+                if dtype == "int32":
+                    return prepared.mask_rectilinear_i32(
+                        lon_blk,
+                        lat_blk,
+                        map_numbers=map_numbers,
+                        fill_value=fill_value,
+                        area_mode=area_mode,
+                        edge_rule=edge_rule,
+                        wrap_lon=wrap_lon,
+                        use_overlap_resolution=use_overlap_resolution,
+                        parallel=parallel,
+                        min_frac=min_frac,
+                    )
+                return prepared.mask_rectilinear_f64(
                     lon_blk,
                     lat_blk,
                     map_numbers=map_numbers,
-                    fill_value=fill_value,
                     area_mode=area_mode,
                     edge_rule=edge_rule,
                     wrap_lon=wrap_lon,
                     use_overlap_resolution=use_overlap_resolution,
                     parallel=parallel,
+                    min_frac=min_frac,
                 )
-            return prepared.mask_rectilinear_f64(
-                lon_blk,
-                lat_blk,
-                map_numbers=map_numbers,
-                area_mode=area_mode,
-                edge_rule=edge_rule,
-                wrap_lon=wrap_lon,
-                use_overlap_resolution=use_overlap_resolution,
-                parallel=parallel,
-            )
+
+            _chunk_fn = _chunk_2d
 
         out_da = da.blockwise(
-            _chunk_2d,
+            _chunk_fn,
             "ij",
             lat_dask,
             "i",
@@ -651,6 +679,7 @@ def dask_mask_rectilinear(
                 wrap_lon=wrap_lon,
                 use_overlap_resolution=use_overlap_resolution,
                 parallel=parallel,
+                min_frac=min_frac,
             )
         if out_dtype is np.float64:
             return prepared.mask_rectilinear_3d_frac_f64(
@@ -707,6 +736,7 @@ def dask_mask_unstructured(
     wrap_lon: bool = True,
     use_overlap_resolution: bool = True,
     parallel: bool = True,
+    str_labels: tuple[str, ...] | None = None,
     region_coords: dict[str, Any] | None = None,
     cell_chunks: tuple[int, ...] | int | None = None,
 ) -> Any:
@@ -727,46 +757,68 @@ def dask_mask_unstructured(
     lat_dask = da.from_array(grid.lat, chunks=chunks_1d)
 
     if mode == "2d":
-        np_dtype = {"int16": np.int16, "int32": np.int32, "float64": np.float64}[dtype]
+        if dtype == "str":
+            lut = np.asarray([*(str_labels or ()), ""], dtype=np.str_)
+            np_dtype: Any = lut.dtype
 
-        def _chunk_1d(lon_blk: np.ndarray, lat_blk: np.ndarray) -> np.ndarray:
-            if dtype == "int16":
-                return prepared.mask_unstructured_i16(
+            def _chunk_1d_str(lon_blk: np.ndarray, lat_blk: np.ndarray) -> np.ndarray:
+                idx = prepared.mask_unstructured_i32(
                     lon_blk,
                     lat_blk,
-                    map_numbers=map_numbers,
-                    fill_value=fill_value,
+                    map_numbers=False,
+                    fill_value=-1,
                     area_mode=area_mode,
                     edge_rule=edge_rule,
                     wrap_lon=wrap_lon,
                     use_overlap_resolution=use_overlap_resolution,
                     parallel=parallel,
                 )
-            if dtype == "int32":
-                return prepared.mask_unstructured_i32(
+                return lut[idx]
+
+            _chunk_1d_fn = _chunk_1d_str
+        else:
+            np_dtype = {"int16": np.int16, "int32": np.int32, "float64": np.float64}[dtype]
+
+            def _chunk_1d(lon_blk: np.ndarray, lat_blk: np.ndarray) -> np.ndarray:
+                if dtype == "int16":
+                    return prepared.mask_unstructured_i16(
+                        lon_blk,
+                        lat_blk,
+                        map_numbers=map_numbers,
+                        fill_value=fill_value,
+                        area_mode=area_mode,
+                        edge_rule=edge_rule,
+                        wrap_lon=wrap_lon,
+                        use_overlap_resolution=use_overlap_resolution,
+                        parallel=parallel,
+                    )
+                if dtype == "int32":
+                    return prepared.mask_unstructured_i32(
+                        lon_blk,
+                        lat_blk,
+                        map_numbers=map_numbers,
+                        fill_value=fill_value,
+                        area_mode=area_mode,
+                        edge_rule=edge_rule,
+                        wrap_lon=wrap_lon,
+                        use_overlap_resolution=use_overlap_resolution,
+                        parallel=parallel,
+                    )
+                return prepared.mask_unstructured_f64(
                     lon_blk,
                     lat_blk,
                     map_numbers=map_numbers,
-                    fill_value=fill_value,
                     area_mode=area_mode,
                     edge_rule=edge_rule,
                     wrap_lon=wrap_lon,
                     use_overlap_resolution=use_overlap_resolution,
                     parallel=parallel,
                 )
-            return prepared.mask_unstructured_f64(
-                lon_blk,
-                lat_blk,
-                map_numbers=map_numbers,
-                area_mode=area_mode,
-                edge_rule=edge_rule,
-                wrap_lon=wrap_lon,
-                use_overlap_resolution=use_overlap_resolution,
-                parallel=parallel,
-            )
+
+            _chunk_1d_fn = _chunk_1d
 
         out_da = da.blockwise(
-            _chunk_1d,
+            _chunk_1d_fn,
             "i",
             lon_dask,
             "i",
@@ -832,6 +884,7 @@ def dask_mask_healpix(
     edge_rule: str = "regionmask",
     use_overlap_resolution: bool = True,
     parallel: bool = True,
+    str_labels: tuple[str, ...] | None = None,
     region_coords: dict[str, Any] | None = None,
     cell_chunks: tuple[int, ...] | int = 65_536,
 ) -> Any:
@@ -846,44 +899,66 @@ def dask_mask_healpix(
         ids_dask = da.from_array(np.ascontiguousarray(cell_ids, dtype=np.uint64), chunks=cell_chunks)
 
     if mode == "2d":
-        np_dtype = {"int16": np.int16, "int32": np.int32, "float64": np.float64}[dtype]
+        if dtype == "str":
+            lut = np.asarray([*(str_labels or ()), ""], dtype=np.str_)
+            np_dtype: Any = lut.dtype
 
-        def _hp_chunk_2d(id_blk: np.ndarray) -> np.ndarray:
-            id_u64 = np.ascontiguousarray(id_blk, dtype=np.uint64)
-            if dtype == "int16":
-                return prepared.mask_healpix_i16(
+            def _hp_chunk_2d_str(id_blk: np.ndarray) -> np.ndarray:
+                id_u64 = np.ascontiguousarray(id_blk, dtype=np.uint64)
+                idx = prepared.mask_healpix_i32(
                     nside,
                     nest=nest,
                     cell_ids=id_u64,
-                    map_numbers=map_numbers,
-                    fill_value=fill_value,
+                    map_numbers=False,
+                    fill_value=-1,
                     edge_rule=edge_rule,
                     use_overlap_resolution=use_overlap_resolution,
                     parallel=parallel,
                 )
-            if dtype == "int32":
-                return prepared.mask_healpix_i32(
+                return lut[idx]
+
+            _hp_2d_fn = _hp_chunk_2d_str
+        else:
+            np_dtype = {"int16": np.int16, "int32": np.int32, "float64": np.float64}[dtype]
+
+            def _hp_chunk_2d(id_blk: np.ndarray) -> np.ndarray:
+                id_u64 = np.ascontiguousarray(id_blk, dtype=np.uint64)
+                if dtype == "int16":
+                    return prepared.mask_healpix_i16(
+                        nside,
+                        nest=nest,
+                        cell_ids=id_u64,
+                        map_numbers=map_numbers,
+                        fill_value=fill_value,
+                        edge_rule=edge_rule,
+                        use_overlap_resolution=use_overlap_resolution,
+                        parallel=parallel,
+                    )
+                if dtype == "int32":
+                    return prepared.mask_healpix_i32(
+                        nside,
+                        nest=nest,
+                        cell_ids=id_u64,
+                        map_numbers=map_numbers,
+                        fill_value=fill_value,
+                        edge_rule=edge_rule,
+                        use_overlap_resolution=use_overlap_resolution,
+                        parallel=parallel,
+                    )
+                return prepared.mask_healpix_f64(
                     nside,
                     nest=nest,
                     cell_ids=id_u64,
                     map_numbers=map_numbers,
-                    fill_value=fill_value,
                     edge_rule=edge_rule,
                     use_overlap_resolution=use_overlap_resolution,
                     parallel=parallel,
                 )
-            return prepared.mask_healpix_f64(
-                nside,
-                nest=nest,
-                cell_ids=id_u64,
-                map_numbers=map_numbers,
-                edge_rule=edge_rule,
-                use_overlap_resolution=use_overlap_resolution,
-                parallel=parallel,
-            )
+
+            _hp_2d_fn = _hp_chunk_2d
 
         out_da = da.blockwise(
-            _hp_chunk_2d,
+            _hp_2d_fn,
             "i",
             ids_dask,
             "i",
@@ -979,7 +1054,7 @@ def dask_reduce(
     import xarray as xr
 
     dask_arr = da_ordered.data
-    n_reg = len(prepared)
+    n_reg = len(prepared) if prepared is not None else rs_plan.n_regions
     if grid.kind in ("unstructured", "healpix"):
         sdim = 1
     elif grid.kind == "nd" and grid.spatial_shape is not None:
@@ -1146,7 +1221,9 @@ def dask_reduce(
                 dtype=np.float64,
                 meta=np.empty((0,) * (n_lead + 1), dtype=np.float64),
             )
-    elif grid.kind in ("rectilinear", "curvilinear") and fractional:
+    elif (grid.kind in ("rectilinear", "curvilinear") and fractional) or (
+        prepared is None and rs_plan is not None and grid.kind in ("rectilinear", "curvilinear")
+    ):
         # Exact full-grid cell-edge fractional overlap sliced lazily per (lat, lon) chunk
         # so non-uniform grids and size-1 chunks remain bit-identical to eager reduction.
         w_raw_frac = getattr(weights, "data", weights) if weights is not None else None

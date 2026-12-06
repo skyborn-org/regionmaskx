@@ -1,0 +1,511 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>regionmaskx — Pure-Rust Spatial Masking &amp; Zonal Stats</title>
+  <meta name="description" content="Pure-Rust drop-in replacement for regionmask. Exact analytical fractional overlap, zero GDAL/GEOS, 16 offline RMXR v2 datasets, native HEALPix, lazy Dask streaming, and 2,070x faster fused reductions." />
+  <link rel="icon" type="image/svg+xml" href="assets/regionmaskx-logo.svg?v=0.1.0" />
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" />
+
+  <link rel="stylesheet" href="styles.css?v=0.1.0" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('regionmaskx-theme');
+        var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+        document.documentElement.setAttribute('data-theme', saved || (prefersDark ? 'dark' : 'light'));
+      } catch (e) {}
+    })();
+  </script>
+</head>
+<body>
+
+  <!-- Sticky 48px Liquid-Glass Topbar -->
+  <header class="topbar">
+    <div class="rail topbar-inner">
+      <div class="topbar-left">
+        <a href="#regionmaskx" class="brand-cell" aria-label="regionmaskx home">
+          <img src="assets/regionmaskx-logo.svg?v=0.1.0" alt="regionmaskx" width="26" height="26" />
+        </a>
+        <nav class="topbar-nav" aria-label="Primary navigation">
+          <a href="#regionmaskx" class="nav-link hud-label is-active" data-section="regionmaskx" data-i18n="nav.hero">REGIONMASKX</a>
+          <a href="#highlights" class="nav-link hud-label" data-section="highlights" data-i18n="nav.highlights">HIGHLIGHTS</a>
+          <a href="#architecture" class="nav-link hud-label" data-section="architecture" data-i18n="nav.arch">ARCHITECTURE</a>
+          <a href="#benchmarks" class="nav-link hud-label" data-section="benchmarks" data-i18n="nav.benchmarks">BENCHMARKS</a>
+          <a href="#code" class="nav-link hud-label" data-section="code" data-i18n="nav.code">CODE</a>
+          <a href="#reference" class="nav-link hud-label" data-section="reference" data-i18n="nav.ref">API &amp; INSTALL</a>
+        </nav>
+      </div>
+
+      <div class="topbar-right">
+        <div class="seg-group" role="group" aria-label="Language switcher">
+          <button type="button" id="lang-en" class="seg-btn hud-label is-active" data-lang="en">EN</button>
+          <button type="button" id="lang-zh" class="seg-btn hud-label" data-lang="zh">中文</button>
+        </div>
+        <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" title="Toggle theme">
+          <span id="theme-icon" aria-hidden="true">◐</span>
+        </button>
+        <a class="github-cta hud-label" href="https://github.com/skyborn-org/regionmaskx" target="_blank" rel="noopener noreferrer">
+          <span>GITHUB</span>
+          <span aria-hidden="true">↗</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- 01 / REGIONMASKX -->
+    <section id="regionmaskx" class="section-band section-band--hero" data-anchor-label="REGIONMASKX">
+      <div class="rail">
+        <div class="eyebrow-bar">
+          <span class="eyebrow-bar__left hud-label" data-i18n="eye.hero">01 / REGIONMASKX</span>
+          <span class="eyebrow-bar__right hud-label" data-i18n="eye.heroMeta">PURE RUST · ZERO GDAL/GEOS · V0.1.0</span>
+        </div>
+
+        <div class="section-body section-body--hero">
+          <img class="hero-emblem" src="assets/regionmaskx-logo.svg?v=0.1.0" alt="regionmaskx emblem" width="128" height="128" />
+
+          <div class="hero-tag">
+            <span class="hero-tag__name">regionmask<span class="hero-tag__accent">x</span></span>
+          </div>
+
+          <h1 class="display-title display-title--hero" data-i18n="hero.title">
+            Spatial masks, <span class="accent">analytical &amp; fused</span> in pure Rust.
+          </h1>
+
+          <p class="hero-sub" data-i18n="hero.sub">
+            Drop-in regionmask replacement for NumPy, xarray, Dask, and HEALPix grids—delivering exact spherical fractional overlap, 16 offline RMXR v2 datasets, and up to 2,070× faster fused zonal stats with zero GDAL or GEOS installs.
+          </p>
+
+          <div class="hero-actions">
+            <a href="#reference" class="invert-block invert-block--primary hud-label" data-i18n="hero.ctaInstall">PIP INSTALL REGIONMASKX</a>
+            <button type="button" id="open-video-modal" class="invert-block hud-label" data-i18n="hero.ctaVideo">▶ WATCH 1080P60 REEL</button>
+            <a href="https://github.com/skyborn-org/regionmaskx" class="invert-block hud-label" target="_blank" rel="noopener noreferrer" data-i18n="hero.ctaGithub">VIEW ON GITHUB ↗</a>
+          </div>
+
+          <p class="hero-meta hud-label" data-i18n="hero.meta">APACHE-2.0 · &lt; 3 MIB WHEEL · MACOS · LINUX · WINDOWS</p>
+
+          <figure class="promo-stage">
+            <div class="promo-stage__bar">
+              <span class="hud-label" data-i18n="hero.reelLabel">SHOWCASE PREVIEW · ANIMATED LOOP</span>
+              <div class="promo-stage__controls">
+                <button type="button" id="stage-play-mp4" class="stage-mini-btn hud-label" data-i18n="hero.reelPlayBtn">PLAY 1080P60 MP4 + SOUND ▶</button>
+                <span class="hud-label promo-stage__meta" data-i18n="hero.reelMeta">ZERO GDAL/GEOS · 16 DATASETS</span>
+              </div>
+            </div>
+            <div class="promo-media-wrap">
+              <img class="promo-gif" src="assets/regionmaskx-demo.gif" alt="regionmaskx animated spatial masking and benchmark showcase" loading="eager" />
+            </div>
+            <figcaption class="promo-stage__cap" data-i18n="hero.reelCap">
+              Latitude scanline rasterization, Sutherland–Hodgman analytical clipping, Gorski HEALPix quadtree (12.58M cells in 507 ms), 16 offline RMXR v2 datasets, and 2,070× faster CESM2LE AR6 zonal statistics.
+            </figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <!-- 02 / HIGHLIGHTS -->
+    <section id="highlights" class="section-band" data-anchor-label="HIGHLIGHTS">
+      <div class="rail">
+        <div class="rail-ticks" aria-hidden="true">
+          <span class="tick tick--left"></span>
+          <span class="tick tick--right"></span>
+        </div>
+        <div class="eyebrow-bar">
+          <span class="eyebrow-bar__left hud-label" data-i18n="eye.highlights">02 / HIGHLIGHTS</span>
+          <span class="eyebrow-bar__right hud-label" data-i18n="eye.highlightsMeta">ZERO C LIBS · 13.6 MS IMPORT</span>
+        </div>
+
+        <div class="section-body">
+          <div class="section-head">
+            <h2 class="display-title" data-i18n="hl.title">Built for <span class="accent">climate scale.</span></h2>
+            <p class="section-lead" data-i18n="hl.lead">Eliminates C geospatial stacks, online pooch downloads, and float64 NaN memory blowups.</p>
+          </div>
+
+          <div class="hairline-grid">
+            <article class="hairline-cell">
+              <span class="cell-num hud-label">01</span>
+              <h3 class="cell-title" data-i18n="hl.c1Title">Zero GDAL / GEOS / PROJ</h3>
+              <p class="cell-desc" data-i18n="hl.c1Desc">4-crate pure-Rust wheel (&lt; 3 MiB) with numpy as the only required dependency and strict PEP 562 lazy imports (~13.6 ms cold startup).</p>
+            </article>
+            <article class="hairline-cell">
+              <span class="cell-num hud-label">02</span>
+              <h3 class="cell-title" data-i18n="hl.c2Title">16 Offline RMXR v2 Packs</h3>
+              <p class="cell-desc" data-i18n="hl.c2Desc">Bundles AR6, Giorgi, SREX, PRUDENCE, Natural Earth 110m/50m, climate_indices, continents, and htap with BLAKE3 verification and &lt; 0.6 ms lazy decode.</p>
+            </article>
+            <article class="hairline-cell">
+              <span class="cell-num hud-label">03</span>
+              <h3 class="cell-title" data-i18n="hl.c3Title">Exact Fractional &amp; min_frac</h3>
+              <p class="cell-desc" data-i18n="hl.c3Desc">Analytical Sutherland–Hodgman clipping in planar and spherical (y = sin lat) modes across float32/float64 (&lt; 1e-14 conservation), curvilinear quads, and min_frac thresholds.</p>
+            </article>
+            <article class="hairline-cell">
+              <span class="cell-num hud-label">04</span>
+              <h3 class="cell-title" data-i18n="hl.c4Title">Fused Zonal Stats &amp; Dask</h3>
+              <p class="cell-desc" data-i18n="hl.c4Desc">GIL-released regional mean, sum, count, std, var, min, max, and quantile over contiguous or strided (t, lon, lat) arrays, ReductionPlan.from_mask_array, and lazy Dask blockwise streaming.</p>
+            </article>
+            <article class="hairline-cell">
+              <span class="cell-num hud-label">05</span>
+              <h3 class="cell-title" data-i18n="hl.c5Title">Native HEALPix &amp; UGRID</h3>
+              <p class="cell-desc" data-i18n="hl.c5Desc">Gorski nested quadtree (12.58M zoom=10 cells in 507 ms with zero lon/lat alloc), 8×8 curvilinear fast-fill, N-D swaths, and CF/ICON/MPAS/UGRID auto-detection.</p>
+            </article>
+            <article class="hairline-cell">
+              <span class="cell-num hud-label">06</span>
+              <h3 class="cell-title" data-i18n="hl.c6Title">China Maps, Packs &amp; _OneRegion</h3>
+              <p class="cell-desc" data-i18n="hl.c6Desc">Pure-Rust .shp/.geojson ingestion, compile_pack with gcj02_to_wgs84, clip_by_region, add_mini_axes, add_nine_dash_line, _OneRegion methods, to_crs, and compare_regions.</p>
+            </article>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 03 / ARCHITECTURE & 16-DATASET CATALOG -->
+    <section id="architecture" class="section-band" data-anchor-label="ARCHITECTURE">
+      <div class="rail">
+        <div class="rail-ticks" aria-hidden="true">
+          <span class="tick tick--left"></span>
+          <span class="tick tick--right"></span>
+        </div>
+        <div class="eyebrow-bar">
+          <span class="eyebrow-bar__left hud-label" data-i18n="eye.arch">03 / ARCHITECTURE</span>
+          <span class="eyebrow-bar__right hud-label" data-i18n="eye.archMeta">4 RUST CRATES · RMXR V2 · 16 DATASETS</span>
+        </div>
+
+        <div class="section-body">
+          <div class="section-head">
+            <h2 class="display-title" data-i18n="arch.title">Pure-Rust <span class="accent">pipeline.</span></h2>
+            <p class="section-lead" data-i18n="arch.lead">Lazy TOC decoding, spatial R-tree pruning, zero-copy strided gathers, and parallel fused reductions.</p>
+          </div>
+
+          <figure class="plate-frame">
+            <img id="arch-plate" src="assets/architecture-pipeline.svg" alt="regionmaskx 4-stage pure-Rust spatial masking and zonal reduction pipeline" width="960" height="280" loading="lazy" />
+          </figure>
+
+          <div class="catalog-shell" id="dataset-catalog">
+            <div class="catalog-bar">
+              <div class="catalog-filters" role="tablist" aria-label="Dataset category filter">
+                <button type="button" class="cat-btn hud-label is-active" data-cat="all" data-i18n="cat.all">ALL (16)</button>
+                <button type="button" class="cat-btn hud-label" data-cat="climate" data-i18n="cat.climate">CLIMATE &amp; INDICES (9)</button>
+                <button type="button" class="cat-btn hud-label" data-cat="ne512" data-i18n="cat.ne512">NATURAL EARTH 5.1.2 (6)</button>
+                <button type="button" class="cat-btn hud-label" data-cat="ne500" data-i18n="cat.ne500">NATURAL EARTH 5.0.0 (1)</button>
+              </div>
+              <input type="search" id="dataset-search" class="catalog-search" placeholder="Filter datasets (e.g. ar6, htap, countries)..." aria-label="Filter offline datasets" />
+            </div>
+
+            <div class="table-wrap table-wrap--embedded">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th class="hud-label" data-i18n="ctab.id">Dataset ID / Attribute</th>
+                    <th class="num hud-label" data-i18n="ctab.regions">Regions</th>
+                    <th class="hud-label" data-i18n="ctab.cat">Category</th>
+                    <th class="hud-label" data-i18n="ctab.desc">Coverage &amp; Notes</th>
+                  </tr>
+                </thead>
+                <tbody id="catalog-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 04 / BENCHMARKS -->
+    <section id="benchmarks" class="section-band" data-anchor-label="BENCHMARKS">
+      <div class="rail">
+        <div class="rail-ticks" aria-hidden="true">
+          <span class="tick tick--left"></span>
+          <span class="tick tick--right"></span>
+        </div>
+        <div class="eyebrow-bar">
+          <span class="eyebrow-bar__left hud-label" data-i18n="eye.benchmarks">04 / BENCHMARKS</span>
+          <span class="eyebrow-bar__right hud-label" data-i18n="eye.benchmarksMeta">40-CORE X86_64 LINUX · ISOLATED RSS</span>
+        </div>
+
+        <div class="section-body">
+          <div class="section-head">
+            <h2 class="display-title" data-i18n="bench.title">2,070× faster. <span class="accent">27× less RAM.</span></h2>
+            <p class="section-lead" data-i18n="bench.lead">Verified against regionmask 0.13.0 (xarray 2026.2.0, numpy 2.4.2) in isolated child processes on a 40-core x86_64 Linux server.</p>
+          </div>
+
+          <figure class="plate-frame">
+            <img id="bench-plate" src="assets/benchmarks.svg" alt="regionmaskx vs regionmask 0.13.0 speedup and peak memory benchmarks" width="900" height="360" loading="lazy" />
+          </figure>
+
+          <!-- Interactive Benchmark Explorer -->
+          <div class="explorer-shell" id="bench-explorer">
+            <div class="explorer-bar">
+              <span class="hud-label explorer-title" data-i18n="bexp.title">INTERACTIVE BENCHMARK EXPLORER</span>
+              <div class="seg-group" role="group" aria-label="Benchmark metric mode">
+                <button type="button" class="seg-btn hud-label is-active" data-bench-mode="speedup" data-i18n="bexp.speedup">SPEEDUP (×)</button>
+                <button type="button" class="seg-btn hud-label" data-bench-mode="rss" data-i18n="bexp.rss">PEAK RSS (MIB)</button>
+              </div>
+            </div>
+            <div id="bench-bars" class="bench-bars"></div>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th class="hud-label" data-i18n="btab.workload">Workload</th>
+                  <th class="num hud-label" data-i18n="btab.legacy">regionmask 0.13.0</th>
+                  <th class="num hud-label" data-i18n="btab.rmx">regionmaskx</th>
+                  <th class="num hud-label" data-i18n="btab.speedup">Speedup</th>
+                  <th class="num hud-label" data-i18n="btab.rss">RSS Saving</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>CESM2LE AR6 mean <code>(600, 192, 288)</code> · 58 regions</td>
+                  <td class="num">22.91 s / 17,152 MiB</td>
+                  <td class="num val-strong">11.06 ms / 629.8 MiB</td>
+                  <td class="num val-teal">2,070×</td>
+                  <td class="num val-teal">27.2×</td>
+                </tr>
+                <tr>
+                  <td>CESM2LE AR6 std (<code>ddof=1</code>) · 58 regions</td>
+                  <td class="num">46.98 s / 932.3 MiB</td>
+                  <td class="num val-strong">23.61 ms / 599.0 MiB</td>
+                  <td class="num val-teal">1,990×</td>
+                  <td class="num val-teal">1.6×</td>
+                </tr>
+                <tr>
+                  <td>CESM2LE AR6 quantile (<code>q=0.9</code>) · 58 regions</td>
+                  <td class="num">22.65 s / 616.3 MiB</td>
+                  <td class="num val-strong">84.07 ms / 598.7 MiB</td>
+                  <td class="num val-teal">269×</td>
+                  <td class="num">1.0×</td>
+                </tr>
+                <tr>
+                  <td>0.25° <code>ar6.all</code> analytical <code>mask_3D_frac</code></td>
+                  <td class="num">35.77 s / 13,274 MiB</td>
+                  <td class="num val-strong">0.146 s / 576.1 MiB</td>
+                  <td class="num val-teal">245×</td>
+                  <td class="num val-teal">23.0×</td>
+                </tr>
+                <tr>
+                  <td>0.1° MODIS strided <code>(3, 3600, 1800)</code> · CN + IN</td>
+                  <td class="num">4.71 s / 2,370 MiB</td>
+                  <td class="num val-strong">28.96 ms / 462.3 MiB</td>
+                  <td class="num val-teal">163×</td>
+                  <td class="num val-teal">5.1×</td>
+                </tr>
+                <tr>
+                  <td>0.1° global <code>countries_50</code> (242) 2D <code>mask</code></td>
+                  <td class="num">1.15 s / 475.8 MiB</td>
+                  <td class="num val-strong">20.4 ms / 173.1 MiB</td>
+                  <td class="num val-teal">56×</td>
+                  <td class="num val-teal">2.7×</td>
+                </tr>
+                <tr>
+                  <td>Native HEALPix <code>zoom=10</code> (12.58M cells)</td>
+                  <td class="num">—</td>
+                  <td class="num val-strong">507 ms / 182.7 MiB</td>
+                  <td class="num val-teal">0 lon/lat alloc</td>
+                  <td class="num val-teal">Quadtree</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 05 / CODE -->
+    <section id="code" class="section-band" data-anchor-label="CODE">
+      <div class="rail">
+        <div class="rail-ticks" aria-hidden="true">
+          <span class="tick tick--left"></span>
+          <span class="tick tick--right"></span>
+        </div>
+        <div class="eyebrow-bar">
+          <span class="eyebrow-bar__left hud-label" data-i18n="eye.code">05 / CODE</span>
+          <span class="eyebrow-bar__right hud-label" data-i18n="eye.codeMeta">6 WORKFLOWS · DROP-IN TO HEALPIX</span>
+        </div>
+
+        <div class="section-body">
+          <div class="section-head">
+            <h2 class="display-title" data-i18n="code.title">Familiar API, <span class="accent">modern primitives.</span></h2>
+            <p class="section-lead" data-i18n="code.lead">Switch examples below to explore drop-in migration, fused reductions, Dask streaming, HEALPix, China cartography, and _OneRegion.</p>
+          </div>
+
+          <div class="code-shell">
+            <div class="code-tabs-bar">
+              <div class="code-tabs" role="tablist" aria-label="Code examples">
+                <button type="button" class="code-tab hud-label is-active" role="tab" aria-selected="true" data-tab="migrate" data-i18n="tab.migrate">Drop-in Migration</button>
+                <button type="button" class="code-tab hud-label" role="tab" aria-selected="false" data-tab="zonal" data-i18n="tab.zonal">Fused Stats &amp; from_mask_array</button>
+                <button type="button" class="code-tab hud-label" role="tab" aria-selected="false" data-tab="dask" data-i18n="tab.dask">Lazy Dask</button>
+                <button type="button" class="code-tab hud-label" role="tab" aria-selected="false" data-tab="healpix" data-i18n="tab.healpix">HEALPix &amp; UGRID</button>
+                <button type="button" class="code-tab hud-label" role="tab" aria-selected="false" data-tab="china" data-i18n="tab.china">China Map &amp; compile_pack</button>
+                <button type="button" class="code-tab hud-label" role="tab" aria-selected="false" data-tab="oneregion" data-i18n="tab.oneregion">_OneRegion &amp; min_frac</button>
+              </div>
+              <button type="button" id="copy-code-btn" class="copy-btn hud-label" data-i18n="btn.copy">COPY</button>
+            </div>
+
+            <pre class="code-pre"><code id="code-display"></code></pre>
+            <div id="code-foot" class="code-foot"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 06 / API REFERENCE & GET IT -->
+    <section id="reference" class="section-band" data-anchor-label="API & INSTALL">
+      <div class="rail">
+        <div class="rail-ticks" aria-hidden="true">
+          <span class="tick tick--left"></span>
+          <span class="tick tick--right"></span>
+        </div>
+        <div class="eyebrow-bar">
+          <span class="eyebrow-bar__left hud-label" data-i18n="eye.ref">06 / API &amp; INSTALL</span>
+          <span class="eyebrow-bar__right hud-label" data-i18n="eye.refMeta">4-CRATE ARCHITECTURE · PYPI · APACHE-2.0</span>
+        </div>
+
+        <div class="section-body">
+          <div class="section-head">
+            <h2 class="display-title" data-i18n="ref.title">API &amp; <span class="accent">installation.</span></h2>
+            <p class="section-lead" data-i18n="ref.lead">Self-contained wheels for macOS, Linux, and Windows (Python 3.10–3.15). Only numpy required.</p>
+          </div>
+
+          <div class="split-grid" style="margin-bottom: 1px;">
+            <div class="split-panel">
+              <h3 class="split-panel__head hud-label" data-i18n="ref.apiHead">PUBLIC PYTHON API</h3>
+              <div class="spec-list">
+                <div class="spec-row">
+                  <span class="spec-row__key">Regions &amp; _OneRegion</span>
+                  <span class="spec-row__val">mask(dtype=int16/float64/str, min_frac), mask_3D(drop, sparse, index_coords), mask_3D_frac, to_crs, plot, plot_regions</span>
+                </div>
+                <div class="spec-row">
+                  <span class="spec-row__key">Fused Reductions</span>
+                  <span class="spec-row__val">compile_reducer, ReductionPlan.from_mask_array, regional_{mean,sum,count,std,var,min,max,quantile}</span>
+                </div>
+                <div class="spec-row">
+                  <span class="spec-row__key">HEALPix &amp; Meshes</span>
+                  <span class="spec-row__val">mask_healpix(nside, nest, cell_ids), healpix_centers, 2D curvilinear lon_b/lat_b, ICON/MPAS/UGRID</span>
+                </div>
+                <div class="spec-row">
+                  <span class="spec-row__key">Packs &amp; Ingestion</span>
+                  <span class="spec-row__val">Regions.from_file(.shp/.geojson), from_pack, from_geodataframe, compile_pack, register_provider</span>
+                </div>
+                <div class="spec-row">
+                  <span class="spec-row__key">Cartography &amp; Diff</span>
+                  <span class="spec-row__val">clip_by_region, add_mini_axes, add_nine_dash_line, gcj02_to_wgs84, wgs84_to_gcj02, compare_regions</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="split-panel">
+              <h3 class="split-panel__head hud-label" data-i18n="ref.rustHead">4-CRATE PURE-RUST WORKSPACE</h3>
+              <div class="spec-list">
+                <div class="spec-row">
+                  <span class="spec-row__key">regionmaskx-core</span>
+                  <span class="spec-row__val">R-tree index, Active Edge Table scanline, Sutherland–Hodgman clipping, 8×8 curv tiles, HEALPix quadtree, ReductionPlan</span>
+                </div>
+                <div class="spec-row">
+                  <span class="spec-row__key">regionmaskx-defc</span>
+                  <span class="spec-row__val">RMXR v1/v2 compiler: 1e-6° i32 quantization, ZigZag+LEB128 varint rings, BLAKE3 digests, zstd -19 frames</span>
+                </div>
+                <div class="spec-row">
+                  <span class="spec-row__key">regionmaskx-registry</span>
+                  <span class="spec-row__val">Embedded 16-dataset RMXR v2 TOC (&lt; 0.2 ms), OnceLock per-dataset lazy decode, OverlayStore overrides</span>
+                </div>
+                <div class="spec-row">
+                  <span class="spec-row__key">regionmaskx-py</span>
+                  <span class="spec-row__val">PyO3 0.30 + numpy 0.30 bindings, py.detach GIL release, strided ndarray gathers, zero C linkage</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="split-grid">
+            <div class="split-panel">
+              <h3 class="split-panel__head hud-label" data-i18n="get.pkgHead">PYTHON PACKAGE</h3>
+              <div class="install-box">
+                <code id="install-cmd" class="install-cmd">pip install regionmaskx</code>
+                <button type="button" id="copy-install-btn" class="invert-block hud-label" data-i18n="btn.copy">COPY</button>
+              </div>
+              <pre class="install-extras"><code>pip install "regionmaskx[xarray]"     # xarray + Dask workflows
+pip install "regionmaskx[plot]"       # matplotlib &amp; cartopy helpers
+pip install "regionmaskx[geopandas]"  # GeoDataFrame interop</code></pre>
+            </div>
+
+            <div class="split-panel">
+              <h3 class="split-panel__head hud-label" data-i18n="get.resHead">RESOURCES &amp; LINKS</h3>
+              <p class="cell-desc" data-i18n="get.resDesc">
+                Browse source crates, architecture guides, upstream notices, and prebuilt release wheels on GitHub and PyPI.
+              </p>
+              <div class="get-links">
+                <a href="https://pypi.org/project/regionmaskx/" class="invert-block invert-block--primary hud-label" target="_blank" rel="noopener noreferrer">PYPI ↗</a>
+                <a href="https://github.com/skyborn-org/regionmaskx" class="invert-block hud-label" target="_blank" rel="noopener noreferrer" data-i18n="get.repoBtn">GITHUB REPO ↗</a>
+                <a href="https://github.com/skyborn-org/regionmaskx/blob/main/ARCHITECTURE.md" class="invert-block hud-label" target="_blank" rel="noopener noreferrer">ARCHITECTURE.MD ↗</a>
+                <a href="https://github.com/skyborn-org/regionmaskx/blob/main/LICENSE" class="invert-block hud-label" target="_blank" rel="noopener noreferrer">APACHE-2.0 ↗</a>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Architectural Footer -->
+  <footer class="site-footer">
+    <div class="rail">
+      <div class="rail-ticks" aria-hidden="true">
+        <span class="tick tick--left"></span>
+        <span class="tick tick--right"></span>
+      </div>
+      <div class="footer-inner">
+        <span class="hud-label" data-i18n="foot.copy">REGIONMASKX · APACHE-2.0 · SKYBORN-ORG</span>
+        <div class="footer-links hud-label">
+          <a href="https://regionmaskx.readthedocs.io/en/latest/" target="_blank" rel="noopener noreferrer" data-i18n="foot.docs">DOCS</a>
+          <a href="https://github.com/skyborn-org/regionmaskx" target="_blank" rel="noopener noreferrer">GITHUB</a>
+          <a href="https://github.com/skyborn-org/regionmaskx/issues" target="_blank" rel="noopener noreferrer" data-i18n="foot.issues">ISSUES</a>
+        </div>
+      </div>
+    </div>
+  </footer>
+
+  <!-- Interactive 1080p60 MP4 Video Modal -->
+  <div id="promo-modal" class="video-modal" role="dialog" aria-modal="true" aria-labelledby="promo-modal-title" hidden>
+    <div class="video-modal__backdrop" data-close-modal="true"></div>
+    <div class="video-modal__dialog">
+      <div class="video-modal__bar">
+        <span id="promo-modal-title" class="hud-label" data-i18n="modal.title">REGIONMASKX · 1080P60 LAUNCH FILM</span>
+        <button type="button" id="close-video-modal" class="modal-close hud-label" aria-label="Close video modal">ESC ×</button>
+      </div>
+      <video id="promo-modal-video" class="promo-video" controls playsinline preload="metadata">
+        <source src="assets/regionmaskx-promo.mp4?v=0.1.0" type="video/mp4" />
+      </video>
+    </div>
+  </div>
+
+  <!-- Interactive Right-Hand Vertical Scroll Ruler (Desktop >= 1024px) -->
+  <div id="ruler-labels" class="ruler-labels" aria-label="Section shortcuts"></div>
+  <div
+    id="scroll-ruler"
+    class="scroll-ruler"
+    role="scrollbar"
+    aria-label="Page scroll ruler"
+    aria-orientation="vertical"
+    aria-valuemin="0"
+    aria-valuemax="100"
+    aria-valuenow="0"
+    tabindex="0"
+  >
+    <div id="ruler-track" class="ruler-track">
+      <div id="ruler-viewport-band" class="ruler-viewport-band"></div>
+      <div id="ruler-tape" class="ruler-tape"></div>
+      <div id="ruler-scrub-bar" class="ruler-scrub-bar" aria-hidden="true"></div>
+      <div id="ruler-needle" class="ruler-needle">
+        <div id="ruler-odometer" class="ruler-odometer" aria-hidden="true"></div>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js?v=0.1.0"></script>
+</body>
+</html>

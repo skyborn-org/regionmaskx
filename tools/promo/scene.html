@@ -1,0 +1,1286 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>regionmaskx — Promo Film Canvas</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..900&family=Geist+Mono:wght@400..700&display=swap" rel="stylesheet" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: #050608;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-family: 'Geist Mono', ui-monospace, Menlo, monospace;
+      color: #f2f1ee;
+    }
+    #stage {
+      width: 100vw;
+      height: 100vh;
+      max-width: 177.78vh;
+      max-height: 56.25vw;
+      display: block;
+      background: #080b10;
+    }
+    #hud {
+      position: fixed;
+      bottom: 16px;
+      left: 50%;
+      transform: translateX(-50%);
+      display: flex;
+      gap: 12px;
+      align-items: center;
+      padding: 8px 14px;
+      background: rgba(8, 11, 16, 0.88);
+      border: 1px solid rgba(45, 212, 191, 0.35);
+      font-size: 12px;
+      z-index: 10;
+    }
+    #hud button {
+      background: #101622;
+      color: #f2f1ee;
+      border: 1px solid rgba(242, 241, 238, 0.25);
+      padding: 4px 10px;
+      cursor: pointer;
+      font: inherit;
+    }
+    #hud button:hover { border-color: #2dd4bf; color: #2dd4bf; }
+    #hud input[type="range"] { width: 260px; accent-color: #2dd4bf; }
+    body.is-render #hud { display: none !important; }
+  </style>
+</head>
+<body>
+  <canvas id="stage" width="1920" height="1080"></canvas>
+  <div id="hud">
+    <button id="play-btn">PLAY</button>
+    <input id="scrub" type="range" min="0" max="22.50" step="0.01" value="0" />
+    <span id="time-readout">0.00s / 22.50s · BAR 0</span>
+  </div>
+
+  <script>
+  (() => {
+    'use strict';
+
+    const params = new URLSearchParams(window.location.search);
+    const NO_GRAIN = params.get('nograin') === '1';
+
+    const W = 1920;
+    const H = 1080;
+    const BPM = 128.0;
+    const BEAT = 60.0 / BPM;     // 0.46875 s
+    const BAR = 4.0 * BEAT;      // 1.875 s
+    const DURATION = parseFloat(params.get('duration') || String(12.0 * BAR)) || 22.5;
+
+    window.RMX_TIMELINE = { bpm: BPM, beat: BEAT, bar: BAR, duration: DURATION };
+
+    const PAL = {
+      ink: '#080B10',
+      panel: '#101622',
+      panelDark: '#0C111B',
+      panelBorder: 'rgba(148, 163, 184, 0.24)',
+      graphite: '#525B6B',
+      ash: '#94A3B8',
+      faintLight: 'rgba(242, 241, 238, 0.14)',
+      bone: '#F2F1EE',
+      boneCard: '#FAF9F7',
+      boneInk: '#101014',
+      boneMuted: 'rgba(16, 16, 20, 0.62)',
+      boneLine: 'rgba(16, 16, 20, 0.18)',
+      emerald: '#10B981',
+      emeraldDark: '#059669',
+      teal: '#2DD4BF',
+      cyan: '#38BDF8',
+      cobalt: '#2563EB',
+      red: '#E11D48',
+      white: '#FFFFFF',
+    };
+
+    const DISPLAY_FONT = "'Archivo', 'Helvetica Neue', 'SF Pro Display', Arial, sans-serif";
+    const MONO_FONT = "'Geist Mono', 'SF Mono', Menlo, Monaco, Consolas, monospace";
+
+    const stage = document.getElementById('stage');
+    const stageCtx = stage.getContext('2d', { alpha: false });
+
+    const workCanvas = document.createElement('canvas');
+    workCanvas.width = W;
+    workCanvas.height = H;
+    const workCtx = workCanvas.getContext('2d', { alpha: false });
+
+    // Deterministic cinema film grain tile (256x256)
+    const grainCanvas = document.createElement('canvas');
+    grainCanvas.width = 256;
+    grainCanvas.height = 256;
+    (() => {
+      const gctx = grainCanvas.getContext('2d');
+      const img = gctx.createImageData(256, 256);
+      let s = 20261206;
+      for (let i = 0; i < img.data.length; i += 4) {
+        s = (s * 1664525 + 1013904223) >>> 0;
+        const v = (s >>> 24) & 0xff;
+        img.data[i] = v;
+        img.data[i + 1] = v;
+        img.data[i + 2] = v;
+        img.data[i + 3] = 255;
+      }
+      gctx.putImageData(img, 0, 0);
+    })();
+
+    // Deterministic utilities & strong cinema eases
+    const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+    const lerp = (a, b, t) => a + (b - a) * t;
+    const mapRange = (v, a, b) => clamp((v - a) / (b - a), 0, 1);
+    const outExpo = (x) => (x >= 1 ? 1 : 1 - Math.pow(2, -10 * clamp(x, 0, 1)));
+    const inOutQuart = (x) => {
+      const t = clamp(x, 0, 1);
+      return t < 0.5 ? 8 * t * t * t * t : 1 - Math.pow(-2 * t + 2, 4) / 2;
+    };
+    const outBack = (x) => {
+      const c1 = 1.70158;
+      const c3 = c1 + 1;
+      const t = clamp(x, 0, 1) - 1;
+      return 1 + c3 * t * t * t + c1 * t * t;
+    };
+
+    function kickPulse(t, decay = 7.5) {
+      const b = (t % BEAT);
+      return Math.exp(-b * decay);
+    }
+
+    function strokeLine(ctx, x1, y1, x2, y2, color, lw = 1) {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = lw;
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+    }
+
+    function drawCropMarks(ctx, marginX, marginY, len = 38, color = 'rgba(45, 212, 191, 0.72)', lw = 2.2) {
+      const x0 = marginX;
+      const y0 = marginY;
+      const x1 = W - marginX;
+      const y1 = H - marginY;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = lw;
+      const corners = [
+        [x0, y0, 1, 1],
+        [x1, y0, -1, 1],
+        [x0, y1, 1, -1],
+        [x1, y1, -1, -1],
+      ];
+      for (const [cx, cy, dx, dy] of corners) {
+        ctx.beginPath();
+        ctx.moveTo(cx, cy + dy * len);
+        ctx.lineTo(cx, cy);
+        ctx.lineTo(cx + dx * len, cy);
+        ctx.stroke();
+      }
+    }
+
+    function drawSpark(ctx, x, y, trailPts, color = PAL.teal) {
+      ctx.save();
+      if (trailPts && trailPts.length >= 2) {
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 3;
+        ctx.shadowColor = color;
+        ctx.shadowBlur = 16;
+        ctx.beginPath();
+        ctx.moveTo(trailPts[0][0], trailPts[0][1]);
+        for (let i = 1; i < trailPts.length; i++) {
+          ctx.lineTo(trailPts[i][0], trailPts[i][1]);
+        }
+        ctx.stroke();
+      }
+      ctx.shadowColor = color;
+      ctx.shadowBlur = 24;
+      ctx.fillStyle = '#FFFFFF';
+      ctx.beginPath();
+      ctx.arc(x, y, 5.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    function drawEyebrow(ctx, leftText, rightText, dark = true) {
+      const y = 74;
+      const mx = 96;
+      const lineCol = dark ? 'rgba(242, 241, 238, 0.22)' : 'rgba(16, 16, 20, 0.20)';
+      const txtCol = dark ? '#94A3B8' : 'rgba(16, 16, 20, 0.62)';
+      strokeLine(ctx, mx, y + 18, W - mx, y + 18, lineCol, 1.5);
+      ctx.font = `600 15px ${MONO_FONT}`;
+      ctx.fillStyle = txtCol;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+      ctx.fillText(leftText, mx, y);
+      ctx.textAlign = 'right';
+      ctx.fillText(rightText, W - mx, y);
+    }
+
+    // regionmaskx Geometric Emblem: Squircle + Latitude Scanlines + Clipped Polygon Wedge
+    function drawEmblem(ctx, cx, cy, scale, rotPhase, glowBoost = 0) {
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.scale(scale, scale);
+
+      const r = 180;
+      const rad = 42;
+      ctx.save();
+      ctx.beginPath();
+      ctx.roundRect(-r, -r, r * 2, r * 2, rad);
+      const bgGrad = ctx.createLinearGradient(-r, -r, r, r);
+      bgGrad.addColorStop(0, '#0F4C81');
+      bgGrad.addColorStop(0.5, '#09344E');
+      bgGrad.addColorStop(1, '#051B2E');
+      ctx.fillStyle = bgGrad;
+      ctx.fill();
+      ctx.clip();
+
+      const glow = ctx.createRadialGradient(0, -10, 12, 0, 0, 195);
+      glow.addColorStop(0, `rgba(45, 212, 191, ${0.34 + glowBoost * 0.22})`);
+      glow.addColorStop(0.6, 'rgba(56, 189, 248, 0.12)');
+      glow.addColorStop(1, 'rgba(5, 27, 46, 0)');
+      ctx.fillStyle = glow;
+      ctx.fillRect(-r, -r, r * 2, r * 2);
+
+      // Subtle latitude & meridian grid inside globe circle
+      const globeR = 118;
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(0, 0, globeR, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(186, 230, 253, 0.42)';
+      ctx.lineWidth = 3;
+      ctx.stroke();
+      ctx.clip();
+
+      // Latitude bands (horizontal scanlines)
+      for (let ly = -84; ly <= 84; ly += 28) {
+        const isActiveBand = Math.abs(ly) <= 28;
+        strokeLine(
+          ctx,
+          -globeR,
+          ly,
+          globeR,
+          ly,
+          isActiveBand ? 'rgba(45, 212, 191, 0.45)' : 'rgba(148, 163, 184, 0.22)',
+          isActiveBand ? 2.4 : 1.4
+        );
+      }
+      // Elliptical meridians
+      for (const rxScale of [-0.58, 0, 0.58]) {
+        ctx.beginPath();
+        ctx.ellipse(0, 0, Math.max(2, Math.abs(rxScale) * globeR), globeR, 0, 0, Math.PI * 2);
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.24)';
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+      }
+
+      // Clipped emerald/teal landmass polygon inside globe
+      ctx.save();
+      ctx.shadowColor = 'rgba(45, 212, 191, 0.65)';
+      ctx.shadowBlur = 18 + glowBoost * 20;
+      const polyGrad = ctx.createLinearGradient(-80, -70, 80, 75);
+      polyGrad.addColorStop(0, '#34D399');
+      polyGrad.addColorStop(0.55, '#2DD4BF');
+      polyGrad.addColorStop(1, '#38BDF8');
+      ctx.fillStyle = polyGrad;
+      ctx.beginPath();
+      ctx.moveTo(-78, -32);
+      ctx.lineTo(-22, -74);
+      ctx.lineTo(44, -56);
+      ctx.lineTo(84, -8);
+      ctx.lineTo(52, 54);
+      ctx.lineTo(-10, 76);
+      ctx.lineTo(-64, 34);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = '#FFFFFF';
+      ctx.lineWidth = 3.2;
+      ctx.stroke();
+      ctx.restore();
+
+      // Animated active scanline bar inside emblem
+      const scanY = Math.sin(rotPhase * 1.4) * 64;
+      strokeLine(ctx, -globeR, scanY, globeR, scanY, '#FFFFFF', 2.6);
+      ctx.restore();
+
+      // Outer rotating dashed coordinate ring
+      ctx.save();
+      ctx.rotate(rotPhase * 0.6);
+      ctx.strokeStyle = 'rgba(45, 212, 191, 0.35)';
+      ctx.lineWidth = 2.4;
+      ctx.setLineDash([120, 48, 120, 48]);
+      ctx.beginPath();
+      ctx.arc(0, 0, 146, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+
+      ctx.restore();
+
+      // Crisp inner rim
+      ctx.strokeStyle = 'rgba(186, 230, 253, 0.40)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.roundRect(-r + 1, -r + 1, r * 2 - 2, r * 2 - 2, rad - 1);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Simplified clean world continent polygons in lon [-180..180], lat [-60..78]
+    const CONTINENTS = [
+      // North America
+      [[-168, 66], [-140, 70], [-95, 72], [-78, 62], [-56, 50], [-82, 26], [-96, 18], [-82, 9], [-92, 14], [-108, 22], [-125, 48], [-152, 60]],
+      // South America
+      [[-80, 10], [-62, 10], [-36, -6], [-40, -22], [-54, -36], [-68, -54], [-75, -44], [-72, -18], [-81, -4]],
+      // Eurasia + Africa
+      [[-10, 36], [-8, 52], [10, 62], [32, 70], [74, 72], [136, 70], [174, 66], [144, 46], [122, 32], [106, 12], [96, 18], [78, 8], [62, 24], [44, 14], [50, 10], [40, -12], [28, -34], [16, -34], [8, 4], [-16, 14]],
+      // Australia
+      [[114, -22], [132, -12], [146, -18], [152, -32], [138, -38], [116, -34]],
+    ];
+
+    function pointInPoly(px, py, poly) {
+      let inside = false;
+      for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+        const xi = poly[i][0], yi = poly[i][1];
+        const xj = poly[j][0], yj = poly[j][1];
+        const intersect = ((yi > py) !== (yj > py)) &&
+          (px < ((xj - xi) * (py - yi)) / ((yj - yi) || 1e-9) + xi);
+        if (intersect) inside = !inside;
+      }
+      return inside;
+    }
+
+    // Sutherland-Hodgman polygon clipper against an axis-aligned rectangle [xmin, xmax, ymin, ymax]
+    function clipPolyRect(poly, xmin, xmax, ymin, ymax) {
+      const clipEdge = (pts, isInside, intersect) => {
+        if (pts.length === 0) return [];
+        const out = [];
+        let prev = pts[pts.length - 1];
+        let prevIn = isInside(prev);
+        for (const curr of pts) {
+          const currIn = isInside(curr);
+          if (currIn) {
+            if (!prevIn) out.push(intersect(prev, curr));
+            out.push(curr);
+          } else if (prevIn) {
+            out.push(intersect(prev, curr));
+          }
+          prev = curr;
+          prevIn = currIn;
+        }
+        return out;
+      };
+      let pts = poly;
+      pts = clipEdge(pts, (p) => p[0] >= xmin, (a, b) => [xmin, a[1] + (b[1] - a[1]) * ((xmin - a[0]) / (b[0] - a[0]))]);
+      pts = clipEdge(pts, (p) => p[0] <= xmax, (a, b) => [xmax, a[1] + (b[1] - a[1]) * ((xmax - a[0]) / (b[0] - a[0]))]);
+      pts = clipEdge(pts, (p) => p[1] >= ymin, (a, b) => [a[0] + (b[0] - a[0]) * ((ymin - a[1]) / (b[1] - a[1])), ymin]);
+      pts = clipEdge(pts, (p) => p[1] <= ymax, (a, b) => [a[0] + (b[0] - a[0]) * ((ymax - a[1]) / (b[1] - a[1])), ymax]);
+      return pts;
+    }
+
+    function polyArea(pts) {
+      if (pts.length < 3) return 0;
+      let s = 0;
+      for (let i = 0; i < pts.length; i++) {
+        const [x1, y1] = pts[i];
+        const [x2, y2] = pts[(i + 1) % pts.length];
+        s += x1 * y2 - x2 * y1;
+      }
+      return Math.abs(s) * 0.5;
+    }
+
+    // -----------------------------------------------------------------------
+    // ACT 1: 0.00 - 5.625 s (Bars 0-3, Obsidian) — Identity & Spec Cards
+    // -----------------------------------------------------------------------
+    function renderAct1(ctx, t) {
+      ctx.fillStyle = PAL.ink;
+      ctx.fillRect(0, 0, W, H);
+
+      ctx.strokeStyle = 'rgba(242, 241, 238, 0.042)';
+      ctx.lineWidth = 1;
+      for (let x = 240; x < W; x += 240) strokeLine(ctx, x, 0, x, H, ctx.strokeStyle, 1);
+      for (let y = 180; y < H; y += 180) strokeLine(ctx, 0, y, W, y, ctx.strokeStyle, 1);
+
+      const pDrop = outExpo(mapRange(t, BAR, BAR + 0.40));
+      const beatPulse = kickPulse(t, 7.5);
+
+      const flyOut = inOutQuart(mapRange(t, BAR - 0.04, BAR + 0.34));
+      const cmX = lerp(96, -120, flyOut);
+      const cmY = lerp(72, -120, flyOut);
+      if (cmX > -110) {
+        drawCropMarks(ctx, cmX, cmY, 44, 'rgba(45, 212, 191, 0.72)', 2.2);
+      }
+
+      // Opening ignition spark sweeping into center
+      const pSpark = inOutQuart(mapRange(t, 0.02, 1.15));
+      if (t < BAR + 0.2) {
+        const sx = lerp(180, W / 2, pSpark);
+        const sy = lerp(880, H / 2 - (t < BAR ? 40 : 140 * pDrop), pSpark);
+        const trail = [];
+        for (let k = 0; k <= 12; k++) {
+          const u = Math.max(0, pSpark - k * 0.035);
+          trail.push([
+            lerp(180, W / 2, u),
+            lerp(880, H / 2 - 40, u) - Math.sin(u * Math.PI) * 140,
+          ]);
+        }
+        drawSpark(ctx, sx, sy, trail, PAL.teal);
+      }
+
+      // Emblem
+      const emblemScale = lerp(0.18, 0.78, outBack(mapRange(t, 0.35, 1.45))) * lerp(1.0, 0.54, pDrop);
+      const emblemY = lerp(H / 2 - 40, 240, pDrop);
+      drawEmblem(ctx, W / 2, emblemY, emblemScale, t * 0.65, beatPulse * 0.45);
+
+      if (t < BAR + 0.15) {
+        ctx.save();
+        ctx.globalAlpha = 1 - pDrop;
+        ctx.font = `600 18px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.ash;
+        ctx.textAlign = 'center';
+        ctx.fillText('PURE-RUST SPATIAL MASKING & ZONAL STATISTICS', W / 2, H / 2 + 190);
+        ctx.fillText('ZERO GDAL · ZERO GEOS · ZERO PROJ · ZERO POOCH', W / 2, H / 2 + 224);
+        ctx.restore();
+      }
+
+      if (t >= BAR - 0.03) {
+        drawEyebrow(ctx, 'REGIONMASKX · ACT 01 / IDENTITY', 'PURE RUST · DROP-IN REPLACEMENT FOR REGIONMASK', true);
+        const slam = outExpo(mapRange(t, BAR, BAR + 0.30));
+        const sc = lerp(1.16, 1.0, slam) + beatPulse * 0.014;
+        ctx.save();
+        ctx.translate(W / 2, 470);
+        ctx.scale(sc, sc);
+        ctx.font = `900 144px ${DISPLAY_FONT}`;
+        const wMain = ctx.measureText('REGIONMASK').width;
+        const wX = ctx.measureText('X').width;
+        const totalW = wMain + wX;
+        ctx.textAlign = 'left';
+        ctx.fillStyle = PAL.white;
+        ctx.fillText('REGIONMASK', -totalW / 2, 0);
+        ctx.fillStyle = PAL.teal;
+        ctx.shadowColor = 'rgba(45, 212, 191, 0.55)';
+        ctx.shadowBlur = 30;
+        ctx.fillText('X', -totalW / 2 + wMain - 2, 0);
+        ctx.restore();
+
+        const subA = outExpo(mapRange(t, BAR + 0.14, BAR + 0.50));
+        ctx.save();
+        ctx.globalAlpha = subA;
+        ctx.textAlign = 'center';
+        ctx.font = `700 32px ${DISPLAY_FONT}`;
+        ctx.fillStyle = PAL.bone;
+        ctx.fillText('Pure-Rust Drop-in Replacement for regionmask.', W / 2, 566);
+
+        const specs = [
+          ['ZERO GDAL / GEOS', 'PURE RUST · NUMPY ONLY', PAL.white],
+          ['< 3 MiB WHEEL', '2.2 MiB SELF-CONTAINED', PAL.teal],
+          ['16 DATASETS', 'OFFLINE RMXR v2 PACK', PAL.white],
+          ['< 0.4 ms', 'LAZY TOC SUB-MS DECODE', PAL.cyan],
+        ];
+        const cardW = 411;
+        const gap = 28;
+        const startX = W / 2 - (cardW * 4 + gap * 3) / 2;
+        for (let i = 0; i < 4; i++) {
+          const cx = startX + i * (cardW + gap);
+          const enter = outExpo(mapRange(t, BAR + 0.20 + i * 0.12, BAR + 0.54 + i * 0.12));
+          const cy = 656 + (1 - enter) * 28;
+          ctx.fillStyle = PAL.panel;
+          ctx.fillRect(cx, cy, cardW, 152);
+          ctx.strokeStyle = i === 1 ? PAL.teal : PAL.panelBorder;
+          ctx.lineWidth = i === 1 ? 2 : 1.3;
+          ctx.strokeRect(cx, cy, cardW, 152);
+
+          ctx.textAlign = 'left';
+          ctx.font = `800 32px ${DISPLAY_FONT}`;
+          ctx.fillStyle = specs[i][2];
+          ctx.fillText(specs[i][0], cx + 26, cy + 68);
+
+          ctx.font = `600 15px ${MONO_FONT}`;
+          ctx.fillStyle = PAL.ash;
+          ctx.fillText(specs[i][1], cx + 26, cy + 108);
+        }
+
+        const footerA = outExpo(mapRange(t, BAR + 0.85, BAR + 1.35));
+        ctx.globalAlpha = subA * footerA;
+        ctx.textAlign = 'center';
+        ctx.font = `500 17px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.ash;
+        ctx.fillText(
+          'AR6 (ALL/LAND/OCEAN) · GIORGI · SREX · PRUDENCE · NATURAL EARTH 110m/50m · CLIMATE INDICES · CONTINENTS · HTAP',
+          W / 2,
+          904
+        );
+        ctx.restore();
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // ACT 2: 5.625 - 11.25 s (Bars 3-6) — Spatial Engine Visualized
+    // -----------------------------------------------------------------------
+    function renderAct2(ctx, t) {
+      const localT = t - 3 * BAR;
+      if (localT < 1.5 * BAR) {
+        // Sub-scene 2A (5.625 - 8.4375s, Obsidian): Latitude Scanline Sweep + Sutherland-Hodgman Clipping
+        ctx.fillStyle = PAL.ink;
+        ctx.fillRect(0, 0, W, H);
+        drawEyebrow(ctx, 'ACT 02 / SPATIAL ENGINE', 'SCANLINE AET · SUTHERLAND–HODGMAN FRACTIONAL CLIP', true);
+
+        const enter = outExpo(mapRange(localT, 0, 0.35));
+        ctx.textAlign = 'left';
+        ctx.font = `900 54px ${DISPLAY_FONT}`;
+        const h1 = 'EXACT POLYGON CLIPPING. ';
+        const w1 = ctx.measureText(h1).width;
+        ctx.fillStyle = PAL.white;
+        ctx.fillText(h1, 96, 174 + (1 - enter) * 18);
+        ctx.fillStyle = PAL.teal;
+        ctx.fillText('ZERO PYTHON LOOPS.', 96 + w1, 174 + (1 - enter) * 18);
+
+        // Left Panel: Latitude Scanline Sweep across Continent Polygons
+        const mx = 96, my = 220, mw = 860, mh = 720;
+        ctx.fillStyle = PAL.panelDark;
+        ctx.fillRect(mx, my, mw, mh);
+        ctx.strokeStyle = PAL.panelBorder;
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(mx, my, mw, mh);
+
+        const mapX = mx + 36, mapY = my + 56, mapW = mw - 72, mapH = mh - 140;
+        ctx.fillStyle = '#070A10';
+        ctx.fillRect(mapX, mapY, mapW, mapH);
+
+        const cols = 36, rows = 18;
+        const cw = mapW / cols, ch = mapH / rows;
+        const sweepRowFloat = clamp(mapRange(localT, 0.18, 2.25) * (rows + 1), 0, rows);
+
+        // Rasterized grid cells lit up behind the latitude scanline
+        for (let r = 0; r < rows; r++) {
+          const lat = 75 - ((r + 0.5) / rows) * 135;
+          const isRevealed = r <= sweepRowFloat;
+          for (let c = 0; c < cols; c++) {
+            const lon = -180 + ((c + 0.5) / cols) * 360;
+            let hitIdx = -1;
+            for (let p = 0; p < CONTINENTS.length; p++) {
+              if (pointInPoly(lon, lat, CONTINENTS[p])) {
+                hitIdx = p;
+                break;
+              }
+            }
+            const cx = mapX + c * cw;
+            const cy = mapY + r * ch;
+            if (isRevealed && hitIdx >= 0) {
+              const colors = ['rgba(16, 185, 129, 0.62)', 'rgba(45, 212, 191, 0.62)', 'rgba(56, 189, 248, 0.55)', 'rgba(52, 211, 153, 0.62)'];
+              ctx.fillStyle = colors[hitIdx % colors.length];
+              ctx.fillRect(cx + 1, cy + 1, cw - 2, ch - 2);
+            } else {
+              ctx.fillStyle = 'rgba(148, 163, 184, 0.04)';
+              ctx.fillRect(cx + 1, cy + 1, cw - 2, ch - 2);
+            }
+          }
+        }
+
+        // Continent outlines projected onto map box
+        const toMap = (lon, lat) => [
+          mapX + ((lon + 180) / 360) * mapW,
+          mapY + ((75 - lat) / 135) * mapH,
+        ];
+        ctx.strokeStyle = 'rgba(242, 241, 238, 0.68)';
+        ctx.lineWidth = 1.8;
+        for (const poly of CONTINENTS) {
+          ctx.beginPath();
+          poly.forEach(([lon, lat], idx) => {
+            const [px, py] = toMap(lon, lat);
+            if (idx === 0) ctx.moveTo(px, py);
+            else ctx.lineTo(px, py);
+          });
+          ctx.closePath();
+          ctx.stroke();
+        }
+
+        // Active glowing latitude scanline
+        const scanY = mapY + Math.min(1, sweepRowFloat / rows) * mapH;
+        ctx.save();
+        ctx.strokeStyle = PAL.teal;
+        ctx.lineWidth = 3;
+        ctx.shadowColor = PAL.teal;
+        ctx.shadowBlur = 16;
+        ctx.beginPath();
+        ctx.moveTo(mapX, scanY);
+        ctx.lineTo(mapX + mapW, scanY);
+        ctx.stroke();
+        ctx.restore();
+        drawSpark(ctx, mapX + mapW - 8, scanY, [[mapX, scanY], [mapX + mapW - 8, scanY]], PAL.teal);
+
+        ctx.font = `600 15px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.teal;
+        ctx.fillText('LATITUDE SCANLINE AET SWEEP (RAYON PARALLEL)', mapX, my + 34);
+        ctx.fillStyle = PAL.ash;
+        ctx.fillText('DEFAULT int16 (-1 SENTINEL) · 4× SMALLER THAN float64 + NaN', mapX, my + mh - 32);
+
+        // Right Top Panel: Analytical Sutherland-Hodgman Cell-Polygon Fractional Clipping
+        const rx = 992, ry = 220, rw = 832, rh = 434;
+        ctx.fillStyle = PAL.panel;
+        ctx.fillRect(rx, ry, rw, rh);
+        ctx.strokeStyle = PAL.teal;
+        ctx.lineWidth = 1.8;
+        ctx.strokeRect(rx, ry, rw, rh);
+
+        ctx.font = `600 15px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.cyan;
+        ctx.fillText('ANALYTICAL SUTHERLAND–HODGMAN CLIPPING', rx + 32, ry + 38);
+
+        // Zoomed grid cell square
+        const cellX = rx + 42, cellY = ry + 78, cellS = 300;
+        const slideShift = Math.sin(localT * 1.8) * 26;
+        const polyWorld = [
+          [cellX - 60, cellY + 95 + slideShift],
+          [cellX + 185 + slideShift * 0.5, cellY - 40],
+          [cellX + 350, cellY + 135],
+          [cellX + 235, cellY + 345],
+          [cellX + 55, cellY + 260 + slideShift * 0.3],
+        ];
+        const clipped = clipPolyRect(polyWorld, cellX, cellX + cellS, cellY, cellY + cellS);
+        const fracVal = clamp(polyArea(clipped) / (cellS * cellS), 0, 1);
+
+        // Full polygon context (ghosted)
+        ctx.save();
+        ctx.beginPath();
+        polyWorld.forEach(([px, py], i) => (i === 0 ? ctx.moveTo(px, py) : ctx.lineTo(px, py)));
+        ctx.closePath();
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
+        ctx.setLineDash([6, 6]);
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.restore();
+
+        // Grid cell frame
+        ctx.fillStyle = 'rgba(8, 11, 16, 0.85)';
+        ctx.fillRect(cellX, cellY, cellS, cellS);
+        ctx.strokeStyle = 'rgba(242, 241, 238, 0.55)';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(cellX, cellY, cellS, cellS);
+
+        // Clipped intersection polygon
+        if (clipped.length >= 3) {
+          ctx.save();
+          ctx.beginPath();
+          clipped.forEach(([px, py], i) => (i === 0 ? ctx.moveTo(px, py) : ctx.lineTo(px, py)));
+          ctx.closePath();
+          ctx.fillStyle = 'rgba(45, 212, 191, 0.36)';
+          ctx.fill();
+          ctx.strokeStyle = PAL.teal;
+          ctx.lineWidth = 3.5;
+          ctx.shadowColor = PAL.teal;
+          ctx.shadowBlur = 14;
+          ctx.stroke();
+          ctx.restore();
+
+          for (const [vx, vy] of clipped) {
+            ctx.fillStyle = PAL.white;
+            ctx.beginPath();
+            ctx.arc(vx, vy, 5, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+
+        // Analytical readout right of cell
+        const tx = cellX + cellS + 42;
+        ctx.font = `800 28px ${DISPLAY_FONT}`;
+        ctx.fillStyle = PAL.white;
+        ctx.fillText('SPHERICAL & PLANAR', tx, ry + 116);
+        ctx.font = `500 17px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.ash;
+        ctx.fillText('y = sin(lat) EXACT AREA', tx, ry + 150);
+
+        ctx.fillStyle = '#070A10';
+        ctx.fillRect(tx, ry + 180, 416, 112);
+        ctx.strokeStyle = PAL.panelBorder;
+        ctx.strokeRect(tx, ry + 180, 416, 112);
+
+        ctx.font = `700 40px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.teal;
+        ctx.fillText(`f = ${fracVal.toFixed(6)}`, tx + 22, ry + 240);
+        ctx.font = `500 15px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.ash;
+        ctx.fillText('CONSERVATION ERROR < 1e-14 (f64)', tx + 22, ry + 274);
+
+        ctx.font = `600 16px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.cyan;
+        ctx.fillText('NO 10×10 SUPERSAMPLING GRID', tx, ry + 340);
+        ctx.fillStyle = PAL.ash;
+        ctx.fillText('CURVILINEAR QUAD CELLS SUPPORTED', tx, ry + 368);
+
+        // Right Bottom Metric Slab: 245x faster · 23x less RAM
+        const by = 682, bh = 258;
+        ctx.fillStyle = PAL.panel;
+        ctx.fillRect(rx, by, rw, bh);
+        ctx.strokeStyle = PAL.cyan;
+        ctx.lineWidth = 2;
+        ctx.strokeRect(rx, by, rw, bh);
+
+        ctx.font = `900 48px ${DISPLAY_FONT}`;
+        ctx.fillStyle = PAL.teal;
+        ctx.fillText('245× FASTER · 23× LESS RAM', rx + 34, by + 98);
+
+        ctx.font = `600 20px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.white;
+        ctx.fillText('mask_3D_frac: 0.146 s / 576 MiB vs 35.77 s / 13.3 GiB', rx + 34, by + 158);
+        ctx.font = `500 16px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.ash;
+        ctx.fillText('0.25° GLOBAL AR6.ALL · ANALYTICAL CLIP vs 10×10 FRAC_APPROX', rx + 34, by + 202);
+      } else {
+        // Sub-scene 2B (8.4375 - 11.25s, Bone Paper): Native HEALPix Nested Quadtree Pruning
+        const qt = localT - 1.5 * BAR;
+        ctx.fillStyle = PAL.bone;
+        ctx.fillRect(0, 0, W, H);
+        drawEyebrow(ctx, 'ACT 02 / NATIVE HEALPIX ENGINE', 'GORSKI ET AL. (2005) · NESTED QUADTREE PRUNING', false);
+
+        const enter = outExpo(mapRange(qt, 0, 0.35));
+        ctx.textAlign = 'left';
+        ctx.font = `900 54px ${DISPLAY_FONT}`;
+        const h1 = 'NATIVE HEALPIX QUADTREE. ';
+        const w1 = ctx.measureText(h1).width;
+        ctx.fillStyle = PAL.boneInk;
+        ctx.fillText(h1, 96, 174 + (1 - enter) * 18);
+        ctx.fillStyle = PAL.emeraldDark;
+        ctx.fillText('ZERO LON/LAT ALLOC.', 96 + w1, 174 + (1 - enter) * 18);
+
+        // Left Panel: Hierarchical Quadtree Subdivision Diagram
+        const qx = 96, qy = 220, qw = 740, qh = 720;
+        ctx.fillStyle = PAL.boneCard;
+        ctx.fillRect(qx, qy, qw, qh);
+        ctx.strokeStyle = 'rgba(16, 16, 20, 0.32)';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(qx, qy, qw, qh);
+
+        ctx.font = `600 15px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.boneMuted;
+        ctx.fillText('HIERARCHICAL NESTED QUADTREE PRUNING (nside = 1024)', qx + 32, qy + 38);
+
+        // Draw 540x540 quadtree grid centered in panel
+        const boxX = qx + 100, boxY = qy + 72, boxS = 540;
+        const maxDepthReveal = 1 + Math.floor(clamp(mapRange(qt, 0.05, 1.75) * 4, 0, 3.99));
+
+        // Target circular/elliptical region in normalized [0..1]^2 quadtree space
+        const insideRegion = (u, v) => {
+          const dx = (u - 0.56) / 0.30;
+          const dy = (v - 0.48) / 0.27;
+          return dx * dx + dy * dy <= 1.0;
+        };
+
+        const drawQuadNode = (x, y, s, u0, v0, span, depth) => {
+          // Sample 5 points (4 corners + center) to classify outside / inside / boundary
+          const pts = [
+            [u0, v0],
+            [u0 + span, v0],
+            [u0, v0 + span],
+            [u0 + span, v0 + span],
+            [u0 + span * 0.5, v0 + span * 0.5],
+          ];
+          let inCnt = 0;
+          for (const [pu, pv] of pts) {
+            if (insideRegion(pu, pv)) inCnt++;
+          }
+          if (inCnt === 0 && depth >= 1) {
+            // Subtree Skip O(1)
+            ctx.fillStyle = 'rgba(148, 163, 184, 0.14)';
+            ctx.fillRect(x + 1, y + 1, s - 2, s - 2);
+            ctx.strokeStyle = 'rgba(16, 16, 20, 0.18)';
+            ctx.lineWidth = 1;
+            ctx.strokeRect(x + 1, y + 1, s - 2, s - 2);
+            if (s > 110) {
+              ctx.font = `600 13px ${MONO_FONT}`;
+              ctx.fillStyle = PAL.boneMuted;
+              ctx.fillText('SKIP O(1)', x + 12, y + 26);
+            }
+            return;
+          }
+          if (inCnt === 5 && depth >= 2) {
+            // Subtree Fast-Fill O(1)
+            ctx.fillStyle = 'rgba(16, 185, 129, 0.30)';
+            ctx.fillRect(x + 1, y + 1, s - 2, s - 2);
+            ctx.strokeStyle = PAL.emeraldDark;
+            ctx.lineWidth = 2;
+            ctx.strokeRect(x + 1, y + 1, s - 2, s - 2);
+            if (s > 60) {
+              ctx.font = `700 12px ${MONO_FONT}`;
+              ctx.fillStyle = PAL.emeraldDark;
+              ctx.fillText('FILL', x + 8, y + 20);
+            }
+            return;
+          }
+          if (depth < maxDepthReveal) {
+            const hs = s / 2;
+            const hspan = span / 2;
+            drawQuadNode(x, y, hs, u0, v0, hspan, depth + 1);
+            drawQuadNode(x + hs, y, hs, u0 + hspan, v0, hspan, depth + 1);
+            drawQuadNode(x, y + hs, hs, u0, v0 + hspan, hspan, depth + 1);
+            drawQuadNode(x + hs, y + hs, hs, u0 + hspan, v0 + hspan, hspan, depth + 1);
+          } else {
+            ctx.fillStyle = inCnt >= 3 ? 'rgba(45, 212, 191, 0.42)' : 'rgba(37, 99, 235, 0.12)';
+            ctx.fillRect(x + 1, y + 1, s - 2, s - 2);
+            ctx.strokeStyle = PAL.cobalt;
+            ctx.lineWidth = 1.2;
+            ctx.strokeRect(x + 1, y + 1, s - 2, s - 2);
+          }
+        };
+
+        drawQuadNode(boxX, boxY, boxS, 0, 0, 1, 0);
+
+        // Draw target polygon contour on top
+        ctx.save();
+        ctx.beginPath();
+        ctx.ellipse(boxX + 0.56 * boxS, boxY + 0.48 * boxS, 0.30 * boxS, 0.27 * boxS, 0, 0, Math.PI * 2);
+        ctx.strokeStyle = PAL.boneInk;
+        ctx.lineWidth = 3;
+        ctx.stroke();
+        ctx.restore();
+
+        // Legend at bottom of quadtree card
+        const ly = qy + qh - 46;
+        ctx.font = `600 15px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.emeraldDark;
+        ctx.fillRect(qx + 36, ly - 14, 16, 16);
+        ctx.fillStyle = PAL.boneInk;
+        ctx.fillText('O(1) INTERIOR FAST-FILL', qx + 62, ly);
+
+        ctx.fillStyle = 'rgba(148, 163, 184, 0.45)';
+        ctx.fillRect(qx + 306, ly - 14, 16, 16);
+        ctx.fillStyle = PAL.boneInk;
+        ctx.fillText('O(1) SUBTREE SKIP', qx + 332, ly);
+
+        ctx.strokeStyle = PAL.cobalt;
+        ctx.lineWidth = 2;
+        ctx.strokeRect(qx + 528, ly - 14, 16, 16);
+        ctx.fillStyle = PAL.boneInk;
+        ctx.fillText('LEAF SPLIT', qx + 554, ly);
+
+        // Right Column: 3 Crisp Metric Cards
+        const rx = 876, rw = 948;
+        const cards = [
+          ['12.58M CELLS IN 507 ms', 'zoom=10 (nside = 1024) FULL-SKY mask_healpix(nest=True)', PAL.emeraldDark, 220],
+          ['0 LON / LAT ALLOC', 'AVOIDS ~200 MiB TEMP FLOAT64 ARRAYS · ZERO HEALPY', PAL.cobalt, 468],
+          ['XDGGS · ICON · MPAS · UGRID', 'CF CRS AUTO-DETECTION · CURVILINEAR 8×8 TILE FAST-FILL', PAL.boneInk, 716],
+        ];
+        cards.forEach(([title, sub, col, cy], idx) => {
+          const p = outExpo(mapRange(qt, 0.08 + idx * 0.14, 0.45 + idx * 0.14));
+          const cardY = cy + (1 - p) * 24;
+          ctx.fillStyle = PAL.boneCard;
+          ctx.fillRect(rx, cardY, rw, 224);
+          ctx.strokeStyle = idx === 0 ? PAL.emeraldDark : 'rgba(16, 16, 20, 0.28)';
+          ctx.lineWidth = idx === 0 ? 2.5 : 1.5;
+          ctx.strokeRect(rx, cardY, rw, 224);
+
+          ctx.font = `900 54px ${DISPLAY_FONT}`;
+          ctx.fillStyle = col;
+          ctx.fillText(title, rx + 36, cardY + 104);
+
+          ctx.font = `600 18px ${MONO_FONT}`;
+          ctx.fillStyle = PAL.boneMuted;
+          ctx.fillText(sub, rx + 36, cardY + 158);
+        });
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // ACT 3: 11.25 - 17.8125 s (Bars 6-9.5) — Verified 40-Core Linux Server Benchmarks
+    // -----------------------------------------------------------------------
+    function renderAct3(ctx, t) {
+      const localT = t - 6 * BAR;
+      if (localT < 2.0 * BAR) {
+        // Sub-scene 3A (11.25 - 15.00s, Bone Paper): 5 Animated Benchmark Comparison Bars
+        ctx.fillStyle = PAL.bone;
+        ctx.fillRect(0, 0, W, H);
+        drawEyebrow(ctx, 'ACT 03 / VERIFIED 40-CORE LINUX SERVER BENCHMARKS', 'MEDIAN OF 3 ISOLATED RUNS · vs regionmask 0.13.0', false);
+
+        ctx.textAlign = 'left';
+        ctx.font = `900 60px ${DISPLAY_FONT}`;
+        ctx.fillStyle = PAL.boneInk;
+        ctx.fillText('VERIFIED SERVER BENCHMARKS.', 96, 178);
+
+        ctx.textAlign = 'right';
+        ctx.font = `700 20px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.emeraldDark;
+        ctx.fillText('SPEEDUP vs regionmask 0.13.0 ↑', W - 96, 174);
+        ctx.textAlign = 'left';
+
+        const rows = [
+          ['CESM2LE AR6 mean', '600×192×288 · 58 regions · 22.9s → 11.1ms · 17.2 GiB → 630 MiB', 2070, '2,070×', true],
+          ['CESM2LE regional_std', '600×192×288 · Fused single-pass Rayon variance', 1990, '1,990×', true],
+          ['CESM2LE regional_quantile', '600×192×288 · Zero .where() tensor copy', 269, '269×', false],
+          ['MODIS strided (t, lon, lat)', '3×3600×1800 · Zero-copy strided gather · 5.1× RAM', 163, '163×', false],
+          ['0.1° countries_50 (242)', '1801×3600 · 1.15s → 20.4ms · 0 cell diffs', 56, '56×', false],
+        ];
+
+        const trackX = 724, trackW = 790, rowH = 122, gap = 16, startY = 232;
+        const maxLog = Math.log10(2500);
+
+        rows.forEach(([title, sub, val, labelStr, hero], idx) => {
+          const y = startY + idx * (rowH + gap);
+          const anim = outExpo(mapRange(localT, 0.08 + idx * 0.16, 0.95 + idx * 0.16));
+
+          // Row plate
+          ctx.fillStyle = PAL.boneCard;
+          ctx.fillRect(96, y, W - 192, rowH);
+          ctx.strokeStyle = hero ? 'rgba(5, 150, 105, 0.45)' : 'rgba(16, 16, 20, 0.18)';
+          ctx.lineWidth = hero ? 2 : 1.2;
+          ctx.strokeRect(96, y, W - 192, rowH);
+
+          // Left label (bounded strictly left of trackX)
+          ctx.font = `800 25px ${DISPLAY_FONT}`;
+          ctx.fillStyle = PAL.boneInk;
+          ctx.fillText(title, 126, y + 50);
+          ctx.font = `500 13.5px ${MONO_FONT}`;
+          ctx.fillStyle = PAL.boneMuted;
+          ctx.fillText(sub, 126, y + 84, trackX - 150);
+
+          // Bar track
+          const barY = y + 34, barH = 54;
+          ctx.fillStyle = '#E6E4DF';
+          ctx.fillRect(trackX, barY, trackW, barH);
+
+          const norm = Math.log10(Math.max(2, val)) / maxLog;
+          const bw = Math.max(18, trackW * norm * anim);
+          const barGrad = ctx.createLinearGradient(trackX, barY, trackX + bw, barY);
+          if (hero) {
+            barGrad.addColorStop(0, '#059669');
+            barGrad.addColorStop(1, '#2DD4BF');
+          } else {
+            barGrad.addColorStop(0, '#1D4ED8');
+            barGrad.addColorStop(1, '#38BDF8');
+          }
+          ctx.fillStyle = barGrad;
+          ctx.fillRect(trackX, barY, bw, barH);
+
+          // Right Speedup number
+          const shownVal = Math.max(1, Math.round(val * anim));
+          const shownTxt = anim > 0.98 ? labelStr : `${shownVal.toLocaleString('en-US')}×`;
+          ctx.textAlign = 'right';
+          ctx.font = `900 48px ${DISPLAY_FONT}`;
+          ctx.fillStyle = hero ? PAL.emeraldDark : PAL.cobalt;
+          ctx.fillText(shownTxt, W - 128, y + 76);
+          ctx.textAlign = 'left';
+        });
+
+        ctx.font = `500 15px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.boneMuted;
+        ctx.fillText('BAR LENGTH SHOWN ON LOG10 SPEEDUP SCALE · ALL NUMBERS VERIFIED IN ISOLATED SUBPROCESSES', 96, 956);
+      } else {
+        // Sub-scene 3B (15.00 - 17.8125s, Obsidian): Colossal 2,070x Climax
+        const ct = localT - 2.0 * BAR;
+        const pulse = kickPulse(t, 6.5);
+        ctx.fillStyle = PAL.ink;
+        ctx.fillRect(0, 0, W, H);
+        drawEyebrow(ctx, 'VERIFIED 40-CORE LINUX SERVER', 'CESM2LE AR6 (58 REGIONS) · NUMERICAL PARITY VERIFIED', true);
+
+        const sc = lerp(1.20, 1.0, outExpo(mapRange(ct, 0, 0.25))) + pulse * 0.024;
+        ctx.save();
+        ctx.translate(W / 2, 315);
+        ctx.scale(sc, sc);
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.font = `900 296px ${DISPLAY_FONT}`;
+        ctx.fillStyle = PAL.teal;
+        ctx.shadowColor = 'rgba(45, 212, 191, 0.55)';
+        ctx.shadowBlur = 44;
+        ctx.fillText('2,070×', 0, 0);
+        ctx.restore();
+
+        ctx.textAlign = 'center';
+        ctx.font = `700 32px ${DISPLAY_FONT}`;
+        ctx.fillStyle = PAL.white;
+        ctx.fillText('CESM2LE AR6 REGIONAL MEAN  (22.9 s → 11.1 ms)', W / 2, 504);
+
+        const slabs = [
+          ['27.2×', 'LOWER PEAK RSS (17.2 GiB → 630 MiB)', PAL.white],
+          ['1,990×', 'FUSED REGIONAL_STD (SINGLE PASS)', PAL.teal],
+          ['269×', 'REGIONAL_QUANTILE · 163× MODIS STRIDED', PAL.cyan],
+          ['13.6 ms', 'IMPORT TIME · < 3 MiB WHEEL', PAL.white],
+        ];
+        const sw = 411, gap = 28;
+        const sx0 = W / 2 - (sw * 4 + gap * 3) / 2;
+        for (let i = 0; i < 4; i++) {
+          const trigger = i * BEAT * 0.42;
+          if (ct < trigger) continue;
+          const p = outBack(mapRange(ct, trigger, trigger + 0.20));
+          const sx = sx0 + i * (sw + gap);
+          const sy = 594 + (1 - p) * 36;
+          ctx.fillStyle = PAL.panel;
+          ctx.fillRect(sx, sy, sw, 268);
+          ctx.strokeStyle = i === 1 ? PAL.teal : PAL.panelBorder;
+          ctx.lineWidth = i === 1 ? 2.5 : 1.5;
+          ctx.strokeRect(sx, sy, sw, 268);
+
+          ctx.textAlign = 'left';
+          ctx.font = `900 64px ${DISPLAY_FONT}`;
+          ctx.fillStyle = slabs[i][2];
+          ctx.fillText(slabs[i][0], sx + 28, sy + 116);
+
+          ctx.font = `600 15px ${MONO_FONT}`;
+          ctx.fillStyle = PAL.ash;
+          ctx.fillText(slabs[i][1], sx + 28, sy + 184);
+        }
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // ACT 4: 17.8125 - 22.50 s (Bars 9.5-12, Obsidian) — One-Line Migration & Loop Bookend
+    // -----------------------------------------------------------------------
+    function renderAct4(ctx, t) {
+      const localT = t - 9.5 * BAR;
+      if (localT < 1.5 * BAR) {
+        // Sub-scene 4A (17.8125 - 20.625s): One-Line Migration & CTA Cards
+        ctx.fillStyle = PAL.ink;
+        ctx.fillRect(0, 0, W, H);
+        drawEyebrow(ctx, 'ACT 04 / ONE-LINE MIGRATION', 'DROP-IN XARRAY & DASK · APACHE-2.0 · SKYBORN-ORG', true);
+
+        const enter = outExpo(mapRange(localT, 0, 0.35));
+        ctx.textAlign = 'left';
+        ctx.font = `900 64px ${DISPLAY_FONT}`;
+        ctx.fillStyle = PAL.white;
+        ctx.fillText('ONE LINE TO MIGRATE.', 96, 192 + (1 - enter) * 18);
+
+        // Code block card
+        const cx = 96, cy = 244, cw = W - 192, ch = 368;
+        ctx.fillStyle = PAL.panelDark;
+        ctx.fillRect(cx, cy, cw, ch);
+        ctx.strokeStyle = PAL.panelBorder;
+        ctx.lineWidth = 2;
+        ctx.strokeRect(cx, cy, cw, ch);
+
+        // Window dots
+        for (let d = 0; d < 3; d++) {
+          ctx.fillStyle = ['#E11D48', '#FBBF24', '#10B981'][d];
+          ctx.beginPath();
+          ctx.arc(cx + 34 + d * 24, cy + 32, 7, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.font = `600 15px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.ash;
+        ctx.fillText('migration.py', cx + 124, cy + 38);
+
+        // Highlighted drop-in line
+        const hlA = outExpo(mapRange(localT, 0.12, 0.45));
+        ctx.fillStyle = `rgba(16, 185, 129, ${0.15 * hlA})`;
+        ctx.fillRect(cx + 28, cy + 120, cw - 56, 62);
+        ctx.strokeStyle = `rgba(45, 212, 191, ${0.72 * hlA})`;
+        ctx.lineWidth = 1.8;
+        ctx.strokeRect(cx + 28, cy + 120, cw - 56, 62);
+
+        ctx.font = `500 24px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.graphite;
+        ctx.fillText('# Before: import regionmask   (requires GDAL/GEOS + pooch + .where() copies)', cx + 48, cy + 96);
+
+        ctx.font = `700 28px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.teal;
+        ctx.fillText('import regionmaskx as rmx', cx + 48, cy + 160);
+
+        ctx.textAlign = 'right';
+        ctx.font = `700 17px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.emerald;
+        ctx.fillText('DROP-IN REPLACEMENT · < 14 ms IMPORT', cx + cw - 48, cy + 157);
+        ctx.textAlign = 'left';
+
+        const l3 = outExpo(mapRange(localT, 0.35, 0.72));
+        ctx.save();
+        ctx.globalAlpha = l3;
+        ctx.font = `500 25px ${MONO_FONT}`;
+        ctx.fillStyle = PAL.white;
+        ctx.fillText('plan = rmx.defined_regions.ar6.all.compile_reducer(ds, weights="cos_lat")', cx + 48, cy + 244);
+        ctx.fillStyle = PAL.cyan;
+        ctx.fillText('ts_mean, ts_std = plan.mean(ds["tas"]), plan.std(ds["tas"], ddof=1)', cx + 48, cy + 304);
+        ctx.restore();
+
+        // Bottom 3 Call-to-Action Cards
+        const cta = [
+          ['$ pip install regionmaskx', 'PURE-RUST WHEEL · PYTHON 3.10–3.15', true],
+          ['regionmaskx.readthedocs.io', 'GUIDES · API · BENCHMARKS', false],
+          ['github.com/skyborn-org/regionmaskx', 'APACHE-2.0 · OPEN SOURCE', false],
+        ];
+        const bw = 556, bgap = 30;
+        for (let i = 0; i < 3; i++) {
+          const bx = 96 + i * (bw + bgap);
+          const p = outExpo(mapRange(localT, 0.30 + i * 0.14, 0.70 + i * 0.14));
+          const by = 668 + (1 - p) * 26;
+          ctx.fillStyle = PAL.panel;
+          ctx.fillRect(bx, by, bw, 232);
+          ctx.strokeStyle = cta[i][2] ? PAL.teal : PAL.panelBorder;
+          ctx.lineWidth = cta[i][2] ? 2.5 : 1.5;
+          ctx.strokeRect(bx, by, bw, 232);
+
+          ctx.font = `800 ${i === 2 ? 23 : 27}px ${MONO_FONT}`;
+          ctx.fillStyle = cta[i][2] ? PAL.teal : PAL.white;
+          ctx.fillText(cta[i][0], bx + 28, by + 104);
+
+          ctx.font = `600 16px ${MONO_FONT}`;
+          ctx.fillStyle = PAL.ash;
+          ctx.fillText(cta[i][1], bx + 28, by + 158);
+        }
+      } else {
+        // Sub-scene 4B (20.625 - 22.50s): Seamless Loop Bookend back to Frame 0
+        const bt = localT - 1.5 * BAR;
+        const p = outExpo(mapRange(bt, 0.0, 0.95));
+        const settle = inOutQuart(mapRange(bt, 1.15, 1.5 * BAR));
+
+        ctx.fillStyle = PAL.ink;
+        ctx.fillRect(0, 0, W, H);
+        ctx.strokeStyle = 'rgba(242, 241, 238, 0.042)';
+        ctx.lineWidth = 1;
+        for (let x = 240; x < W; x += 240) strokeLine(ctx, x, 0, x, H, ctx.strokeStyle, 1);
+        for (let y = 180; y < H; y += 180) strokeLine(ctx, 0, y, W, y, ctx.strokeStyle, 1);
+
+        const cmX = lerp(-120, 96, p);
+        const cmY = lerp(-120, 72, p);
+        drawCropMarks(ctx, cmX, cmY, 44, 'rgba(45, 212, 191, 0.72)', 2.2);
+
+        const emblemScale = lerp(0.84, 0.78, settle);
+        const emblemY = lerp(340, H / 2 - 40, settle);
+        drawEmblem(ctx, W / 2, emblemY, emblemScale, lerp(0.55, 0, settle), 0.35 * (1 - settle));
+
+        const uiAlpha = p * (1 - settle);
+        if (uiAlpha > 0.01) {
+          ctx.save();
+          ctx.globalAlpha = uiAlpha;
+          ctx.textAlign = 'center';
+
+          ctx.fillStyle = PAL.panel;
+          ctx.fillRect(W / 2 - 310, 588, 620, 88);
+          ctx.strokeStyle = PAL.teal;
+          ctx.lineWidth = 2;
+          ctx.strokeRect(W / 2 - 310, 588, 620, 88);
+
+          ctx.font = `700 32px ${MONO_FONT}`;
+          ctx.fillStyle = PAL.white;
+          ctx.fillText('$ pip install regionmaskx', W / 2, 643);
+
+          ctx.font = `600 20px ${MONO_FONT}`;
+          ctx.fillStyle = PAL.ash;
+          ctx.fillText('regionmaskx.readthedocs.io  ·  github.com/skyborn-org/regionmaskx', W / 2, 740);
+          ctx.restore();
+        }
+
+        if (settle > 0.05) {
+          drawSpark(ctx, lerp(W / 2, 180, settle), lerp(H / 2 - 40, 880, settle), null, PAL.teal);
+        }
+      }
+    }
+
+    function renderPlateDirect(ctx, rawT) {
+      const t = clamp(rawT, 0, DURATION);
+      if (t < 3 * BAR) renderAct1(ctx, t);
+      else if (t < 6 * BAR) renderAct2(ctx, t);
+      else if (t < 9.5 * BAR) renderAct3(ctx, t);
+      else renderAct4(ctx, t);
+    }
+
+    function motionBlurSamplesFor(t) {
+      const hotspots = [
+        [BAR - 0.05, BAR + 0.36],
+        [3 * BAR - 0.05, 3 * BAR + 0.25],
+        [4.5 * BAR - 0.05, 4.5 * BAR + 0.25],
+        [6 * BAR - 0.05, 6 * BAR + 0.25],
+        [8 * BAR - 0.05, 8 * BAR + 0.30],
+        [9.5 * BAR - 0.05, 9.5 * BAR + 0.25],
+        [11 * BAR - 0.05, 11 * BAR + 0.30],
+      ];
+      for (const [a, b] of hotspots) {
+        if (t >= a && t <= b) return 4;
+      }
+      return 1;
+    }
+
+    window.renderAt = function renderAt(tRaw) {
+      const t = ((tRaw % DURATION) + DURATION) % DURATION;
+      const nSub = motionBlurSamplesFor(t);
+
+      if (nSub === 1) {
+        renderPlateDirect(stageCtx, t);
+      } else {
+        const shutter = 0.0085;
+        for (let k = 0; k < nSub; k++) {
+          const ts = Math.max(0, t - shutter * (k / nSub));
+          renderPlateDirect(workCtx, ts);
+          stageCtx.save();
+          stageCtx.globalAlpha = 1 / (k + 1);
+          stageCtx.drawImage(workCanvas, 0, 0);
+          stageCtx.restore();
+        }
+      }
+
+      if (!NO_GRAIN) {
+        stageCtx.save();
+        stageCtx.globalAlpha = 0.016;
+        const pat = stageCtx.createPattern(grainCanvas, 'repeat');
+        stageCtx.fillStyle = pat;
+        stageCtx.fillRect(0, 0, W, H);
+        stageCtx.restore();
+      }
+    };
+
+    window.renderFrameDataUrl = function renderFrameDataUrl(tRaw) {
+      window.renderAt(tRaw);
+      return stage.toDataURL('image/png');
+    };
+
+    if (params.get('render') === '1') {
+      document.body.classList.add('is-render');
+      window.renderAt(parseFloat(params.get('t') || '0'));
+      return;
+    }
+
+    let curT = parseFloat(params.get('t') || '0');
+    let playing = false;
+    let lastTs = 0;
+    const playBtn = document.getElementById('play-btn');
+    const scrub = document.getElementById('scrub');
+    const readout = document.getElementById('time-readout');
+
+    function updateUi() {
+      scrub.value = curT.toFixed(2);
+      const bar = Math.floor(curT / BAR);
+      readout.textContent = `${curT.toFixed(2)}s / ${DURATION.toFixed(2)}s · BAR ${bar}`;
+    }
+
+    function tick(ts) {
+      if (playing) {
+        if (lastTs) curT = (curT + (ts - lastTs) / 1000) % DURATION;
+        lastTs = ts;
+        window.renderAt(curT);
+        updateUi();
+        requestAnimationFrame(tick);
+      }
+    }
+
+    const togglePlay = () => {
+      playing = !playing;
+      playBtn.textContent = playing ? 'PAUSE' : 'PLAY';
+      lastTs = 0;
+      if (playing) requestAnimationFrame(tick);
+    };
+
+    playBtn.addEventListener('click', togglePlay);
+    scrub.addEventListener('input', () => {
+      curT = parseFloat(scrub.value);
+      window.renderAt(curT);
+      updateUi();
+    });
+    window.addEventListener('keydown', (e) => {
+      if (e.code === 'Space') { e.preventDefault(); togglePlay(); }
+      if (e.code === 'ArrowRight') { curT = (curT + 1.0) % DURATION; window.renderAt(curT); updateUi(); }
+      if (e.code === 'ArrowLeft') { curT = (curT - 1.0 + DURATION) % DURATION; window.renderAt(curT); updateUi(); }
+      if (e.key === ']') { curT = (curT + BAR) % DURATION; window.renderAt(curT); updateUi(); }
+      if (e.key === '[') { curT = (curT - BAR + DURATION) % DURATION; window.renderAt(curT); updateUi(); }
+    });
+
+    Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 2000))]).then(() => {
+      window.renderAt(curT);
+      updateUi();
+    });
+  })();
+  </script>
+</body>
+</html>

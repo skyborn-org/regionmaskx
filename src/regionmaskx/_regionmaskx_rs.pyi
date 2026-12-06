@@ -38,6 +38,35 @@ class SparseMask3D:
     ) -> NDArray[np.float64]: ...
 
 class ReductionPlan:
+    @classmethod
+    def from_dense_mask_i32(
+        cls,
+        mask: NDArray[np.int32],
+        spatial_shape: Sequence[int],
+        region_numbers: Sequence[int],
+        fill_value: int = -1,
+        lat: NDArray[np.float32] | NDArray[np.float64] | None = None,
+        weights: NDArray[np.float32] | NDArray[np.float64] | None = None,
+        cos_lat: bool = False,
+    ) -> ReductionPlan: ...
+    @classmethod
+    def from_dense_mask_3d_bool(
+        cls,
+        mask: NDArray[np.bool_],
+        spatial_shape: Sequence[int],
+        lat: NDArray[np.float32] | NDArray[np.float64] | None = None,
+        weights: NDArray[np.float32] | NDArray[np.float64] | None = None,
+        cos_lat: bool = False,
+    ) -> ReductionPlan: ...
+    @classmethod
+    def from_dense_mask_3d_f64(
+        cls,
+        mask: NDArray[np.float64],
+        spatial_shape: Sequence[int],
+        lat: NDArray[np.float32] | NDArray[np.float64] | None = None,
+        weights: NDArray[np.float32] | NDArray[np.float64] | None = None,
+        cos_lat: bool = False,
+    ) -> ReductionPlan: ...
     @property
     def n_regions(self) -> int: ...
     @property
@@ -143,6 +172,7 @@ class PreparedRegions:
         wrap_lon: bool = True,
         use_overlap_resolution: bool = True,
         parallel: bool = True,
+        min_frac: float | None = None,
     ) -> NDArray[np.int16]: ...
     def mask_rectilinear_i32(
         self,
@@ -155,6 +185,7 @@ class PreparedRegions:
         wrap_lon: bool = True,
         use_overlap_resolution: bool = True,
         parallel: bool = True,
+        min_frac: float | None = None,
     ) -> NDArray[np.int32]: ...
     def mask_rectilinear_f64(
         self,
@@ -166,6 +197,7 @@ class PreparedRegions:
         wrap_lon: bool = True,
         use_overlap_resolution: bool = True,
         parallel: bool = True,
+        min_frac: float | None = None,
     ) -> NDArray[np.float64]: ...
     def mask_rectilinear_3d_bool(
         self,
@@ -176,6 +208,7 @@ class PreparedRegions:
         wrap_lon: bool = True,
         use_overlap_resolution: bool = True,
         parallel: bool = True,
+        min_frac: float | None = None,
     ) -> NDArray[np.bool_]: ...
     def mask_rectilinear_3d_frac(
         self,
@@ -197,6 +230,7 @@ class PreparedRegions:
         wrap_lon: bool = True,
         use_overlap_resolution: bool = True,
         parallel: bool = True,
+        min_frac: float | None = None,
     ) -> SparseMask3D: ...
     def mask_rectilinear_3d_bool_active(
         self,
@@ -207,6 +241,7 @@ class PreparedRegions:
         wrap_lon: bool = True,
         use_overlap_resolution: bool = True,
         parallel: bool = True,
+        min_frac: float | None = None,
     ) -> tuple[list[int], NDArray[np.bool_]]: ...
     def mask_rectilinear_3d_frac_active(
         self,
@@ -297,6 +332,7 @@ class PreparedRegions:
         wrap_lon: bool = True,
         use_overlap_resolution: bool = True,
         parallel: bool = True,
+        min_frac: float | None = None,
     ) -> NDArray[np.int16]: ...
     def mask_curvilinear_i32(
         self,
@@ -309,6 +345,7 @@ class PreparedRegions:
         wrap_lon: bool = True,
         use_overlap_resolution: bool = True,
         parallel: bool = True,
+        min_frac: float | None = None,
     ) -> NDArray[np.int32]: ...
     def mask_curvilinear_f64(
         self,
@@ -320,6 +357,7 @@ class PreparedRegions:
         wrap_lon: bool = True,
         use_overlap_resolution: bool = True,
         parallel: bool = True,
+        min_frac: float | None = None,
     ) -> NDArray[np.float64]: ...
     def mask_unstructured_i16(
         self,
@@ -365,6 +403,7 @@ class PreparedRegions:
         wrap_lon: bool = True,
         use_overlap_resolution: bool = True,
         parallel: bool = True,
+        min_frac: float | None = None,
     ) -> NDArray[np.bool_]: ...
     def mask_unstructured_3d_bool(
         self,
@@ -385,6 +424,7 @@ class PreparedRegions:
         wrap_lon: bool = True,
         use_overlap_resolution: bool = True,
         parallel: bool = True,
+        min_frac: float | None = None,
     ) -> tuple[list[int], NDArray[np.bool_]]: ...
     def mask_unstructured_3d_bool_active(
         self,
