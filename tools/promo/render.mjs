@@ -15,9 +15,6 @@ const FFMPEG_BIN = '/opt/homebrew/bin/ffmpeg';
 
 function resolveScratchBase() {
   if (process.env.RMX_PROMO_TMP) return process.env.RMX_PROMO_TMP;
-  if (fs.existsSync('/Volumes/CargoRAM')) {
-    return path.join('/Volumes/CargoRAM', 'rmx_promo_tmp');
-  }
   return path.join(os.tmpdir(), 'rmx_promo_tmp');
 }
 
