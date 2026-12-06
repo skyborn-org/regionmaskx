@@ -64,8 +64,10 @@ dev = [
 ]
 
 [project.urls]
-"Homepage" = "https://github.com/skyborn-org/regionmaskx"
+"Homepage" = "https://regionmaskx.readthedocs.io/en/latest/"
+"Documentation" = "https://regionmaskx.readthedocs.io/en/latest/"
 "Repository" = "https://github.com/skyborn-org/regionmaskx"
+"Changelog" = "https://github.com/skyborn-org/regionmaskx/blob/main/CHANGELOG.md"
 "Issues" = "https://github.com/skyborn-org/regionmaskx/issues"
 
 [tool.maturin]

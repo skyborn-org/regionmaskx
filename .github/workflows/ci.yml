@@ -205,7 +205,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          maturin build --release --out "$RUNNER_TEMP/wheels" -i "$(command -v python)"
+          maturin build --profile dist --out "$RUNNER_TEMP/wheels" -i "$(command -v python)"
           WHL=$(find "$RUNNER_TEMP/wheels" -name 'regionmaskx-*.whl' | head -n 1)
           SIZE=$(python -B -c 'import os, sys; print(os.path.getsize(sys.argv[1]))' "$WHL")
           echo "Wheel: $WHL ($SIZE bytes)"
