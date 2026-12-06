@@ -9,7 +9,7 @@ use numpy::{PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyAnyMethods, PyByteArray, PyBytes, PyDict, PySequence};
-use regionmaskx_core::geometry::{compute_bbox, ring_signed_area};
+use regionmaskx_core::geometry::{compute_bbox, repair_polygon_part, ring_signed_area};
 use regionmaskx_core::{BBox, PoleMode, PolygonPart, RegionArena, RegionRecord, RingMeta};
 use regionmaskx_defc::{
     EncodedDataset, PART_FLAG_ANTIMERIDIAN, PART_FLAG_POLE_NORTH, PART_FLAG_POLE_SOUTH,
@@ -126,7 +126,8 @@ fn union_bbox(a: Option<BBox>, b: BBox) -> BBox {
     }
 }
 
-/// Appends one logical region (with one or more `RawPart`s) into `arena`.
+/// Appends one logical region (with one or more `RawPart`s) into `arena`,
+/// automatically repairing messy real-world ring topology unless disabled for pre-validated archives.
 #[allow(clippy::too_many_arguments)]
 pub fn push_region_parts(
     arena: &mut RegionArena,
@@ -134,8 +135,31 @@ pub fn push_region_parts(
     name: String,
     abbrev: String,
     iso_a3: Option<String>,
+    parts: Vec<RawPart>,
+    convert_gcj02: bool,
+) -> Result<(), String> {
+    push_region_parts_inner(
+        arena,
+        number,
+        name,
+        abbrev,
+        iso_a3,
+        parts,
+        convert_gcj02,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_region_parts_inner(
+    arena: &mut RegionArena,
+    number: i32,
+    name: String,
+    abbrev: String,
+    iso_a3: Option<String>,
     mut parts: Vec<RawPart>,
     convert_gcj02: bool,
+    repair_topology: bool,
 ) -> Result<(), String> {
     let region_idx = arena.regions.len() as u32;
     let part_start = arena.parts.len() as u32;
@@ -143,83 +167,192 @@ pub fn push_region_parts(
     let mut best_area = -1.0_f64;
     let mut centroid = (0.0_f64, 0.0_f64);
 
-    for part in &mut parts {
-        if part.rings.is_empty() {
-            continue;
-        }
-        let ring_start = arena.rings.len() as u32;
-        let mut part_bbox: Option<BBox> = None;
-        let mut part_antimeridian = part.explicit_antimeridian.unwrap_or(false);
-        let mut part_pole = part.explicit_pole.unwrap_or(PoleMode::None);
-
-        for (ring_i, (lons, lats, is_hole)) in part.rings.iter_mut().enumerate() {
-            if lons.len() != lats.len() {
-                return Err(format!(
-                    "ring coordinate length mismatch: {} != {}",
-                    lons.len(),
-                    lats.len()
-                ));
-            }
-            if lons.len() < 3 {
+    if repair_topology {
+        for part in &mut parts {
+            if part.rings.is_empty() {
                 continue;
             }
-            if convert_gcj02 {
-                apply_gcj02_transform(lons, lats);
+            for (lons, lats, _) in &mut part.rings {
+                if lons.len() != lats.len() {
+                    return Err(format!(
+                        "ring coordinate length mismatch: {} != {}",
+                        lons.len(),
+                        lats.len()
+                    ));
+                }
+                if convert_gcj02 {
+                    apply_gcj02_transform(lons, lats);
+                }
             }
-            ensure_closed_ring(lons, lats);
+            let valid_rings: Vec<&(Vec<f64>, Vec<f64>, bool)> = part
+                .rings
+                .iter()
+                .filter(|(lons, _, _)| lons.len() >= 3)
+                .collect();
+            let Some(ext) = valid_rings.first() else {
+                continue;
+            };
+            let hole_slices: Vec<(&[f64], &[f64])> = valid_rings[1..]
+                .iter()
+                .map(|(hx, hy, _)| (hx.as_slice(), hy.as_slice()))
+                .collect();
+            let repaired_parts = repair_polygon_part(&ext.0, &ext.1, &hole_slices);
+            let single_split = repaired_parts.len() == 1;
 
-            let rbox = compute_bbox(lons, lats)
-                .ok_or_else(|| "empty ring after validation".to_string())?;
-            let is_projected = rbox.min_lon < -360.001
-                || rbox.max_lon > 360.001
-                || rbox.min_lat < -90.001
-                || rbox.max_lat > 90.001;
-            if is_projected {
-                part_antimeridian = false;
-                part_pole = PoleMode::None;
-            } else {
-                if part.explicit_antimeridian.is_none() && infer_antimeridian(lons) {
-                    part_antimeridian = true;
-                }
-                if ring_i == 0 && part.explicit_pole.is_none() {
-                    part_pole = infer_pole_from_ring(lons, lats, rbox);
-                }
-            }
-            if ring_i == 0 && !*is_hole {
-                let area = ring_signed_area(lons, lats).abs();
-                if area > best_area {
-                    best_area = area;
-                    centroid = ring_centroid(lons, lats, rbox);
-                }
-            }
-            part_bbox = Some(union_bbox(part_bbox, rbox));
+            for rpart in repaired_parts {
+                let ring_start = arena.rings.len() as u32;
+                let mut part_bbox: Option<BBox> = None;
+                let mut part_antimeridian = if single_split {
+                    part.explicit_antimeridian.unwrap_or(false)
+                } else {
+                    false
+                };
+                let mut part_pole = if single_split {
+                    part.explicit_pole.unwrap_or(PoleMode::None)
+                } else {
+                    PoleMode::None
+                };
 
-            let vertex_start = arena.lons.len() as u32;
-            let vertex_len = lons.len() as u32;
-            arena.lons.extend_from_slice(lons);
-            arena.lats.extend_from_slice(lats);
-            arena.rings.push(RingMeta {
-                vertex_start,
-                vertex_len,
-                is_hole: *is_hole,
-                bbox: rbox,
+                let mut push_ring = |mut lons: Vec<f64>, mut lats: Vec<f64>, is_hole: bool, ring_i: usize| -> Result<(), String> {
+                    ensure_closed_ring(&mut lons, &mut lats);
+                    let rbox = compute_bbox(&lons, &lats)
+                        .ok_or_else(|| "empty ring after validation".to_string())?;
+                    let is_projected = rbox.min_lon < -360.001
+                        || rbox.max_lon > 360.001
+                        || rbox.min_lat < -90.001
+                        || rbox.max_lat > 90.001;
+                    if is_projected {
+                        part_antimeridian = false;
+                        part_pole = PoleMode::None;
+                    } else {
+                        if !(single_split && part.explicit_antimeridian.is_some()) && infer_antimeridian(&lons) {
+                            part_antimeridian = true;
+                        }
+                        if ring_i == 0 && !(single_split && part.explicit_pole.is_some()) {
+                            part_pole = infer_pole_from_ring(&lons, &lats, rbox);
+                        }
+                    }
+                    if ring_i == 0 && !is_hole {
+                        let area = ring_signed_area(&lons, &lats).abs();
+                        if area > best_area {
+                            best_area = area;
+                            centroid = ring_centroid(&lons, &lats, rbox);
+                        }
+                    }
+                    part_bbox = Some(union_bbox(part_bbox, rbox));
+                    let vertex_start = arena.lons.len() as u32;
+                    let vertex_len = lons.len() as u32;
+                    arena.lons.extend_from_slice(&lons);
+                    arena.lats.extend_from_slice(&lats);
+                    arena.rings.push(RingMeta {
+                        vertex_start,
+                        vertex_len,
+                        is_hole,
+                        bbox: rbox,
+                    });
+                    Ok(())
+                };
+
+                push_ring(rpart.exterior.0, rpart.exterior.1, false, 0)?;
+                for (h_idx, (hx, hy)) in rpart.holes.into_iter().enumerate() {
+                    push_ring(hx, hy, true, h_idx + 1)?;
+                }
+
+                let ring_count = (arena.rings.len() as u32) - ring_start;
+                if ring_count == 0 {
+                    continue;
+                }
+                let pbox = part_bbox.unwrap_or(BBox::new(0.0, 0.0, 0.0, 0.0));
+                region_bbox = Some(union_bbox(region_bbox, pbox));
+                arena.parts.push(PolygonPart {
+                    region_idx,
+                    ring_start,
+                    ring_count,
+                    bbox: pbox,
+                    pole_mode: part_pole,
+                    crosses_antimeridian: part_antimeridian,
+                });
+            }
+        }
+    } else {
+        for part in &mut parts {
+            if part.rings.is_empty() {
+                continue;
+            }
+            let ring_start = arena.rings.len() as u32;
+            let mut part_bbox: Option<BBox> = None;
+            let mut part_antimeridian = part.explicit_antimeridian.unwrap_or(false);
+            let mut part_pole = part.explicit_pole.unwrap_or(PoleMode::None);
+
+            for (ring_i, (lons, lats, is_hole)) in part.rings.iter_mut().enumerate() {
+                if lons.len() != lats.len() {
+                    return Err(format!(
+                        "ring coordinate length mismatch: {} != {}",
+                        lons.len(),
+                        lats.len()
+                    ));
+                }
+                if lons.len() < 3 {
+                    continue;
+                }
+                if convert_gcj02 {
+                    apply_gcj02_transform(lons, lats);
+                }
+                ensure_closed_ring(lons, lats);
+
+                let rbox = compute_bbox(lons, lats)
+                    .ok_or_else(|| "empty ring after validation".to_string())?;
+                let is_projected = rbox.min_lon < -360.001
+                    || rbox.max_lon > 360.001
+                    || rbox.min_lat < -90.001
+                    || rbox.max_lat > 90.001;
+                if is_projected {
+                    part_antimeridian = false;
+                    part_pole = PoleMode::None;
+                } else {
+                    if part.explicit_antimeridian.is_none() && infer_antimeridian(lons) {
+                        part_antimeridian = true;
+                    }
+                    if ring_i == 0 && part.explicit_pole.is_none() {
+                        part_pole = infer_pole_from_ring(lons, lats, rbox);
+                    }
+                }
+                if ring_i == 0 && !*is_hole {
+                    let area = ring_signed_area(lons, lats).abs();
+                    if area > best_area {
+                        best_area = area;
+                        centroid = ring_centroid(lons, lats, rbox);
+                    }
+                }
+                part_bbox = Some(union_bbox(part_bbox, rbox));
+
+                let vertex_start = arena.lons.len() as u32;
+                let vertex_len = lons.len() as u32;
+                arena.lons.extend_from_slice(lons);
+                arena.lats.extend_from_slice(lats);
+                arena.rings.push(RingMeta {
+                    vertex_start,
+                    vertex_len,
+                    is_hole: *is_hole,
+                    bbox: rbox,
+                });
+            }
+
+            let ring_count = (arena.rings.len() as u32) - ring_start;
+            if ring_count == 0 {
+                continue;
+            }
+            let pbox = part_bbox.unwrap_or(BBox::new(0.0, 0.0, 0.0, 0.0));
+            region_bbox = Some(union_bbox(region_bbox, pbox));
+            arena.parts.push(PolygonPart {
+                region_idx,
+                ring_start,
+                ring_count,
+                bbox: pbox,
+                pole_mode: part_pole,
+                crosses_antimeridian: part_antimeridian,
             });
         }
-
-        let ring_count = (arena.rings.len() as u32) - ring_start;
-        if ring_count == 0 {
-            continue;
-        }
-        let pbox = part_bbox.unwrap_or(BBox::new(0.0, 0.0, 0.0, 0.0));
-        region_bbox = Some(union_bbox(region_bbox, pbox));
-        arena.parts.push(PolygonPart {
-            region_idx,
-            ring_start,
-            ring_count,
-            bbox: pbox,
-            pole_mode: part_pole,
-            crosses_antimeridian: part_antimeridian,
-        });
     }
 
     let part_count = (arena.parts.len() as u32) - part_start;
@@ -304,13 +437,14 @@ pub fn arena_from_encoded_dataset(ds: &EncodedDataset) -> Result<RegionArena, St
             });
         }
 
-        push_region_parts(
+        push_region_parts_inner(
             &mut arena,
             r.number,
             r.name.clone(),
             r.abbrev.clone(),
             r.iso_a3.clone(),
             raw_parts,
+            false,
             false,
         )?;
         // Preserve canonical quantized centroid from RMXR header if present.
@@ -352,13 +486,14 @@ pub fn arena_subset(src: &RegionArena, indices: &[usize]) -> Result<RegionArena,
                 explicit_antimeridian: Some(p.crosses_antimeridian),
             });
         }
-        push_region_parts(
+        push_region_parts_inner(
             &mut out,
             rec.number,
             rec.name.clone(),
             rec.abbrev.clone(),
             rec.iso_a3.clone(),
             raw_parts,
+            false,
             false,
         )?;
         if let Some(dst_rec) = out.regions.last_mut() {
@@ -408,13 +543,14 @@ pub fn arena_union(
                     explicit_antimeridian: Some(p.crosses_antimeridian),
                 });
             }
-            push_region_parts(
+            push_region_parts_inner(
                 &mut out,
                 numbers[cursor],
                 rec.name.clone(),
                 rec.abbrev.clone(),
                 rec.iso_a3.clone(),
                 raw_parts,
+                false,
                 false,
             )?;
             if let Some(dst_rec) = out.regions.last_mut() {

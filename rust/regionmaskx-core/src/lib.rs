@@ -1,6 +1,7 @@
 //! Pure-Rust geospatial region masking, analytical fractional overlap,
 //! and fused regional reduction core for `regionmaskx`.
 
+pub mod bitpack;
 pub mod fractional;
 pub mod geometry;
 pub mod healpix;
@@ -12,9 +13,14 @@ pub mod unstructured;
 
 use thiserror::Error;
 
+pub use bitpack::{
+    bitpacked_any, bitpacked_count, bitpacked_to_2d_i32, bitpacked_to_u64, pack_bool_3d,
+    unpack_bitpacked_3d, unpack_bitpacked_region,
+};
 pub use fractional::validate_explicit_1d_bounds;
 pub use geometry::{
-    gcj02_to_wgs84, infer_curvilinear_bounds, union_bboxes, wgs84_to_gcj02, RegionArenaBuilder,
+    gcj02_to_wgs84, infer_curvilinear_bounds, repair_polygon_part, repair_polygon_ring,
+    union_bboxes, wgs84_to_gcj02, RegionArenaBuilder, RepairedPart,
 };
 pub use polygonize::{polygonize_2d_mask, polygonize_2d_mask_to_arena};
 pub use reduce::{
@@ -1261,6 +1267,100 @@ impl PreparedRegions {
         opts: MaskOptions,
     ) -> Result<(Vec<usize>, Vec<u8>), CoreError> {
         healpix::mask_healpix_3d_bool_active(self, nside, nest, cell_ids, opts)
+    }
+
+    /// Computes dense bitpacked `(ceil(n_regions/8), n_lat, n_lon)` `u8` mask over 1D rectilinear grids.
+    pub fn mask_rectilinear_3d_bitpacked(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        min_frac: Option<f64>,
+        opts: MaskOptions,
+    ) -> Result<Vec<u8>, CoreError> {
+        bitpack::mask_rectilinear_3d_bitpacked(self, lon, lat, min_frac, opts)
+    }
+
+    /// Computes active-only (`drop=True`) bitpacked mask over 1D rectilinear grids.
+    pub fn mask_rectilinear_3d_bitpacked_active(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        min_frac: Option<f64>,
+        opts: MaskOptions,
+    ) -> Result<(Vec<usize>, Vec<u8>), CoreError> {
+        bitpack::mask_rectilinear_3d_bitpacked_active(self, lon, lat, min_frac, opts)
+    }
+
+    /// Computes dense bitpacked mask over 2D curvilinear grids.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mask_curvilinear_3d_bitpacked(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        bounds_2d: Option<(&[f64], &[f64])>,
+        shape: (usize, usize),
+        min_frac: Option<f64>,
+        opts: MaskOptions,
+    ) -> Result<Vec<u8>, CoreError> {
+        bitpack::mask_curvilinear_3d_bitpacked(self, lon, lat, bounds_2d, shape, min_frac, opts)
+    }
+
+    /// Computes active-only (`drop=True`) bitpacked mask over 2D curvilinear grids.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mask_curvilinear_3d_bitpacked_active(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        bounds_2d: Option<(&[f64], &[f64])>,
+        shape: (usize, usize),
+        min_frac: Option<f64>,
+        opts: MaskOptions,
+    ) -> Result<(Vec<usize>, Vec<u8>), CoreError> {
+        bitpack::mask_curvilinear_3d_bitpacked_active(
+            self, lon, lat, bounds_2d, shape, min_frac, opts,
+        )
+    }
+
+    /// Computes dense bitpacked mask over 1D unstructured points.
+    pub fn mask_unstructured_3d_bitpacked(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        opts: MaskOptions,
+    ) -> Result<Vec<u8>, CoreError> {
+        bitpack::mask_unstructured_3d_bitpacked(self, lon, lat, opts)
+    }
+
+    /// Computes active-only (`drop=True`) bitpacked mask over 1D unstructured points.
+    pub fn mask_unstructured_3d_bitpacked_active(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        opts: MaskOptions,
+    ) -> Result<(Vec<usize>, Vec<u8>), CoreError> {
+        bitpack::mask_unstructured_3d_bitpacked_active(self, lon, lat, opts)
+    }
+
+    /// Computes dense bitpacked mask over HEALPix pixels.
+    pub fn mask_healpix_3d_bitpacked(
+        &self,
+        nside: u64,
+        nest: bool,
+        cell_ids: Option<&[u64]>,
+        opts: MaskOptions,
+    ) -> Result<Vec<u8>, CoreError> {
+        bitpack::mask_healpix_3d_bitpacked(self, nside, nest, cell_ids, opts)
+    }
+
+    /// Computes active-only (`drop=True`) bitpacked mask over HEALPix pixels.
+    pub fn mask_healpix_3d_bitpacked_active(
+        &self,
+        nside: u64,
+        nest: bool,
+        cell_ids: Option<&[u64]>,
+        opts: MaskOptions,
+    ) -> Result<(Vec<usize>, Vec<u8>), CoreError> {
+        bitpack::mask_healpix_3d_bitpacked_active(self, nside, nest, cell_ids, opts)
     }
 
     /// Builds a reusable sparse reduction plan over HEALPix pixels (`nest = true|false`,

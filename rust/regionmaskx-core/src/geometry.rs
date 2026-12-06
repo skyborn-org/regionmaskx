@@ -844,6 +844,501 @@ pub fn gcj02_to_wgs84_in_place(lons: &mut [f64], lats: &mut [f64]) -> Result<(),
     Ok(())
 }
 
+/// Repaired polygon part consisting of one simple exterior ring and any enclosed holes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RepairedPart {
+    pub exterior: (Vec<f64>, Vec<f64>),
+    pub holes: Vec<(Vec<f64>, Vec<f64>)>,
+}
+
+#[inline]
+fn pts_close(a: (f64, f64), b: (f64, f64)) -> bool {
+    (a.0 - b.0).abs() <= 1e-12 && (a.1 - b.1).abs() <= 1e-12
+}
+
+fn clean_ring_spikes_and_collinear(pts: &mut Vec<(f64, f64)>, is_projected: bool) -> bool {
+    let mut changed = false;
+    let max_passes = pts.len().saturating_mul(2).max(4);
+    for _ in 0..max_passes {
+        let n = pts.len();
+        if n < 3 {
+            pts.clear();
+            return true;
+        }
+        let mut removed = false;
+        for i in 0..n {
+            let prev = (i + n - 1) % n;
+            let next = (i + 1) % n;
+            let a = pts[prev];
+            let b = pts[i];
+            let c = pts[next];
+
+            if pts_close(b, a) {
+                pts.remove(i);
+                changed = true;
+                removed = true;
+                break;
+            }
+            if pts_close(c, a) {
+                pts.remove(i);
+                if n == 3 {
+                    pts.clear();
+                }
+                changed = true;
+                removed = true;
+                break;
+            }
+
+            let ux = b.0 - a.0;
+            let uy = b.1 - a.1;
+            let vx = c.0 - b.0;
+            let vy = c.1 - b.1;
+            let u2 = ux * ux + uy * uy;
+            let v2 = vx * vx + vy * vy;
+            if u2 <= 1e-24 || v2 <= 1e-24 {
+                pts.remove(i);
+                changed = true;
+                removed = true;
+                break;
+            }
+            let cross = ux * vy - uy * vx;
+            if cross * cross <= 1e-24 * (u2 * v2) {
+                let dot = ux * vx + uy * vy;
+                let can_drop_forward = n > 3 && (is_projected || (c.0 - a.0).abs() < 90.0);
+                if dot < 0.0 || (dot > 0.0 && can_drop_forward) {
+                    pts.remove(i);
+                    changed = true;
+                    removed = true;
+                    break;
+                }
+            }
+        }
+        if !removed {
+            break;
+        }
+    }
+    changed
+}
+
+fn split_self_touching_vertices(pts: &[(f64, f64)], is_projected: bool) -> (Vec<Vec<(f64, f64)>>, bool) {
+    use std::collections::HashMap;
+
+    let mut buckets: HashMap<(i64, i64), Vec<usize>> = HashMap::with_capacity(pts.len());
+    let mut stack: Vec<(f64, f64)> = Vec::with_capacity(pts.len());
+    let mut out_loops: Vec<Vec<(f64, f64)>> = Vec::new();
+    let mut did_split = false;
+
+    for &pt in pts {
+        let bx = (pt.0 * 1e9).round() as i64;
+        let by = (pt.1 * 1e9).round() as i64;
+        let mut match_idx: Option<usize> = None;
+        'probe: for dx in -1..=1 {
+            for dy in -1..=1 {
+                if let Some(indices) = buckets.get(&(bx + dx, by + dy)) {
+                    for &k in indices.iter().rev() {
+                        if k < stack.len() && pts_close(stack[k], pt) {
+                            match_idx = Some(k);
+                            break 'probe;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(k) = match_idx {
+            did_split = true;
+            let mut sub: Vec<(f64, f64)> = stack.drain(k + 1..).collect();
+            sub.insert(0, stack[k]);
+            clean_ring_spikes_and_collinear(&mut sub, is_projected);
+            if sub.len() >= 3 {
+                out_loops.push(sub);
+            }
+            for list in buckets.values_mut() {
+                list.retain(|&idx| idx < stack.len());
+            }
+        } else {
+            let idx = stack.len();
+            stack.push(pt);
+            buckets.entry((bx, by)).or_default().push(idx);
+        }
+    }
+
+    clean_ring_spikes_and_collinear(&mut stack, is_projected);
+    if stack.len() >= 3 {
+        out_loops.push(stack);
+    }
+    (out_loops, did_split)
+}
+
+#[inline]
+fn strict_segment_intersection(
+    p0: (f64, f64),
+    p1: (f64, f64),
+    q0: (f64, f64),
+    q1: (f64, f64),
+) -> Option<(f64, f64)> {
+    if pts_close(p0, q0) || pts_close(p0, q1) || pts_close(p1, q0) || pts_close(p1, q1) {
+        return None;
+    }
+    if p0.0.max(p1.0) <= q0.0.min(q1.0)
+        || q0.0.max(q1.0) <= p0.0.min(p1.0)
+        || p0.1.max(p1.1) <= q0.1.min(q1.1)
+        || q0.1.max(q1.1) <= p0.1.min(p1.1)
+    {
+        return None;
+    }
+    let rx = p1.0 - p0.0;
+    let ry = p1.1 - p0.1;
+    let sx = q1.0 - q0.0;
+    let sy = q1.1 - q0.1;
+    let rxs = rx * sy - ry * sx;
+    let scale = ((rx * rx + ry * ry) * (sx * sx + sy * sy)).sqrt();
+    if scale == 0.0 || rxs.abs() <= 1e-12 * scale {
+        return None;
+    }
+    let qmpx = q0.0 - p0.0;
+    let qmpy = q0.1 - p0.1;
+    let t = (qmpx * sy - qmpy * sx) / rxs;
+    let u = (qmpx * ry - qmpy * rx) / rxs;
+    if t > 1e-9 && t < 1.0 - 1e-9 && u > 1e-9 && u < 1.0 - 1e-9 {
+        Some((p0.0 + t * rx, p0.1 + t * ry))
+    } else {
+        None
+    }
+}
+
+fn find_bowtie_crossing(pts: &[(f64, f64)]) -> Option<(usize, usize, (f64, f64))> {
+    let n = pts.len();
+    if n < 4 {
+        return None;
+    }
+    let max_offset = if n <= 64 { n - 1 } else { 16.min(n - 1) };
+    for i in 0..n {
+        let p0 = pts[i];
+        let p1 = pts[(i + 1) % n];
+        for offset in 2..=max_offset {
+            let j = (i + offset) % n;
+            if j == (i + n - 1) % n {
+                continue;
+            }
+            if i < j || n > 64 {
+                let q0 = pts[j];
+                let q1 = pts[(j + 1) % n];
+                if let Some(ip) = strict_segment_intersection(p0, p1, q0, q1) {
+                    let (a, b) = if i < j { (i, j) } else { (j, i) };
+                    return Some((a, b, ip));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn split_x_crossings(initial: Vec<(f64, f64)>, is_projected: bool) -> (Vec<Vec<(f64, f64)>>, bool) {
+    let mut queue = vec![initial];
+    let mut out = Vec::new();
+    let mut splits = 0usize;
+    let max_splits = 32usize;
+
+    while let Some(mut ring) = queue.pop() {
+        clean_ring_spikes_and_collinear(&mut ring, is_projected);
+        if ring.len() < 3 {
+            continue;
+        }
+        if splits < max_splits {
+            if let Some((i, j, ip)) = find_bowtie_crossing(&ring) {
+                splits += 1;
+                let n = ring.len();
+                let mut l1 = Vec::with_capacity(j - i + 1);
+                l1.push(ip);
+                l1.extend_from_slice(&ring[(i + 1)..=j]);
+
+                let mut l2 = Vec::with_capacity(n - (j - i) + 1);
+                l2.push(ip);
+                if j + 1 < n {
+                    l2.extend_from_slice(&ring[(j + 1)..]);
+                }
+                l2.extend_from_slice(&ring[..=i]);
+
+                queue.push(l1);
+                queue.push(l2);
+                continue;
+            }
+        }
+        out.push(ring);
+    }
+    (out, splits > 0)
+}
+
+#[inline]
+fn ring_vecs_signed_area(xs: &[f64], ys: &[f64]) -> f64 {
+    ring_signed_area(xs, ys)
+}
+
+fn point_in_simple_ring(px: f64, py: f64, xs: &[f64], ys: &[f64]) -> bool {
+    let n = xs.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let y0 = ys[i];
+        let y1 = ys[j];
+        if (y0 <= py && y1 > py) || (y1 <= py && y0 > py) {
+            let x_cross = xs[i] + (py - y0) / (y1 - y0) * (xs[j] - xs[i]);
+            if px < x_cross {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+fn ring_interior_point(xs: &[f64], ys: &[f64]) -> Option<(f64, f64)> {
+    let n = ys.len();
+    if n < 3 {
+        return None;
+    }
+    let mut sorted_y: Vec<f64> = ys.iter().copied().filter(|y| y.is_finite()).collect();
+    sorted_y.sort_unstable_by(f64::total_cmp);
+    sorted_y.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
+
+    let mut best_gap = 0.0_f64;
+    let mut best_y = ys[0];
+    for w in sorted_y.windows(2) {
+        let gap = w[1] - w[0];
+        if gap > best_gap {
+            best_gap = gap;
+            best_y = 0.5 * (w[0] + w[1]);
+        }
+    }
+    if best_gap > 0.0 {
+        let mut xs_cross = Vec::new();
+        for i in 0..n {
+            let j = (i + 1) % n;
+            let y0 = ys[i];
+            let y1 = ys[j];
+            if (y0 <= best_y && y1 > best_y) || (y1 <= best_y && y0 > best_y) {
+                xs_cross.push(xs[i] + (best_y - y0) / (y1 - y0) * (xs[j] - xs[i]));
+            }
+        }
+        xs_cross.sort_unstable_by(f64::total_cmp);
+        if xs_cross.len() >= 2 {
+            return Some((0.5 * (xs_cross[0] + xs_cross[1]), best_y));
+        }
+    }
+    Some((
+        xs.iter().sum::<f64>() / (n as f64),
+        ys.iter().sum::<f64>() / (n as f64),
+    ))
+}
+
+/// Repairs common real-world polygon ring defects:
+/// - Drops non-finite coordinates and consecutive duplicate vertices.
+/// - Strips unclosed duplicate closing seam or trailing closing duplicate cleanly.
+/// - Eliminates 180-degree fold-back spikes and safe collinear midpoints.
+/// - Splits self-touching vertices ("figure-8" / ESRI keyholes) and X-crossing bowties into simple rings.
+/// - Filters zero-area degenerate rings while preserving polar/antimeridian topology.
+pub fn repair_polygon_ring(lons: &[f64], lats: &[f64]) -> Vec<(Vec<f64>, Vec<f64>)> {
+    if lons.len() != lats.len() || lons.len() < 3 {
+        return Vec::new();
+    }
+
+    let mut pts: Vec<(f64, f64)> = Vec::with_capacity(lons.len());
+    for (&x, &y) in lons.iter().zip(lats.iter()) {
+        if !x.is_finite() || !y.is_finite() {
+            continue;
+        }
+        if let Some(&last) = pts.last() {
+            if pts_close(last, (x, y)) {
+                continue;
+            }
+        }
+        pts.push((x, y));
+    }
+    if pts.len() >= 3 && pts_close(pts[0], pts[pts.len() - 1]) {
+        pts.pop();
+    }
+    if pts.len() < 3 {
+        return Vec::new();
+    }
+
+    let raw_xs: Vec<f64> = pts.iter().map(|p| p.0).collect();
+    let raw_ys: Vec<f64> = pts.iter().map(|p| p.1).collect();
+    let Some(raw_bbox) = compute_bbox(&raw_xs, &raw_ys) else {
+        return Vec::new();
+    };
+    let is_projected = raw_bbox.min_lon < -360.001
+        || raw_bbox.max_lon > 360.001
+        || raw_bbox.min_lat < -90.001
+        || raw_bbox.max_lat > 90.001;
+    let pole_mode = if is_projected {
+        PoleMode::None
+    } else {
+        infer_pole_mode(&raw_xs, &raw_ys)
+    };
+
+    if pole_mode != PoleMode::None {
+        // Preserve polar coastline midpoints and ±180 seam jumps; only strip exact A->B->A retraces.
+        for _ in 0..pts.len() {
+            let n = pts.len();
+            if n < 3 {
+                return Vec::new();
+            }
+            let mut stripped = false;
+            for i in 0..n {
+                let prev = (i + n - 1) % n;
+                let next = (i + 1) % n;
+                if pts_close(pts[prev], pts[next]) {
+                    pts.remove(i);
+                    stripped = true;
+                    break;
+                }
+            }
+            if !stripped {
+                break;
+            }
+        }
+        if pts.len() < 3 {
+            return Vec::new();
+        }
+        let xs: Vec<f64> = pts.iter().map(|p| p.0).collect();
+        let ys: Vec<f64> = pts.iter().map(|p| p.1).collect();
+        return vec![(xs, ys)];
+    }
+
+    let had_antimeridian = !is_projected && ring_crosses_antimeridian(&raw_xs);
+    let work_xs = if had_antimeridian {
+        unwrap_ring_lons_with_pole(&raw_xs, false)
+    } else {
+        raw_xs.clone()
+    };
+    let mut work_pts: Vec<(f64, f64)> = work_xs.into_iter().zip(raw_ys.iter().copied()).collect();
+
+    let spike_changed = clean_ring_spikes_and_collinear(&mut work_pts, is_projected);
+    if work_pts.len() < 3 {
+        return Vec::new();
+    }
+
+    let (touched_loops, touch_split) = split_self_touching_vertices(&work_pts, is_projected);
+    let mut all_simple: Vec<(Vec<f64>, Vec<f64>)> = Vec::new();
+    let mut any_cross_split = false;
+
+    for lp in touched_loops {
+        let (crossed, c_split) = split_x_crossings(lp, is_projected);
+        if c_split {
+            any_cross_split = true;
+        }
+        for mut final_lp in crossed {
+            clean_ring_spikes_and_collinear(&mut final_lp, is_projected);
+            if final_lp.len() < 3 {
+                continue;
+            }
+            let xs: Vec<f64> = final_lp.iter().map(|p| p.0).collect();
+            let ys: Vec<f64> = final_lp.iter().map(|p| p.1).collect();
+            if ring_vecs_signed_area(&xs, &ys).abs() > 1e-18 {
+                all_simple.push((xs, ys));
+            }
+        }
+    }
+
+    // Preserve exact original raw coordinates if an antimeridian ring required zero geometric edits.
+    if had_antimeridian
+        && !spike_changed
+        && !touch_split
+        && !any_cross_split
+        && all_simple.len() == 1
+        && pts.len() == raw_xs.len()
+        && pts.len() == lons.len()
+    {
+        return vec![(raw_xs, raw_ys)];
+    }
+
+    all_simple
+}
+
+/// Repairs an exterior ring and its holes into one or more valid [`RepairedPart`] instances.
+pub fn repair_polygon_part(
+    ext_lons: &[f64],
+    ext_lats: &[f64],
+    holes: &[(&[f64], &[f64])],
+) -> Vec<RepairedPart> {
+    let mut ext_rings = repair_polygon_ring(ext_lons, ext_lats);
+    if ext_rings.is_empty() {
+        return Vec::new();
+    }
+
+    let mut repaired_holes: Vec<(Vec<f64>, Vec<f64>)> = Vec::new();
+    for (hlons, hlats) in holes {
+        for hr in repair_polygon_ring(hlons, hlats) {
+            repaired_holes.push(hr);
+        }
+    }
+
+    if ext_rings.len() == 1 {
+        return vec![RepairedPart {
+            exterior: ext_rings.pop().expect("len == 1"),
+            holes: repaired_holes,
+        }];
+    }
+
+    // Multiple simple loops emerged from figure-8, X-bowtie, or keyhole splits.
+    ext_rings.sort_by(|a, b| {
+        let aa = ring_vecs_signed_area(&a.0, &a.1).abs();
+        let bb = ring_vecs_signed_area(&b.0, &b.1).abs();
+        bb.total_cmp(&aa)
+    });
+
+    let mut parts: Vec<RepairedPart> = Vec::new();
+    for (idx, (xs, ys)) in ext_rings.iter().enumerate() {
+        let test_pt = ring_interior_point(xs, ys);
+        let mut enclosing_exteriors: Vec<usize> = Vec::new();
+        let mut depth = 0usize;
+        if let Some((px, py)) = test_pt {
+            for (pxs, pys) in &ext_rings[..idx] {
+                if point_in_simple_ring(px, py, pxs, pys) {
+                    depth += 1;
+                    // Track matching enclosing exteriors in descending area order.
+                    if let Some(p_idx) = parts.iter().position(|part| {
+                        part.exterior.0.len() == pxs.len() && part.exterior.0 == *pxs && part.exterior.1 == *pys
+                    }) {
+                        enclosing_exteriors.push(p_idx);
+                    }
+                }
+            }
+        }
+        if depth.is_multiple_of(2) {
+            parts.push(RepairedPart {
+                exterior: (xs.clone(), ys.clone()),
+                holes: Vec::new(),
+            });
+        } else if let Some(&target_part) = enclosing_exteriors.last() {
+            parts[target_part].holes.push((xs.clone(), ys.clone()));
+        }
+    }
+
+    if parts.is_empty() {
+        return Vec::new();
+    }
+
+    for (hxs, hys) in repaired_holes {
+        if let Some((px, py)) = ring_interior_point(&hxs, &hys) {
+            let mut target: Option<usize> = None;
+            for (p_idx, part) in parts.iter().enumerate() {
+                if point_in_simple_ring(px, py, &part.exterior.0, &part.exterior.1) {
+                    target = Some(p_idx);
+                }
+            }
+            if let Some(p_idx) = target {
+                parts[p_idx].holes.push((hxs, hys));
+            }
+        }
+    }
+
+    parts
+}
+
 /// Polygon part input tuple: `(exterior_lons, exterior_lats, hole_rings)`.
 pub type PolygonPartInput<'a> = (&'a [f64], &'a [f64], Vec<(&'a [f64], &'a [f64])>);
 
@@ -859,7 +1354,8 @@ impl RegionArenaBuilder {
         Self::default()
     }
 
-    /// Appends a logical region consisting of one or more polygon parts.
+    /// Appends a logical region consisting of one or more polygon parts, auto-repairing messy
+    /// real-world topology (duplicates, spikes, collinear midpoints, bowties, keyhole rings).
     /// Each part is `(exterior_lons, exterior_lats, holes)`.
     pub fn push_region<'a>(
         &mut self,
@@ -887,79 +1383,89 @@ impl RegionArenaBuilder {
                     "exterior ring must have at least 3 valid vertices".to_string(),
                 ));
             }
-            let ring_start = self.arena.rings.len() as u32;
-            let ext_bbox = compute_bbox(ext_lons, ext_lats).ok_or_else(|| {
-                CoreError::InvalidGeometry("failed to compute exterior ring bbox".to_string())
-            })?;
-            let is_projected = ext_bbox.min_lon < -360.001
-                || ext_bbox.max_lon > 360.001
-                || ext_bbox.min_lat < -90.001
-                || ext_bbox.max_lat > 90.001;
-            let pole_mode = if is_projected {
-                PoleMode::None
-            } else {
-                infer_pole_mode(ext_lons, ext_lats)
-            };
-            let crosses_antimeridian = if is_projected {
-                false
-            } else {
-                ring_crosses_antimeridian(ext_lons)
-            };
-
-            let v_start = self.arena.lons.len() as u32;
-            self.arena.lons.extend_from_slice(ext_lons);
-            self.arena.lats.extend_from_slice(ext_lats);
-            self.arena.rings.push(RingMeta {
-                vertex_start: v_start,
-                vertex_len: ext_lons.len() as u32,
-                is_hole: false,
-                bbox: ext_bbox,
-            });
-
-            let ext_area = ring_signed_area(ext_lons, ext_lats).abs();
-            let cx = ext_lons.iter().sum::<f64>() / (ext_lons.len() as f64);
-            let cy = ext_lats.iter().sum::<f64>() / (ext_lats.len() as f64);
-            let w = ext_area.max(1e-12);
-            weighted_cx += cx * w;
-            weighted_cy += cy * w;
-            total_abs_area += w;
-
             for (h_lons, h_lats) in holes {
-                if h_lons.len() < 3 || h_lons.len() != h_lats.len() {
+                if h_lons.len() != h_lats.len() {
                     return Err(CoreError::InvalidGeometry(
-                        "hole ring must have at least 3 valid vertices".to_string(),
+                        "hole ring coordinate lengths must match".to_string(),
                     ));
                 }
-                let h_bbox = compute_bbox(h_lons, h_lats).ok_or_else(|| {
-                    CoreError::InvalidGeometry("failed to compute hole ring bbox".to_string())
-                })?;
-                let hv_start = self.arena.lons.len() as u32;
-                self.arena.lons.extend_from_slice(h_lons);
-                self.arena.lats.extend_from_slice(h_lats);
-                self.arena.rings.push(RingMeta {
-                    vertex_start: hv_start,
-                    vertex_len: h_lons.len() as u32,
-                    is_hole: true,
-                    bbox: h_bbox,
-                });
             }
 
-            let ring_count = (self.arena.rings.len() as u32) - ring_start;
-            self.arena.parts.push(PolygonPart {
-                region_idx,
-                ring_start,
-                ring_count,
-                bbox: ext_bbox,
-                pole_mode,
-                crosses_antimeridian,
-            });
-            region_bbox = Some(match region_bbox {
-                Some(b) => b.union(&ext_bbox),
-                None => ext_bbox,
-            });
+            let repaired_parts = repair_polygon_part(ext_lons, ext_lats, holes);
+            for rpart in repaired_parts {
+                let (ref r_ext_lons, ref r_ext_lats) = rpart.exterior;
+                let ring_start = self.arena.rings.len() as u32;
+                let ext_bbox = compute_bbox(r_ext_lons, r_ext_lats).ok_or_else(|| {
+                    CoreError::InvalidGeometry("failed to compute exterior ring bbox".to_string())
+                })?;
+                let is_projected = ext_bbox.min_lon < -360.001
+                    || ext_bbox.max_lon > 360.001
+                    || ext_bbox.min_lat < -90.001
+                    || ext_bbox.max_lat > 90.001;
+                let pole_mode = if is_projected {
+                    PoleMode::None
+                } else {
+                    infer_pole_mode(r_ext_lons, r_ext_lats)
+                };
+                let crosses_antimeridian = if is_projected {
+                    false
+                } else {
+                    ring_crosses_antimeridian(r_ext_lons)
+                };
+
+                let v_start = self.arena.lons.len() as u32;
+                self.arena.lons.extend_from_slice(r_ext_lons);
+                self.arena.lats.extend_from_slice(r_ext_lats);
+                self.arena.rings.push(RingMeta {
+                    vertex_start: v_start,
+                    vertex_len: r_ext_lons.len() as u32,
+                    is_hole: false,
+                    bbox: ext_bbox,
+                });
+
+                let ext_area = ring_signed_area(r_ext_lons, r_ext_lats).abs();
+                let cx = r_ext_lons.iter().sum::<f64>() / (r_ext_lons.len() as f64);
+                let cy = r_ext_lats.iter().sum::<f64>() / (r_ext_lats.len() as f64);
+                let w = ext_area.max(1e-12);
+                weighted_cx += cx * w;
+                weighted_cy += cy * w;
+                total_abs_area += w;
+
+                for (h_lons, h_lats) in &rpart.holes {
+                    let Some(h_bbox) = compute_bbox(h_lons, h_lats) else {
+                        continue;
+                    };
+                    let hv_start = self.arena.lons.len() as u32;
+                    self.arena.lons.extend_from_slice(h_lons);
+                    self.arena.lats.extend_from_slice(h_lats);
+                    self.arena.rings.push(RingMeta {
+                        vertex_start: hv_start,
+                        vertex_len: h_lons.len() as u32,
+                        is_hole: true,
+                        bbox: h_bbox,
+                    });
+                }
+
+                let ring_count = (self.arena.rings.len() as u32) - ring_start;
+                self.arena.parts.push(PolygonPart {
+                    region_idx,
+                    ring_start,
+                    ring_count,
+                    bbox: ext_bbox,
+                    pole_mode,
+                    crosses_antimeridian,
+                });
+                region_bbox = Some(match region_bbox {
+                    Some(b) => b.union(&ext_bbox),
+                    None => ext_bbox,
+                });
+            }
         }
 
-        let bbox = region_bbox.expect("non-empty parts guarantees region_bbox");
+        let part_count = (self.arena.parts.len() as u32) - part_start;
+        let bbox = region_bbox.ok_or_else(|| {
+            CoreError::InvalidGeometry("region has no valid non-degenerate polygon parts".to_string())
+        })?;
         let (centroid_lon, centroid_lat) = if total_abs_area > 0.0 {
             (weighted_cx / total_abs_area, weighted_cy / total_abs_area)
         } else {
@@ -975,7 +1481,7 @@ impl RegionArenaBuilder {
             abbrev: abbrev.into(),
             iso_a3,
             part_start,
-            part_count: parts.len() as u32,
+            part_count,
             bbox,
             centroid_lon,
             centroid_lat,

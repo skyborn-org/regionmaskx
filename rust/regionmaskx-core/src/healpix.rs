@@ -29,7 +29,7 @@ const SUBSET_CHUNK: usize = 64;
 const RING_CHUNK: usize = 64;
 
 #[inline]
-fn validate_nside_pow2(nside: u64) -> Result<u32, CoreError> {
+pub(crate) fn validate_nside_pow2(nside: u64) -> Result<u32, CoreError> {
     if nside == 0 || !nside.is_power_of_two() || nside > MAX_NSIDE {
         return Err(CoreError::InvalidGrid(format!(
             "HEALPix nside ({nside}) must be a power of 2 in 1..={MAX_NSIDE} (zoom <= {MAX_ZOOM})"
@@ -39,7 +39,7 @@ fn validate_nside_pow2(nside: u64) -> Result<u32, CoreError> {
 }
 
 #[inline]
-fn validate_nside_any(nside: u64) -> Result<(), CoreError> {
+pub(crate) fn validate_nside_any(nside: u64) -> Result<(), CoreError> {
     if nside == 0 || nside > MAX_NSIDE {
         return Err(CoreError::InvalidGrid(format!(
             "HEALPix nside ({nside}) must be in 1..={MAX_NSIDE}"
@@ -978,7 +978,7 @@ fn eval_ring_row_3d_region(
     }
 }
 
-fn validate_cell_ids(nside: u64, cell_ids: &[u64]) -> Result<u64, CoreError> {
+pub(crate) fn validate_cell_ids(nside: u64, cell_ids: &[u64]) -> Result<u64, CoreError> {
     let total = 12 * nside * nside;
     for &id in cell_ids {
         if id >= total {
@@ -1382,6 +1382,40 @@ pub fn mask_healpix_3d_bool_into(
     opts: MaskOptions,
     out: &mut [u8],
 ) -> Result<(), CoreError> {
+    mask_healpix_3d_bool_planes_into(regions, nside, nest, cell_ids, opts, None, out)
+}
+
+/// Rasterizes 2D boolean (`0`/`1` `u8`) masks ONLY for `active_indices` over HEALPix pixels
+/// directly into caller-allocated `out`.
+pub fn mask_healpix_3d_bool_subset_into(
+    regions: &PreparedRegions,
+    nside: u64,
+    nest: bool,
+    cell_ids: Option<&[u64]>,
+    opts: MaskOptions,
+    active_indices: &[usize],
+    out: &mut [u8],
+) -> Result<(), CoreError> {
+    mask_healpix_3d_bool_planes_into(
+        regions,
+        nside,
+        nest,
+        cell_ids,
+        opts,
+        Some(active_indices),
+        out,
+    )
+}
+
+fn mask_healpix_3d_bool_planes_into(
+    regions: &PreparedRegions,
+    nside: u64,
+    nest: bool,
+    cell_ids: Option<&[u64]>,
+    opts: MaskOptions,
+    subset: Option<&[usize]>,
+    out: &mut [u8],
+) -> Result<(), CoreError> {
     let target_zoom = if nest {
         validate_nside_pow2(nside)?
     } else {
@@ -1404,13 +1438,23 @@ pub fn mask_healpix_3d_bool_into(
         }
     };
 
-    let n_regions = regions.len();
-    let total_out = n_regions
+    let n_total_regions = regions.len();
+    if let Some(indices) = subset {
+        for &r in indices {
+            if r >= n_total_regions {
+                return Err(CoreError::InvalidGrid(format!(
+                    "region index {r} out of bounds for {n_total_regions} regions"
+                )));
+            }
+        }
+    }
+    let out_regions = subset.map_or(n_total_regions, |s| s.len());
+    let total_out = out_regions
         .checked_mul(n_cells)
         .ok_or_else(|| CoreError::InvalidGrid("HEALPix 3D bool mask size overflow".to_string()))?;
     if out.len() != total_out {
         return Err(CoreError::InvalidGrid(format!(
-            "output slice length ({}) does not match n_regions * n_cells ({total_out})",
+            "output slice length ({}) does not match out_regions * n_cells ({total_out})",
             out.len()
         )));
     }
@@ -1420,6 +1464,7 @@ pub fn mask_healpix_3d_bool_into(
 
     let spatial = regions.spatial_index();
     let arena = regions.arena();
+    let region_at = |plane_idx: usize| -> usize { subset.map_or(plane_idx, |s| s[plane_idx]) };
 
     if let Some(ids) = cell_ids {
         // Subset path: chunk cell_ids on stack (zero lon/lat heap allocation).
@@ -1486,13 +1531,13 @@ pub fn mask_healpix_3d_bool_into(
             }
         };
 
-        if opts.parallel && n_regions >= 8 {
+        if opts.parallel && out_regions >= 8 {
             out.par_chunks_exact_mut(n_cells)
                 .enumerate()
-                .for_each(|(r, plane)| eval_region_subset(r, plane));
+                .for_each(|(plane_idx, plane)| eval_region_subset(region_at(plane_idx), plane));
         } else {
-            for (r, plane) in out.chunks_exact_mut(n_cells).enumerate() {
-                eval_region_subset(r, plane);
+            for (plane_idx, plane) in out.chunks_exact_mut(n_cells).enumerate() {
+                eval_region_subset(region_at(plane_idx), plane);
             }
         }
         return Ok(());
@@ -1543,16 +1588,16 @@ pub fn mask_healpix_3d_bool_into(
             }
         };
 
-        if opts.parallel && n_regions >= 8 {
+        if opts.parallel && out_regions >= 8 {
             out.par_chunks_exact_mut(n_cells)
                 .enumerate()
-                .for_each(|(r, plane)| eval_region_nest(r, plane, false));
+                .for_each(|(plane_idx, plane)| eval_region_nest(region_at(plane_idx), plane, false));
         } else {
             let par_tiles = opts.parallel
                 && n_cells >= PAR_HEALPIX_THRESHOLD
                 && rayon::current_num_threads() > 1;
-            for (r, plane) in out.chunks_exact_mut(n_cells).enumerate() {
-                eval_region_nest(r, plane, par_tiles);
+            for (plane_idx, plane) in out.chunks_exact_mut(n_cells).enumerate() {
+                eval_region_nest(region_at(plane_idx), plane, par_tiles);
             }
         }
     } else {
@@ -1594,16 +1639,16 @@ pub fn mask_healpix_3d_bool_into(
             }
         };
 
-        if opts.parallel && n_regions >= 8 {
+        if opts.parallel && out_regions >= 8 {
             out.par_chunks_exact_mut(n_cells)
                 .enumerate()
-                .for_each(|(r, plane)| eval_region_ring(r, plane, false));
+                .for_each(|(plane_idx, plane)| eval_region_ring(region_at(plane_idx), plane, false));
         } else {
             let par_rings = opts.parallel
                 && n_cells >= PAR_HEALPIX_THRESHOLD
                 && rayon::current_num_threads() > 1;
-            for (r, plane) in out.chunks_exact_mut(n_cells).enumerate() {
-                eval_region_ring(r, plane, par_rings);
+            for (plane_idx, plane) in out.chunks_exact_mut(n_cells).enumerate() {
+                eval_region_ring(region_at(plane_idx), plane, par_rings);
             }
         }
     }
@@ -1786,6 +1831,243 @@ fn eval_ring_row_3d_lazy(
         }
 
         j0 = j1;
+    }
+}
+
+/// Detects active (non-empty) region indices over HEALPix pixels (`nest` or `ring`, full-sky
+/// or `cell_ids` subset) with early exit and minimal scratch memory.
+pub fn active_healpix_bool_regions(
+    regions: &PreparedRegions,
+    nside: u64,
+    nest: bool,
+    cell_ids: Option<&[u64]>,
+    opts: MaskOptions,
+) -> Result<Vec<usize>, CoreError> {
+    let target_zoom = if nest {
+        validate_nside_pow2(nside)?
+    } else {
+        validate_nside_any(nside)?;
+        0
+    };
+    let n_cells = match cell_ids {
+        Some(ids) => {
+            validate_cell_ids(nside, ids)?;
+            ids.len()
+        }
+        None => {
+            let total = 12 * nside * nside;
+            usize::try_from(total).map_err(|_| {
+                CoreError::InvalidGrid(format!(
+                    "full-sky HEALPix pixel count ({total}) exceeds addressable memory"
+                ))
+            })?
+        }
+    };
+    let n_regions = regions.len();
+    if n_regions == 0 || n_cells == 0 {
+        return Ok(Vec::new());
+    }
+
+    let spatial = regions.spatial_index();
+    let arena = regions.arena();
+    let parts = spatial.parts();
+
+    if let Some(ids) = cell_ids {
+        let mut g_min_lon = f64::INFINITY;
+        let mut g_max_lon = f64::NEG_INFINITY;
+        let mut g_min_lat = f64::INFINITY;
+        let mut g_max_lat = f64::NEG_INFINITY;
+        for &id in ids {
+            let (px, py) = if nest {
+                let (ix, iy, face) = nest_to_xyf(nside, id);
+                let (jr, jp, nr, kshift) = xyf_to_ring_params(nside, ix, iy, face);
+                let (z, phi) = ring_params_to_z_phi(nside, jr, jp, nr, kshift);
+                z_phi_to_lonlat_deg(z, phi)
+            } else {
+                let (jr, jp, nr, kshift) = ring_to_params(nside, id);
+                let (z, phi) = ring_params_to_z_phi(nside, jr, jp, nr, kshift);
+                z_phi_to_lonlat_deg(z, phi)
+            };
+            g_min_lon = g_min_lon.min(px);
+            g_max_lon = g_max_lon.max(px);
+            g_min_lat = g_min_lat.min(py);
+            g_max_lat = g_max_lat.max(py);
+        }
+        let g_coherent = (g_max_lon - g_min_lon) <= 180.0;
+        let candidate_regions: Vec<usize> = (0..n_regions)
+            .filter(|&r| {
+                let rec = &arena.regions[r];
+                let p_start = rec.part_start as usize;
+                let p_end = p_start + rec.part_count as usize;
+                (p_start..p_end).any(|p_idx| {
+                    let part = &parts[p_idx];
+                    if g_max_lat < part.bbox.min_lat || g_min_lat > part.bbox.max_lat {
+                        return false;
+                    }
+                    if !g_coherent || part.pole_mode != PoleMode::None {
+                        return true;
+                    }
+                    !lon_wrap_shift_range(
+                        part.bbox.min_lon,
+                        part.bbox.max_lon,
+                        g_min_lon,
+                        g_max_lon,
+                        opts.wrap_lon,
+                    )
+                    .is_empty()
+                })
+            })
+            .collect();
+        let has_hit_subset = |reg_idx: usize| -> bool {
+            let rec = &arena.regions[reg_idx];
+            let p_start = rec.part_start as usize;
+            let p_end = p_start + rec.part_count as usize;
+            for id_chunk in ids.chunks(SUBSET_CHUNK) {
+                let mut coords = [(0.0_f64, 0.0_f64); SUBSET_CHUNK];
+                let mut min_lon = f64::INFINITY;
+                let mut max_lon = f64::NEG_INFINITY;
+                let mut min_lat = f64::INFINITY;
+                let mut max_lat = f64::NEG_INFINITY;
+                for (k, &id) in id_chunk.iter().enumerate() {
+                    let (px, py) = if nest {
+                        let (ix, iy, face) = nest_to_xyf(nside, id);
+                        let (jr, jp, nr, kshift) = xyf_to_ring_params(nside, ix, iy, face);
+                        let (z, phi) = ring_params_to_z_phi(nside, jr, jp, nr, kshift);
+                        z_phi_to_lonlat_deg(z, phi)
+                    } else {
+                        let (jr, jp, nr, kshift) = ring_to_params(nside, id);
+                        let (z, phi) = ring_params_to_z_phi(nside, jr, jp, nr, kshift);
+                        z_phi_to_lonlat_deg(z, phi)
+                    };
+                    coords[k] = (px, py);
+                    min_lon = min_lon.min(px);
+                    max_lon = max_lon.max(px);
+                    min_lat = min_lat.min(py);
+                    max_lat = max_lat.max(py);
+                }
+                let coherent = (max_lon - min_lon) <= 45.0 && (max_lat - min_lat) <= 45.0;
+                for part in &parts[p_start..p_end] {
+                    if max_lat < part.bbox.min_lat || min_lat > part.bbox.max_lat {
+                        continue;
+                    }
+                    if coherent
+                        && part.pole_mode == PoleMode::None
+                        && lon_wrap_shift_range(
+                            part.bbox.min_lon,
+                            part.bbox.max_lon,
+                            min_lon,
+                            max_lon,
+                            opts.wrap_lon,
+                        )
+                        .is_empty()
+                    {
+                        continue;
+                    }
+                    for &(px, py) in &coords[..id_chunk.len()] {
+                        if point_in_part(spatial, part, px, py, opts) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        };
+        return if opts.parallel && candidate_regions.len() >= 8 {
+            Ok(candidate_regions
+                .par_iter()
+                .filter_map(|&r| if has_hit_subset(r) { Some(r) } else { None })
+                .collect())
+        } else {
+            Ok(candidate_regions
+                .into_iter()
+                .filter(|&r| has_hit_subset(r))
+                .collect())
+        };
+    }
+
+    if nest {
+        let root_zoom = target_zoom.min(3);
+        let root_nside = 1u64 << root_zoom;
+        let rem_zoom = target_zoom - root_zoom;
+        let tile_len = 1usize << (2 * rem_zoom);
+        let n_root_tiles = 12 * (root_nside * root_nside) as usize;
+        let has_hit_nest = |reg_idx: usize| -> bool {
+            let rec = &arena.regions[reg_idx];
+            let p_start = rec.part_start as usize;
+            let p_end = p_start + rec.part_count as usize;
+            for tile_idx in 0..n_root_tiles {
+                let face = (tile_idx / ((root_nside * root_nside) as usize)) as u8;
+                let in_face = (tile_idx as u64) % (root_nside * root_nside);
+                let ix_t = compact_bits_u64(in_face);
+                let iy_t = compact_bits_u64(in_face >> 1);
+                let ipix_start = (tile_idx as u64) * (tile_len as u64);
+                let mut tile_opt: Option<Vec<u8>> = None;
+                descend_nest_3d_lazy(
+                    spatial,
+                    p_start,
+                    p_end,
+                    nside,
+                    target_zoom,
+                    root_zoom,
+                    face,
+                    ix_t,
+                    iy_t,
+                    ipix_start,
+                    tile_len,
+                    0,
+                    tile_len,
+                    &mut tile_opt,
+                    opts,
+                );
+                if tile_opt.is_some() {
+                    return true;
+                }
+            }
+            false
+        };
+        if opts.parallel && n_regions >= 8 {
+            Ok((0..n_regions)
+                .into_par_iter()
+                .filter(|&r| has_hit_nest(r))
+                .collect())
+        } else {
+            Ok((0..n_regions).filter(|&r| has_hit_nest(r)).collect())
+        }
+    } else {
+        let n_rings = (4 * nside - 1) as usize;
+        let has_hit_ring = |reg_idx: usize| -> bool {
+            let rec = &arena.regions[reg_idx];
+            let p_start = rec.part_start as usize;
+            let p_end = p_start + rec.part_count as usize;
+            for r in 1..=n_rings {
+                let jr = r as i64;
+                let (_, n_ring, _, _, _) = ring_range_and_lat(nside, jr);
+                let mut ring_opt: Option<Vec<u8>> = None;
+                eval_ring_row_3d_lazy(
+                    spatial,
+                    p_start,
+                    p_end,
+                    nside,
+                    jr,
+                    0,
+                    n_ring,
+                    &mut ring_opt,
+                    opts,
+                );
+                if ring_opt.is_some() {
+                    return true;
+                }
+            }
+            false
+        };
+        if opts.parallel && n_regions >= 8 {
+            Ok((0..n_regions)
+                .into_par_iter()
+                .filter(|&r| has_hit_ring(r))
+                .collect())
+        } else {
+            Ok((0..n_regions).filter(|&r| has_hit_ring(r)).collect())
+        }
     }
 }
 

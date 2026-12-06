@@ -4155,13 +4155,16 @@ class Regions:
         overlap: bool | None = None,
         unstructured: bool = False,
         sparse: bool = False,
+        bitpacked: bool = False,
         as_numpy: bool | None = None,
         min_frac: float | None = None,
         all_touched: bool = False,
         index_coords: bool = False,
         grid_crs: Any = None,
     ) -> Any:
-        """Create a 3D ``(region, ...)`` boolean mask (or CSR :class:`SparseMask3D` when ``sparse=True``)."""
+        """Create a 3D ``(region, ...)`` boolean mask (or ``SparseMask3D`` / ``BitpackedMask3D``)."""
+        if sparse and bitpacked:
+            raise ValueError("Cannot specify both sparse=True and bitpacked=True")
         if all_touched and min_frac is not None:
             raise ValueError("Cannot specify both all_touched=True and min_frac")
         _validate_min_frac(min_frac)
@@ -4172,6 +4175,7 @@ class Regions:
         is_dask_input = (
             lat is None
             and not sparse
+            and not bitpacked
             and not drop
             and is_xarray_object(lon_or_obj)
             and is_dask_collection(lon_or_obj)
@@ -4305,6 +4309,137 @@ class Regions:
                 use_overlap_resolution=use_ov_res,
                 parallel=parallel,
                 min_frac=mf,
+            )
+
+        if bitpacked:
+            bp_indices: list[int]
+            if grid.kind == "healpix":
+                assert grid.healpix_nside is not None
+                if drop:
+                    bp_indices, packed_arr = self._prepared.mask_healpix_3d_bitpacked_active(
+                        grid.healpix_nside,
+                        nest=grid.healpix_nest,
+                        cell_ids=grid.healpix_cell_ids,
+                        edge_rule=eff_edge_rule,
+                        use_overlap_resolution=use_ov_res,
+                        parallel=parallel,
+                    )
+                else:
+                    bp_indices = list(range(len(self)))
+                    packed_arr = self._prepared.mask_healpix_3d_bitpacked(
+                        grid.healpix_nside,
+                        nest=grid.healpix_nest,
+                        cell_ids=grid.healpix_cell_ids,
+                        edge_rule=eff_edge_rule,
+                        use_overlap_resolution=use_ov_res,
+                        parallel=parallel,
+                    )
+            elif grid.kind == "rectilinear":
+                lon_fin = np.isfinite(grid.lon)
+                lat_fin = np.isfinite(grid.lat)
+                all_fin = bool(np.all(lon_fin)) and bool(np.all(lat_fin))
+                lo_use = (
+                    grid.lon
+                    if all_fin
+                    else np.ascontiguousarray(grid.lon[lon_fin], dtype=np.float64)
+                )
+                la_use = (
+                    grid.lat
+                    if all_fin
+                    else np.ascontiguousarray(grid.lat[lat_fin], dtype=np.float64)
+                )
+                if not all_fin and (lo_use.size == 0 or la_use.size == 0):
+                    bp_indices = [] if drop else list(range(len(self)))
+                    n_b = (len(bp_indices) + 7) // 8
+                    packed_arr = np.zeros((n_b, grid.lat.size, grid.lon.size), dtype=np.uint8)
+                else:
+                    if drop:
+                        bp_indices, sub_bp = self._prepared.mask_rectilinear_3d_bitpacked_active(
+                            lo_use,
+                            la_use,
+                            area_mode=area_mode_eff,
+                            edge_rule=eff_edge_rule,
+                            wrap_lon=wrap,
+                            use_overlap_resolution=use_ov_res,
+                            parallel=parallel,
+                            min_frac=mf,
+                        )
+                    else:
+                        bp_indices = list(range(len(self)))
+                        sub_bp = self._prepared.mask_rectilinear_3d_bitpacked(
+                            lo_use,
+                            la_use,
+                            area_mode=area_mode_eff,
+                            edge_rule=eff_edge_rule,
+                            wrap_lon=wrap,
+                            use_overlap_resolution=use_ov_res,
+                            parallel=parallel,
+                            min_frac=mf,
+                        )
+                    if all_fin:
+                        packed_arr = sub_bp
+                    else:
+                        packed_arr = np.zeros(
+                            (sub_bp.shape[0], grid.lat.size, grid.lon.size), dtype=np.uint8
+                        )
+                        ri = np.flatnonzero(lat_fin)
+                        ci = np.flatnonzero(lon_fin)
+                        packed_arr[:, ri[:, None], ci[None, :]] = sub_bp
+            elif grid.kind == "curvilinear":
+                if drop:
+                    bp_indices, packed_arr = self._prepared.mask_curvilinear_3d_bitpacked_active(
+                        grid.lon,
+                        grid.lat,
+                        area_mode=area_mode_eff,
+                        edge_rule=eff_edge_rule,
+                        wrap_lon=wrap,
+                        use_overlap_resolution=use_ov_res,
+                        parallel=parallel,
+                        min_frac=mf,
+                    )
+                else:
+                    bp_indices = list(range(len(self)))
+                    packed_arr = self._prepared.mask_curvilinear_3d_bitpacked(
+                        grid.lon,
+                        grid.lat,
+                        area_mode=area_mode_eff,
+                        edge_rule=eff_edge_rule,
+                        wrap_lon=wrap,
+                        use_overlap_resolution=use_ov_res,
+                        parallel=parallel,
+                        min_frac=mf,
+                    )
+            else:
+                if drop:
+                    bp_indices, packed_arr = self._prepared.mask_unstructured_3d_bitpacked_active(
+                        grid.lon,
+                        grid.lat,
+                        edge_rule=eff_edge_rule,
+                        wrap_lon=wrap,
+                        use_overlap_resolution=use_ov_res,
+                        parallel=parallel,
+                    )
+                else:
+                    bp_indices = list(range(len(self)))
+                    packed_arr = self._prepared.mask_unstructured_3d_bitpacked(
+                        grid.lon,
+                        grid.lat,
+                        edge_rule=eff_edge_rule,
+                        wrap_lon=wrap,
+                        use_overlap_resolution=use_ov_res,
+                        parallel=parallel,
+                    )
+                if grid.kind == "nd" and grid.spatial_shape is not None:
+                    packed_arr = packed_arr.reshape((packed_arr.shape[0], *grid.spatial_shape))
+
+            return BitpackedMask3D(
+                packed_arr,
+                len(bp_indices),
+                numbers=[self._numbers[i] for i in bp_indices],
+                abbrevs=[self._abbrevs[i] for i in bp_indices],
+                names=[self._names[i] for i in bp_indices],
+                grid=grid,
+                is_xarray=bool(grid.is_xarray if as_numpy is None else (not as_numpy)),
             )
 
         keep_indices: list[int]
@@ -6724,3 +6859,474 @@ def healpix_centers(
         else np.ascontiguousarray(np.asarray(_unwrap_array_data(cell_ids)), dtype=np.uint64)
     )
     return _rs.healpix_centers(int(nside), nest=bool(nest), cell_ids=ids_np)
+
+
+class BitpackedMask3D:
+    """Memory-compact 1-bit bitpacked 3D/N-D overlapping region mask (``regionmask#418``).
+
+    Stores ``(ceil(n_regions / 8), *spatial_shape)`` ``uint8`` LSB-first bitplanes in contiguous
+    memory (~8x smaller than ``bool`` and ~64x smaller than ``float64``) and exposes lazy
+    single-region unpacking, ``uint64`` 2.5D conversion, population counts, and union views.
+    """
+
+    __slots__ = (
+        "_data",
+        "_n_regions",
+        "_numbers",
+        "_abbrevs",
+        "_names",
+        "_grid",
+        "_is_xarray",
+        "_key_index",
+        "_ambiguous_keys",
+    )
+
+    def __init__(
+        self,
+        data: NDArray[np.uint8],
+        n_regions: int,
+        *,
+        numbers: Sequence[int] | None = None,
+        abbrevs: Sequence[str] | None = None,
+        names: Sequence[str] | None = None,
+        grid: GridCoords | None = None,
+        is_xarray: bool = False,
+    ) -> None:
+        arr = np.ascontiguousarray(np.asarray(data, dtype=np.uint8))
+        n_reg = int(n_regions)
+        if n_reg < 0:
+            raise ValueError(f"n_regions must be non-negative, got {n_reg}")
+        expected_bytes = (n_reg + 7) // 8
+        if arr.ndim < 2 or arr.shape[0] != expected_bytes:
+            raise ValueError(
+                f"bitpacked data shape {arr.shape} incompatible with n_regions={n_reg} "
+                f"(expected first axis {expected_bytes})"
+            )
+        self._data = arr
+        self._n_regions = n_reg
+        self._numbers = (
+            list(range(n_reg)) if numbers is None else [int(v) for v in numbers]
+        )
+        self._abbrevs = (
+            [f"r{n}" for n in self._numbers]
+            if abbrevs is None
+            else [str(v) for v in abbrevs]
+        )
+        self._names = (
+            [f"Region{n}" for n in self._numbers]
+            if names is None
+            else [str(v) for v in names]
+        )
+        if (
+            len(self._numbers) != n_reg
+            or len(self._abbrevs) != n_reg
+            or len(self._names) != n_reg
+        ):
+            raise ValueError("numbers, abbrevs, and names must match n_regions")
+        self._grid = grid
+        self._is_xarray = bool(is_xarray)
+        self._key_index, self._ambiguous_keys = _build_key_indices(
+            self._numbers, self._names, self._abbrevs, [None] * n_reg
+        )
+
+    @property
+    def data(self) -> NDArray[np.uint8]:
+        return self._data
+
+    @property
+    def n_regions(self) -> int:
+        return self._n_regions
+
+    @property
+    def spatial_shape(self) -> tuple[int, ...]:
+        return tuple(self._data.shape[1:])
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return (self._n_regions, *self.spatial_shape)
+
+    @property
+    def packed_shape(self) -> tuple[int, ...]:
+        return tuple(self._data.shape)
+
+    @property
+    def dtype(self) -> np.dtype[np.uint8]:
+        return self._data.dtype
+
+    @property
+    def numbers(self) -> list[int]:
+        return list(self._numbers)
+
+    @property
+    def abbrevs(self) -> list[str]:
+        return list(self._abbrevs)
+
+    @property
+    def names(self) -> list[str]:
+        return list(self._names)
+
+    @property
+    def nbytes(self) -> int:
+        return int(self._data.nbytes)
+
+    @property
+    def compression_ratio(self) -> float:
+        dense_bytes = self._n_regions * int(np.prod(self.spatial_shape))
+        if self._data.nbytes == 0:
+            return 1.0
+        return float(dense_bytes) / float(self._data.nbytes)
+
+    def __len__(self) -> int:
+        return self._n_regions
+
+    def _want_xarray(self, as_xarray: bool | None) -> bool:
+        return self._is_xarray if as_xarray is None else bool(as_xarray)
+
+    def _wrap_spatial(
+        self, arr: NDArray[Any], *, name: str = "mask", attrs: dict[str, Any] | None = None
+    ) -> Any:
+        if self._grid is None:
+            return arr
+        xr = _try_import_xarray()
+        if xr is None:
+            return arr
+        coords, dims = _resolve_2d_coords_for_xarray(None, self._grid)
+        return xr.DataArray(arr, dims=dims, coords=coords, name=name, attrs=attrs or {})
+
+    def _resolve_pos(self, key: Any) -> int:
+        if isinstance(key, slice):
+            raise TypeError("expected single region key")
+        if isinstance(key, (int, np.integer)) and not isinstance(key, bool):
+            idx = self._key_index.get(int(key))
+            if idx is not None:
+                return idx
+        elif isinstance(key, str):
+            if key in self._ambiguous_keys:
+                raise KeyError(f"Ambiguous region key {key!r}")
+            idx = self._key_index.get(key)
+            if idx is not None:
+                return idx
+        raise KeyError(f"Unknown region key {key!r}")
+
+    def unpack(
+        self,
+        *,
+        as_xarray: bool | None = None,
+        index_coords: bool = False,
+    ) -> Any:
+        """Unpack all bitplanes into a dense ``(n_regions, *spatial_shape)`` boolean mask."""
+        arr = _rs.unpack_bitmask_3d(self._data, self._n_regions)
+        if self._want_xarray(as_xarray) and self._grid is not None:
+            xr = _try_import_xarray()
+            if xr is not None:
+                return _wrap_3d_mask_xarray(
+                    xr,
+                    arr,
+                    self._grid,
+                    numbers=self._numbers,
+                    abbrevs=self._abbrevs,
+                    names=self._names,
+                    index_coords=index_coords,
+                )
+        return arr
+
+    def to_dense(
+        self,
+        *,
+        as_xarray: bool | None = None,
+        index_coords: bool = False,
+    ) -> Any:
+        """Alias for :meth:`unpack`."""
+        return self.unpack(as_xarray=as_xarray, index_coords=index_coords)
+
+    def unpack_region(
+        self,
+        key: Any,
+        *,
+        as_xarray: bool | None = None,
+    ) -> Any:
+        """Unpack a single region by number, abbrev, or name without expanding others."""
+        pos = self._resolve_pos(key)
+        arr = _rs.unpack_bitmask_region(self._data, self._n_regions, pos)
+        if self._want_xarray(as_xarray):
+            return self._wrap_spatial(
+                arr,
+                name="mask",
+                attrs={
+                    "region": self._numbers[pos],
+                    "abbrev": self._abbrevs[pos],
+                    "long_name": self._names[pos],
+                },
+            )
+        return arr
+
+    def sel(
+        self,
+        key: Any,
+        *,
+        as_xarray: bool | None = None,
+        index_coords: bool = False,
+    ) -> Any:
+        """Select and unpack one or multiple regions by key, slice, or sequence."""
+        if isinstance(key, slice):
+            positions = list(range(self._n_regions))[key]
+        elif (
+            isinstance(key, (int, np.integer, str))
+            and not isinstance(key, bool)
+        ):
+            return self.unpack_region(key, as_xarray=as_xarray)
+        else:
+            positions = [self._resolve_pos(k) for k in key]
+        planes = [
+            _rs.unpack_bitmask_region(self._data, self._n_regions, p)
+            for p in positions
+        ]
+        if planes:
+            arr = np.stack(planes, axis=0)
+        else:
+            arr = np.zeros((0, *self.spatial_shape), dtype=bool)
+        if self._want_xarray(as_xarray) and self._grid is not None:
+            xr = _try_import_xarray()
+            if xr is not None:
+                return _wrap_3d_mask_xarray(
+                    xr,
+                    arr,
+                    self._grid,
+                    numbers=[self._numbers[p] for p in positions],
+                    abbrevs=[self._abbrevs[p] for p in positions],
+                    names=[self._names[p] for p in positions],
+                    index_coords=index_coords,
+                )
+        return arr
+
+    def __getitem__(self, key: Any) -> Any:
+        return self.sel(key)
+
+    def to_uint64(self, *, as_xarray: bool | None = None) -> Any:
+        """Pack up to 64 region bits into a single ``uint64`` spatial ('2.5D') bitmask."""
+        try:
+            arr = _rs.bitmask_to_u64(self._data, self._n_regions)
+        except Exception as exc:
+            if self._n_regions > 64:
+                raise ValueError(str(exc)) from exc
+            raise
+        if self._want_xarray(as_xarray):
+            return self._wrap_spatial(
+                arr,
+                name="mask_uint64",
+                attrs={
+                    "n_regions": self._n_regions,
+                    "region_numbers": list(self._numbers),
+                    "region_abbrevs": list(self._abbrevs),
+                    "region_names": list(self._names),
+                    "bit_order": "lsb",
+                },
+            )
+        return arr
+
+    def count(self, *, as_xarray: bool | None = None) -> Any:
+        """Count overlapping regions hitting each grid cell using hardware popcount."""
+        arr = _rs.bitmask_count(self._data, self._n_regions)
+        if self._want_xarray(as_xarray):
+            return self._wrap_spatial(arr, name="region_count")
+        return arr
+
+    def any(self, *, as_xarray: bool | None = None) -> Any:
+        """Compute spatial logical-OR union across all packed regions."""
+        arr = _rs.bitmask_any(self._data, self._n_regions)
+        if self._want_xarray(as_xarray):
+            return self._wrap_spatial(arr, name="mask_any")
+        return arr
+
+    def to_2d(
+        self,
+        fill_value: int = -1,
+        *,
+        as_xarray: bool | None = None,
+    ) -> Any:
+        """Flatten bitplanes to a 2D/spatial ``int32`` region-number mask."""
+        arr = _rs.bitmask_to_2d_i32(self._data, self._numbers, fill_value=int(fill_value))
+        if self._want_xarray(as_xarray) and self._grid is not None:
+            xr = _try_import_xarray()
+            if xr is not None:
+                return _wrap_2d_mask_xarray(
+                    xr,
+                    arr,
+                    self._grid,
+                    numbers=self._numbers,
+                    abbrevs=self._abbrevs,
+                    names=self._names,
+                    flag="abbrevs",
+                    name=str(get_options().get("mask_2d_name", "mask")),
+                    fill_value=int(fill_value),
+                )
+        return arr
+
+    def to_xarray(self, name: str = "mask_bitpacked") -> Any:
+        """Wrap raw ``uint8`` bitplanes as a NetCDF/Zarr-friendly ``xarray.DataArray``."""
+        xr = _try_import_xarray()
+        if xr is None:
+            raise ImportError("to_xarray() requires xarray to be installed")
+        if self._grid is not None:
+            coords, sdims = _resolve_2d_coords_for_xarray(None, self._grid)
+            dims = ("bit_plane", *sdims)
+        else:
+            coords = {}
+            dims = ("bit_plane", *(f"dim_{i}" for i in range(len(self.spatial_shape))))
+        return xr.DataArray(
+            self._data,
+            dims=dims,
+            coords=coords,
+            name=name,
+            attrs={
+                "n_regions": self._n_regions,
+                "region_numbers": list(self._numbers),
+                "region_abbrevs": list(self._abbrevs),
+                "region_names": list(self._names),
+                "bit_order": "lsb",
+            },
+        )
+
+    @classmethod
+    def from_bool_mask(
+        cls,
+        mask: Any,
+        *,
+        numbers: Sequence[int] | None = None,
+        abbrevs: Sequence[str] | None = None,
+        names: Sequence[str] | None = None,
+    ) -> BitpackedMask3D:
+        """Pack an existing ``(n_regions, *spatial_shape)`` boolean/uint8 array or DataArray."""
+        is_xr = is_xarray_object(mask)
+        if is_xr:
+            coords = getattr(mask, "coords", {})
+            if numbers is None and "region" in coords:
+                numbers = [int(v) for v in np.asarray(coords["region"].values)]
+            if abbrevs is None and "abbrevs" in coords:
+                abbrevs = [str(v) for v in np.asarray(coords["abbrevs"].values)]
+            if names is None and "names" in coords:
+                names = [str(v) for v in np.asarray(coords["names"].values)]
+            raw = np.asarray(mask.values)
+            grid = None
+            if mask.ndim >= 2:
+                sdims = tuple(mask.dims[1:])
+                scoords = {
+                    k: v
+                    for k, v in coords.items()
+                    if all(d in sdims for d in getattr(v, "dims", ()))
+                }
+                grid = GridCoords(
+                    kind="nd",
+                    lon=np.empty(0, dtype=np.float64),
+                    lat=np.empty(0, dtype=np.float64),
+                    dims=sdims,
+                    coords=scoords,
+                    is_xarray=True,
+                    is_dask=False,
+                    spatial_shape=tuple(raw.shape[1:]),
+                )
+        else:
+            raw = np.asarray(mask)
+            grid = None
+        if raw.ndim < 2:
+            raise ValueError(
+                f"mask must have at least 2 dimensions (n_regions, *spatial), got {raw.shape}"
+            )
+        if raw.dtype != np.bool_ and raw.dtype != np.uint8:
+            raw = raw.astype(bool)
+        packed = _rs.pack_bitmask_3d(np.ascontiguousarray(raw))
+        return cls(
+            packed,
+            int(raw.shape[0]),
+            numbers=numbers,
+            abbrevs=abbrevs,
+            names=names,
+            grid=grid,
+            is_xarray=is_xr,
+        )
+
+    def __repr__(self) -> str:
+        return (
+            f"<regionmaskx.BitpackedMask3D regions={self._n_regions} "
+            f"spatial_shape={self.spatial_shape} packed_shape={self.packed_shape} "
+            f"ratio={self.compression_ratio:.2f}x>"
+        )
+
+
+def pack_bitpacked_mask(
+    mask: Any,
+    *,
+    numbers: Sequence[int] | None = None,
+    abbrevs: Sequence[str] | None = None,
+    names: Sequence[str] | None = None,
+) -> BitpackedMask3D:
+    """Pack a dense boolean ``(region, *spatial_shape)`` mask into :class:`BitpackedMask3D`."""
+    return BitpackedMask3D.from_bool_mask(
+        mask, numbers=numbers, abbrevs=abbrevs, names=names
+    )
+
+
+def unpack_bitpacked_mask(
+    packed: Any,
+    n_regions: int | None = None,
+    *,
+    region: Any = None,
+) -> Any:
+    """Unpack a :class:`BitpackedMask3D`, raw ``uint8`` bitplane array, or ``uint64`` bitmask."""
+    if isinstance(packed, BitpackedMask3D):
+        return packed.unpack() if region is None else packed.sel(region)
+
+    is_xr = is_xarray_object(packed)
+    attrs = dict(getattr(packed, "attrs", {})) if is_xr else {}
+    n_reg = int(attrs["n_regions"]) if (n_regions is None and "n_regions" in attrs) else n_regions
+    arr = np.asarray(packed.values if is_xr else packed)
+
+    if arr.dtype == np.uint64:
+        if n_reg is None:
+            raise ValueError(
+                "unpack_bitpacked_mask requires n_regions when unpacking a uint64 bitmask without attrs['n_regions']"
+            )
+        if n_reg < 0 or n_reg > 64:
+            raise ValueError(f"uint64 bitmask supports 0..=64 regions, got {n_reg}")
+        if region is not None:
+            pos = int(region)
+            if pos < 0 or pos >= n_reg:
+                raise IndexError(f"region bit {pos} out of range for n_regions={n_reg}")
+            out = ((arr >> np.uint64(pos)) & np.uint64(1)) != 0
+            return out
+        if n_reg == 0:
+            out = np.zeros((0, *arr.shape), dtype=bool)
+        else:
+            shifts = np.arange(n_reg, dtype=np.uint64)
+            out = np.moveaxis(((arr[..., None] >> shifts) & np.uint64(1)) != 0, -1, 0)
+    else:
+        if n_reg is None:
+            raise ValueError(
+                "unpack_bitpacked_mask requires n_regions when unpacking a raw uint8 array"
+            )
+        u8_arr = np.ascontiguousarray(arr, dtype=np.uint8)
+        if region is not None:
+            out = _rs.unpack_bitmask_region(u8_arr, int(n_reg), int(region))
+        else:
+            out = _rs.unpack_bitmask_3d(u8_arr, int(n_reg))
+
+    if is_xr:
+        xr = _try_import_xarray()
+        if xr is not None:
+            coords = dict(getattr(packed, "coords", {}))
+            sdims = tuple(packed.dims[1:]) if arr.dtype != np.uint64 else tuple(packed.dims)
+            scoords = {
+                k: v
+                for k, v in coords.items()
+                if all(d in sdims for d in getattr(v, "dims", ()))
+            }
+            if region is not None:
+                return xr.DataArray(out, dims=sdims, coords=scoords, name="mask")
+            if "region_numbers" in attrs:
+                scoords["region"] = ("region", np.asarray(attrs["region_numbers"], dtype=np.int64))
+            if "region_abbrevs" in attrs:
+                scoords["abbrevs"] = ("region", np.asarray(attrs["region_abbrevs"]))
+            if "region_names" in attrs:
+                scoords["names"] = ("region", np.asarray(attrs["region_names"]))
+            return xr.DataArray(out, dims=("region", *sdims), coords=scoords, name="mask")
+    return out

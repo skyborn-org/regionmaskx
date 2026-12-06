@@ -8,9 +8,11 @@ use regionmaskx_core::healpix::{
     pixel_corners_nest, pixel_corners_ring, ring2nest, MAX_NSIDE,
 };
 use regionmaskx_core::{
-    gcj02_to_wgs84, infer_curvilinear_bounds, polygonize_2d_mask, reduce_cell_samples,
-    wgs84_to_gcj02, AreaMode, BBox, EdgeRule, MaskOptions, PoleMode, PolygonPart, PreparedRegions,
-    ReductionKind, ReductionPlan, RegionArena, RegionArenaBuilder, RegionRecord, RingMeta,
+    bitpacked_any, bitpacked_count, bitpacked_to_2d_i32, bitpacked_to_u64, gcj02_to_wgs84,
+    infer_curvilinear_bounds, pack_bool_3d, polygonize_2d_mask, reduce_cell_samples,
+    unpack_bitpacked_3d, unpack_bitpacked_region, wgs84_to_gcj02, AreaMode, BBox, CoreError,
+    EdgeRule, MaskOptions, PoleMode, PolygonPart, PreparedRegions, ReductionKind, ReductionPlan,
+    RegionArena, RegionArenaBuilder, RegionRecord, RingMeta,
 };
 
 fn build_box_regions(boxes: &[(i32, &str, BBox)]) -> PreparedRegions {
@@ -2624,4 +2626,261 @@ fn test_curvilinear_adaptive_strip_batching_and_polar_parity() {
         .mask_curvilinear_3d_frac_f64(&lon_b, &lat_b, (n_lat, n_lon), opts_par)
         .unwrap();
     assert_eq!(f_seq, f_par);
+}
+
+#[test]
+fn test_topology_auto_repair_spikes_collinear_bowties_keyholes_and_polar() {
+    // 1. Messy box: unclosed, duplicate vertices, NaN vertex, 180-deg fold-back spike,
+    //    collinear straight-border points, plus a zero-area degenerate hole.
+    let messy_x = [
+        0.0, 5.0, 10.0, 10.0, 14.0, 10.0, 10.0, 5.0, 0.0, f64::NAN,
+    ];
+    let messy_y = [
+        0.0, 0.0, 0.0, 5.0, 5.0, 5.0, 10.0, 10.0, 10.0, 3.0,
+    ];
+    let deg_hole_x = [2.0, 4.0, 6.0];
+    let deg_hole_y = [2.0, 2.0, 2.0];
+    let mut b1 = RegionArenaBuilder::new();
+    b1.push_region(
+        1,
+        "MessyBox",
+        "MBX",
+        None,
+        &[(&messy_x, &messy_y, vec![(&deg_hole_x, &deg_hole_y)])],
+    )
+    .unwrap();
+    let r1 = PreparedRegions::new(b1.build()).unwrap();
+    let lon_cell = [5.0, 15.0];
+    let lat_cell = [5.0];
+    let opts = MaskOptions {
+        area_mode: AreaMode::Planar,
+        parallel: false,
+        ..Default::default()
+    };
+    let frac = r1
+        .mask_rectilinear_3d_frac_with_bounds(
+            &lon_cell,
+            &lat_cell,
+            Some(&[0.0, 10.0, 20.0]),
+            Some(&[0.0, 10.0]),
+            opts,
+        )
+        .unwrap();
+    assert!((frac[0] - 1.0).abs() < 1e-6);
+    assert_eq!(frac[1], 0.0);
+
+    // 2. X-crossing bowtie covering [0,10]x[0,10]: exact area 50.0 (two triangles of area 25.0)
+    let x_bow = [0.0, 10.0, 10.0, 0.0];
+    let y_bow = [0.0, 10.0, 0.0, 10.0];
+    let mut b2 = RegionArenaBuilder::new();
+    b2.push_region(2, "Bowtie", "BOW", None, &[(&x_bow, &y_bow, vec![])])
+        .unwrap();
+    let r2 = PreparedRegions::new(b2.build()).unwrap();
+    let bow_frac = r2
+        .mask_rectilinear_3d_frac_with_bounds(
+            &[5.0],
+            &[5.0],
+            Some(&[0.0, 10.0]),
+            Some(&[0.0, 10.0]),
+            opts,
+        )
+        .unwrap();
+    assert!((bow_frac[0] - 0.5).abs() < 1e-6);
+
+    // 3. Figure-8 pinched at (5,5): left triangle (0,0)-(5,5)-(0,10) & right triangle (10,10)-(5,5)-(10,0)
+    let fig_x = [0.0, 5.0, 0.0, 0.0, 5.0, 10.0, 10.0, 5.0];
+    let fig_y = [0.0, 5.0, 10.0, 0.0, 5.0, 0.0, 10.0, 5.0];
+    let mut b3 = RegionArenaBuilder::new();
+    b3.push_region(3, "Figure8", "FG8", None, &[(&fig_x, &fig_y, vec![])])
+        .unwrap();
+    let r3 = PreparedRegions::new(b3.build()).unwrap();
+    let probe_lon = [2.0, 8.0, 5.0, 5.0];
+    let probe_lat = [5.0, 8.0];
+    let m3 = r3.mask_rectilinear_i32(&probe_lon, &probe_lat, opts).unwrap();
+    // (row=0, lat=5): lon=2 inside left lobe, lon=8 inside right lobe (region_idx=0)
+    assert_eq!(m3[0], 0);
+    assert_eq!(m3[1], 0);
+    // (row=1, lat=8): lon=5 outside
+    assert_eq!(m3[6], -1);
+
+    // 4. ESRI keyhole donut: outer [0..10]x[0..10] pinched to interior cutout [3..7]x[3..7]
+    let key_x = [
+        0.0, 10.0, 10.0, 0.0, 0.0, 3.0, 3.0, 7.0, 7.0, 3.0,
+    ];
+    let key_y = [
+        0.0, 0.0, 10.0, 10.0, 0.0, 3.0, 7.0, 7.0, 3.0, 3.0,
+    ];
+    let mut b4 = RegionArenaBuilder::new();
+    b4.push_region(4, "Keyhole", "KEY", None, &[(&key_x, &key_y, vec![])])
+        .unwrap();
+    let r4 = PreparedRegions::new(b4.build()).unwrap();
+    let key_m = r4
+        .mask_rectilinear_i32(&[1.0, 5.0], &[1.0, 5.0], opts)
+        .unwrap();
+    assert_eq!(key_m[0], 0); // (1,1) in shell (region_idx=0)
+    assert_eq!(key_m[3], -1); // (5,5) inside keyhole cutout -> outside!
+    let key_f = r4
+        .mask_rectilinear_3d_frac_with_bounds(
+            &[5.0],
+            &[5.0],
+            Some(&[0.0, 10.0]),
+            Some(&[0.0, 10.0]),
+            opts,
+        )
+        .unwrap();
+    assert!((key_f[0] - 0.84).abs() < 1e-6);
+
+    // 5. Open polar cap coastline preserved + degenerate sliver rejected cleanly
+    let arc_x = [-180.0, 0.0, 180.0];
+    let arc_y = [65.0, 68.0, 65.0];
+    let mut b5 = RegionArenaBuilder::new();
+    b5.push_region(5, "Polar", "POL", None, &[(&arc_x, &arc_y, vec![])])
+        .unwrap();
+    assert_eq!(b5.build().parts[0].pole_mode, PoleMode::North);
+
+    let mut b6 = RegionArenaBuilder::new();
+    let bad = b6.push_region(
+        6,
+        "Degenerate",
+        "DEG",
+        None,
+        &[(&[0.0, 5.0, 10.0], &[0.0, 0.0, 0.0], vec![])],
+    );
+    assert!(matches!(bad, Err(CoreError::InvalidGeometry(_))));
+}
+
+#[test]
+fn test_bitpacked_3d_masks_and_helpers_parity() {
+    // 65 overlapping boxes across a 10x12 rectilinear grid (exercises 9 byte planes, bit boundaries,
+    // padding bit masking, 64-limit u64 error, and active drop=True).
+    let mut builder = RegionArenaBuilder::new();
+    for i in 0..65_i32 {
+        let x0 = (i % 10) as f64 * 1.0;
+        let y0 = ((i / 10) % 7) as f64 * 1.0;
+        let xs = [x0, x0 + 3.0, x0 + 3.0, x0];
+        let ys = [y0, y0, y0 + 3.0, y0 + 3.0];
+        builder
+            .push_region(100 + i, format!("R{i}"), format!("r{i}"), None, &[(&xs, &ys, vec![])])
+            .unwrap();
+    }
+    let regions = PreparedRegions::new(builder.build()).unwrap();
+    let lon: Vec<f64> = (0..12).map(|c| 0.5 + c as f64).collect();
+    let lat: Vec<f64> = (0..10).map(|r| 0.5 + r as f64).collect();
+    let plane = lat.len() * lon.len();
+
+    for use_ov in [false, true] {
+        let opts = MaskOptions {
+            use_overlap_resolution: use_ov,
+            parallel: true,
+            ..Default::default()
+        };
+        let dense_bool = regions.mask_rectilinear_3d_bool(&lon, &lat, opts).unwrap();
+        let dense_bp = regions
+            .mask_rectilinear_3d_bitpacked(&lon, &lat, None, opts)
+            .unwrap();
+        assert_eq!(dense_bp.len(), 65usize.div_ceil(8) * plane);
+        assert_eq!(unpack_bitpacked_3d(&dense_bp, 65, plane).unwrap(), dense_bool);
+        assert_eq!(pack_bool_3d(&dense_bool, 65, plane).unwrap(), dense_bp);
+        assert!(bitpacked_to_u64(&dense_bp, 65, plane).is_err());
+
+        // Single-region extract matches row slice of dense_bool
+        for pos in [0usize, 7, 8, 63, 64] {
+            let one = unpack_bitpacked_region(&dense_bp, 65, plane, pos).unwrap();
+            assert_eq!(&one[..], &dense_bool[pos * plane..(pos + 1) * plane]);
+        }
+
+        // drop=True active parity (3D masks preserve overlaps regardless of use_overlap_resolution)
+        let (act_bool_idx, act_bool) = regions.mask_rectilinear_3d_bool_active(&lon, &lat, opts).unwrap();
+        let (act_bp_idx, act_bp) = regions
+            .mask_rectilinear_3d_bitpacked_active(&lon, &lat, None, opts)
+            .unwrap();
+        assert_eq!(act_bp_idx, act_bool_idx);
+        assert_eq!(
+            unpack_bitpacked_3d(&act_bp, act_bp_idx.len(), plane).unwrap(),
+            act_bool
+        );
+
+        // count / any / to_2d parity against dense_bool
+        let counts = bitpacked_count(&dense_bp, 65, plane).unwrap();
+        let anys = bitpacked_any(&dense_bp, 65, plane).unwrap();
+        let nums: Vec<i32> = (100..165).collect();
+        let flat = bitpacked_to_2d_i32(&dense_bp, &nums, plane, -1).unwrap();
+        for c in 0..plane {
+            let mut expected_cnt = 0u16;
+            let mut expected_first = -1i32;
+            for r in 0..65 {
+                if dense_bool[r * plane + c] != 0 {
+                    expected_cnt += 1;
+                    if expected_first == -1 {
+                        expected_first = nums[r];
+                    }
+                }
+            }
+            assert_eq!(counts[c], expected_cnt);
+            assert_eq!(anys[c], u8::from(expected_cnt > 0));
+            assert_eq!(flat[c], expected_first);
+        }
+    }
+
+    // 64 regions -> exact uint64 2.5D packing (including bit 63) + min_frac + curvilinear + unstructured + healpix
+    let mut b64 = RegionArenaBuilder::new();
+    for i in 0..64_i32 {
+        let xs = [0.0, 4.0, 4.0, 0.0];
+        let ys = [0.0, 0.0, 4.0, 4.0];
+        b64.push_region(i, format!("Q{i}"), format!("q{i}"), None, &[(&xs, &ys, vec![])])
+            .unwrap();
+    }
+    let regs64 = PreparedRegions::new(b64.build()).unwrap();
+    let opts = MaskOptions {
+        use_overlap_resolution: false,
+        parallel: false,
+        ..Default::default()
+    };
+    let bp64 = regs64
+        .mask_rectilinear_3d_bitpacked(&lon, &lat, Some(0.5), opts)
+        .unwrap();
+    let u64_25d = bitpacked_to_u64(&bp64, 64, plane).unwrap();
+    assert_eq!(u64_25d[0], u64::MAX); // cell (0.5, 0.5) inside all 64 regions
+    assert_eq!(u64_25d[plane - 1], 0); // cell (11.5, 9.5) outside
+
+    // Curvilinear / unstructured / HEALPix parity vs dense_bool
+    let nlat = lat.len();
+    let nlon = lon.len();
+    let mut lon2d = Vec::with_capacity(nlat * nlon);
+    let mut lat2d = Vec::with_capacity(nlat * nlon);
+    for &y in &lat {
+        for &x in &lon {
+            lon2d.push(x);
+            lat2d.push(y);
+        }
+    }
+    let (curv_idx, curv_bp) = regs64
+        .mask_curvilinear_3d_bitpacked_active(&lon2d, &lat2d, None, (nlat, nlon), None, opts)
+        .unwrap();
+    let (curv_b_idx, curv_b) = regs64
+        .mask_curvilinear_3d_bool_active(&lon2d, &lat2d, (nlat, nlon), opts)
+        .unwrap();
+    assert_eq!(curv_idx, curv_b_idx);
+    assert_eq!(unpack_bitpacked_3d(&curv_bp, curv_idx.len(), plane).unwrap(), curv_b);
+
+    let (un_idx, un_bp) = regs64
+        .mask_unstructured_3d_bitpacked_active(&lon2d, &lat2d, opts)
+        .unwrap();
+    let (un_b_idx, un_b) = regs64
+        .mask_unstructured_3d_bool_active(&lon2d, &lat2d, opts)
+        .unwrap();
+    assert_eq!(un_idx, un_b_idx);
+    assert_eq!(unpack_bitpacked_3d(&un_bp, un_idx.len(), plane).unwrap(), un_b);
+
+    let (hp_idx, hp_bp) = regs64
+        .mask_healpix_3d_bitpacked_active(4, true, None, opts)
+        .unwrap();
+    let (hp_b_idx, hp_b) = regs64
+        .mask_healpix_3d_bool_active(4, true, None, opts)
+        .unwrap();
+    assert_eq!(hp_idx, hp_b_idx);
+    assert_eq!(
+        unpack_bitpacked_3d(&hp_bp, hp_idx.len(), 12 * 16).unwrap(),
+        hp_b
+    );
 }

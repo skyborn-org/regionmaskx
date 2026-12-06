@@ -31,6 +31,9 @@ except ImportError:  # pragma: no cover
 
 _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "Regions": ("regionmaskx.core", "Regions"),
+    "BitpackedMask3D": ("regionmaskx.core", "BitpackedMask3D"),
+    "pack_bitpacked_mask": ("regionmaskx.core", "pack_bitpacked_mask"),
+    "unpack_bitpacked_mask": ("regionmaskx.core", "unpack_bitpacked_mask"),
     "ReductionPlan": ("regionmaskx.core", "ReductionPlan"),
     "RegionGroupBy": ("regionmaskx.core", "RegionGroupBy"),
     "_OneRegion": ("regionmaskx.core", "_OneRegion"),
@@ -74,6 +77,9 @@ def __dir__() -> list[str]:
 __all__ = [
     "__version__",
     "Regions",
+    "BitpackedMask3D",
+    "pack_bitpacked_mask",
+    "unpack_bitpacked_mask",
     "ReductionPlan",
     "RegionGroupBy",
     "_OneRegion",

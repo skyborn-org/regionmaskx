@@ -674,6 +674,96 @@ class PreparedRegions:
         min_valid_frac: float | None = None,
         parallel: bool = True,
     ) -> NDArray[np.float64]: ...
+    def mask_rectilinear_3d_bitpacked(
+        self,
+        lon: NDArray[np.float64],
+        lat: NDArray[np.float64],
+        area_mode: str = "planar",
+        edge_rule: str = "regionmask",
+        wrap_lon: bool = True,
+        use_overlap_resolution: bool = True,
+        parallel: bool = True,
+        min_frac: float | None = None,
+    ) -> NDArray[np.uint8]: ...
+    def mask_rectilinear_3d_bitpacked_active(
+        self,
+        lon: NDArray[np.float64],
+        lat: NDArray[np.float64],
+        area_mode: str = "planar",
+        edge_rule: str = "regionmask",
+        wrap_lon: bool = True,
+        use_overlap_resolution: bool = True,
+        parallel: bool = True,
+        min_frac: float | None = None,
+    ) -> tuple[list[int], NDArray[np.uint8]]: ...
+    def mask_curvilinear_3d_bitpacked(
+        self,
+        lon: NDArray[np.float64],
+        lat: NDArray[np.float64],
+        area_mode: str = "planar",
+        edge_rule: str = "regionmask",
+        wrap_lon: bool = True,
+        use_overlap_resolution: bool = True,
+        parallel: bool = True,
+        min_frac: float | None = None,
+    ) -> NDArray[np.uint8]: ...
+    def mask_curvilinear_3d_bitpacked_active(
+        self,
+        lon: NDArray[np.float64],
+        lat: NDArray[np.float64],
+        area_mode: str = "planar",
+        edge_rule: str = "regionmask",
+        wrap_lon: bool = True,
+        use_overlap_resolution: bool = True,
+        parallel: bool = True,
+        min_frac: float | None = None,
+    ) -> tuple[list[int], NDArray[np.uint8]]: ...
+    def mask_unstructured_3d_bitpacked(
+        self,
+        lon: NDArray[np.float64],
+        lat: NDArray[np.float64],
+        area_mode: str = "planar",
+        edge_rule: str = "regionmask",
+        wrap_lon: bool = True,
+        use_overlap_resolution: bool = True,
+        parallel: bool = True,
+    ) -> NDArray[np.uint8]: ...
+    def mask_unstructured_3d_bitpacked_active(
+        self,
+        lon: NDArray[np.float64],
+        lat: NDArray[np.float64],
+        area_mode: str = "planar",
+        edge_rule: str = "regionmask",
+        wrap_lon: bool = True,
+        use_overlap_resolution: bool = True,
+        parallel: bool = True,
+    ) -> tuple[list[int], NDArray[np.uint8]]: ...
+    def mask_healpix_3d_bitpacked(
+        self,
+        nside: int,
+        nest: bool = True,
+        cell_ids: NDArray[Any] | None = None,
+        edge_rule: str = "regionmask",
+        use_overlap_resolution: bool = True,
+        parallel: bool = True,
+    ) -> NDArray[np.uint8]: ...
+    def mask_healpix_3d_bitpacked_active(
+        self,
+        nside: int,
+        nest: bool = True,
+        cell_ids: NDArray[Any] | None = None,
+        edge_rule: str = "regionmask",
+        use_overlap_resolution: bool = True,
+        parallel: bool = True,
+    ) -> tuple[list[int], NDArray[np.uint8]]: ...
+
+def pack_bitmask_3d(mask: NDArray[Any]) -> NDArray[np.uint8]: ...
+def unpack_bitmask_3d(packed: NDArray[np.uint8], n_regions: int) -> NDArray[np.bool_]: ...
+def unpack_bitmask_region(packed: NDArray[np.uint8], n_regions: int, pos: int) -> NDArray[np.bool_]: ...
+def bitmask_to_u64(packed: NDArray[np.uint8], n_regions: int) -> NDArray[np.uint64]: ...
+def bitmask_count(packed: NDArray[np.uint8], n_regions: int) -> NDArray[np.uint16]: ...
+def bitmask_any(packed: NDArray[np.uint8], n_regions: int) -> NDArray[np.bool_]: ...
+def bitmask_to_2d_i32(packed: NDArray[np.uint8], region_numbers: Sequence[int], fill_value: int = -1) -> NDArray[np.int32]: ...
 
 def registry_info() -> dict[str, Any]: ...
 def core_capabilities() -> dict[str, Any]: ...

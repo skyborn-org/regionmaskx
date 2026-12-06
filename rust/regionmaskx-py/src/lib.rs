@@ -20,11 +20,14 @@ use pyo3::types::{PyDict, PyList};
 use rayon::prelude::*;
 
 use regionmaskx_core::{
+    bitpacked_any, bitpacked_count, bitpacked_to_2d_i32, bitpacked_to_u64,
     geometry::{infer_cell_edges, infer_curvilinear_bounds, infer_lat_edges},
     healpix::{healpix_centers as core_healpix_centers, npix as core_healpix_npix},
+    pack_bool_3d,
     polygonize::polygonize_2d_mask_to_arena,
-    validate_explicit_1d_bounds, validate_min_valid_frac, AreaMode, CoreError, EdgeRule,
-    MaskOptions, PreparedRegions, ReductionKind, ReductionPlan, RegionArena, SparseMask3D,
+    unpack_bitpacked_3d, unpack_bitpacked_region, validate_explicit_1d_bounds,
+    validate_min_valid_frac, AreaMode, CoreError, EdgeRule, MaskOptions, PreparedRegions,
+    ReductionKind, ReductionPlan, RegionArena, SparseMask3D,
 };
 use regionmaskx_defc::{
     compile_dataset, EncodedDataset, EncodedRegistryBundle, DEFAULT_QUANT_SCALE,
@@ -4238,6 +4241,396 @@ impl PyPreparedRegions {
             "data must be a float32 or float64 NumPy array",
         ))
     }
+
+    #[pyo3(signature = (lon, lat, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, min_frac=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn mask_rectilinear_3d_bitpacked<'py>(
+        &self,
+        py: Python<'py>,
+        lon: PyReadonlyArray1<'py, f64>,
+        lat: PyReadonlyArray1<'py, f64>,
+        area_mode: &str,
+        edge_rule: &str,
+        wrap_lon: bool,
+        use_overlap_resolution: bool,
+        parallel: bool,
+        min_frac: Option<f64>,
+    ) -> PyResult<Bound<'py, PyArray3<u8>>> {
+        let opts = build_mask_options(
+            area_mode,
+            edge_rule,
+            wrap_lon,
+            use_overlap_resolution,
+            parallel,
+        )?;
+        let lon_owned;
+        let lon_slice = if let Ok(s) = lon.as_slice() {
+            s
+        } else {
+            lon_owned = lon.as_array().to_vec();
+            lon_owned.as_slice()
+        };
+        let lat_owned;
+        let lat_slice = if let Ok(s) = lat.as_slice() {
+            s
+        } else {
+            lat_owned = lat.as_array().to_vec();
+            lat_owned.as_slice()
+        };
+        let n_reg = self.inner.len();
+        let n_bytes = n_reg.div_ceil(8);
+        let n_lat = lat_slice.len();
+        let n_lon = lon_slice.len();
+        let prep = Arc::clone(&self.inner);
+        let packed = maybe_detach(py, n_bytes * n_lat * n_lon, move || {
+            prep.mask_rectilinear_3d_bitpacked(lon_slice, lat_slice, min_frac, opts)
+        })
+        .map_err(core_err_to_py)?;
+        PyArray1::from_vec(py, packed).reshape([n_bytes, n_lat, n_lon])
+    }
+
+    #[pyo3(signature = (lon, lat, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, min_frac=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn mask_rectilinear_3d_bitpacked_active<'py>(
+        &self,
+        py: Python<'py>,
+        lon: PyReadonlyArray1<'py, f64>,
+        lat: PyReadonlyArray1<'py, f64>,
+        area_mode: &str,
+        edge_rule: &str,
+        wrap_lon: bool,
+        use_overlap_resolution: bool,
+        parallel: bool,
+        min_frac: Option<f64>,
+    ) -> PyResult<(Vec<usize>, Bound<'py, PyArray3<u8>>)> {
+        let opts = build_mask_options(
+            area_mode,
+            edge_rule,
+            wrap_lon,
+            use_overlap_resolution,
+            parallel,
+        )?;
+        let lon_owned;
+        let lon_slice = if let Ok(s) = lon.as_slice() {
+            s
+        } else {
+            lon_owned = lon.as_array().to_vec();
+            lon_owned.as_slice()
+        };
+        let lat_owned;
+        let lat_slice = if let Ok(s) = lat.as_slice() {
+            s
+        } else {
+            lat_owned = lat.as_array().to_vec();
+            lat_owned.as_slice()
+        };
+        let n_lat = lat_slice.len();
+        let n_lon = lon_slice.len();
+        let prep = Arc::clone(&self.inner);
+        let (active, packed) = maybe_detach(py, self.inner.len().max(1) * n_lat * n_lon, move || {
+            prep.mask_rectilinear_3d_bitpacked_active(lon_slice, lat_slice, min_frac, opts)
+        })
+        .map_err(core_err_to_py)?;
+        let n_bytes = active.len().div_ceil(8);
+        let arr = PyArray1::from_vec(py, packed).reshape([n_bytes, n_lat, n_lon])?;
+        Ok((active, arr))
+    }
+
+    #[pyo3(signature = (lon, lat, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, min_frac=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn mask_curvilinear_3d_bitpacked<'py>(
+        &self,
+        py: Python<'py>,
+        lon: PyReadonlyArray2<'py, f64>,
+        lat: PyReadonlyArray2<'py, f64>,
+        area_mode: &str,
+        edge_rule: &str,
+        wrap_lon: bool,
+        use_overlap_resolution: bool,
+        parallel: bool,
+        min_frac: Option<f64>,
+    ) -> PyResult<Bound<'py, PyArray3<u8>>> {
+        let shape = lon.shape();
+        if shape != lat.shape() {
+            return Err(PyValueError::new_err(format!(
+                "curvilinear lon shape {:?} != lat shape {:?}",
+                shape,
+                lat.shape()
+            )));
+        }
+        let (n_lat, n_lon) = (shape[0], shape[1]);
+        let opts = build_mask_options(
+            area_mode,
+            edge_rule,
+            wrap_lon,
+            use_overlap_resolution,
+            parallel,
+        )?;
+        let lon_owned;
+        let lon_slice = if let Some(s) = c_contiguous_slice_2d(&lon) {
+            s
+        } else {
+            lon_owned = lon.as_array().iter().copied().collect::<Vec<f64>>();
+            lon_owned.as_slice()
+        };
+        let lat_owned;
+        let lat_slice = if let Some(s) = c_contiguous_slice_2d(&lat) {
+            s
+        } else {
+            lat_owned = lat.as_array().iter().copied().collect::<Vec<f64>>();
+            lat_owned.as_slice()
+        };
+        let n_reg = self.inner.len();
+        let n_bytes = n_reg.div_ceil(8);
+        let prep = Arc::clone(&self.inner);
+        let packed = maybe_detach(py, n_bytes.max(1) * n_lat * n_lon, move || {
+            if min_frac.is_some() {
+                let (lb, pb) = infer_curvilinear_bounds(lon_slice, lat_slice, (n_lat, n_lon))?;
+                prep.mask_curvilinear_3d_bitpacked(
+                    lon_slice,
+                    lat_slice,
+                    Some((&lb, &pb)),
+                    (n_lat, n_lon),
+                    min_frac,
+                    opts,
+                )
+            } else {
+                prep.mask_curvilinear_3d_bitpacked(
+                    lon_slice,
+                    lat_slice,
+                    None,
+                    (n_lat, n_lon),
+                    None,
+                    opts,
+                )
+            }
+        })
+        .map_err(core_err_to_py)?;
+        PyArray1::from_vec(py, packed).reshape([n_bytes, n_lat, n_lon])
+    }
+
+    #[pyo3(signature = (lon, lat, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, min_frac=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn mask_curvilinear_3d_bitpacked_active<'py>(
+        &self,
+        py: Python<'py>,
+        lon: PyReadonlyArray2<'py, f64>,
+        lat: PyReadonlyArray2<'py, f64>,
+        area_mode: &str,
+        edge_rule: &str,
+        wrap_lon: bool,
+        use_overlap_resolution: bool,
+        parallel: bool,
+        min_frac: Option<f64>,
+    ) -> PyResult<(Vec<usize>, Bound<'py, PyArray3<u8>>)> {
+        let shape = lon.shape();
+        if shape != lat.shape() {
+            return Err(PyValueError::new_err(format!(
+                "curvilinear lon shape {:?} != lat shape {:?}",
+                shape,
+                lat.shape()
+            )));
+        }
+        let (n_lat, n_lon) = (shape[0], shape[1]);
+        let opts = build_mask_options(
+            area_mode,
+            edge_rule,
+            wrap_lon,
+            use_overlap_resolution,
+            parallel,
+        )?;
+        let lon_owned;
+        let lon_slice = if let Some(s) = c_contiguous_slice_2d(&lon) {
+            s
+        } else {
+            lon_owned = lon.as_array().iter().copied().collect::<Vec<f64>>();
+            lon_owned.as_slice()
+        };
+        let lat_owned;
+        let lat_slice = if let Some(s) = c_contiguous_slice_2d(&lat) {
+            s
+        } else {
+            lat_owned = lat.as_array().iter().copied().collect::<Vec<f64>>();
+            lat_owned.as_slice()
+        };
+        let prep = Arc::clone(&self.inner);
+        let (active, packed) = maybe_detach(py, self.inner.len().max(1) * n_lat * n_lon, move || {
+            if min_frac.is_some() {
+                let (lb, pb) = infer_curvilinear_bounds(lon_slice, lat_slice, (n_lat, n_lon))?;
+                prep.mask_curvilinear_3d_bitpacked_active(
+                    lon_slice,
+                    lat_slice,
+                    Some((&lb, &pb)),
+                    (n_lat, n_lon),
+                    min_frac,
+                    opts,
+                )
+            } else {
+                prep.mask_curvilinear_3d_bitpacked_active(
+                    lon_slice,
+                    lat_slice,
+                    None,
+                    (n_lat, n_lon),
+                    None,
+                    opts,
+                )
+            }
+        })
+        .map_err(core_err_to_py)?;
+        let n_bytes = active.len().div_ceil(8);
+        let arr = PyArray1::from_vec(py, packed).reshape([n_bytes, n_lat, n_lon])?;
+        Ok((active, arr))
+    }
+
+    #[pyo3(signature = (lon, lat, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true))]
+    #[allow(clippy::too_many_arguments)]
+    fn mask_unstructured_3d_bitpacked<'py>(
+        &self,
+        py: Python<'py>,
+        lon: PyReadonlyArray1<'py, f64>,
+        lat: PyReadonlyArray1<'py, f64>,
+        area_mode: &str,
+        edge_rule: &str,
+        wrap_lon: bool,
+        use_overlap_resolution: bool,
+        parallel: bool,
+    ) -> PyResult<Bound<'py, PyArray2<u8>>> {
+        let n_cells = lon.len();
+        if n_cells != lat.len() {
+            return Err(PyValueError::new_err(
+                "unstructured lon and lat lengths differ",
+            ));
+        }
+        let opts = build_mask_options(
+            area_mode,
+            edge_rule,
+            wrap_lon,
+            use_overlap_resolution,
+            parallel,
+        )?;
+        let lon_owned;
+        let lon_slice = if let Ok(s) = lon.as_slice() {
+            s
+        } else {
+            lon_owned = lon.as_array().to_vec();
+            lon_owned.as_slice()
+        };
+        let lat_owned;
+        let lat_slice = if let Ok(s) = lat.as_slice() {
+            s
+        } else {
+            lat_owned = lat.as_array().to_vec();
+            lat_owned.as_slice()
+        };
+        let n_reg = self.inner.len();
+        let n_bytes = n_reg.div_ceil(8);
+        let prep = Arc::clone(&self.inner);
+        let packed = maybe_detach(py, n_bytes.max(1) * n_cells, move || {
+            prep.mask_unstructured_3d_bitpacked(lon_slice, lat_slice, opts)
+        })
+        .map_err(core_err_to_py)?;
+        PyArray1::from_vec(py, packed).reshape([n_bytes, n_cells])
+    }
+
+    #[pyo3(signature = (lon, lat, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true))]
+    #[allow(clippy::too_many_arguments)]
+    fn mask_unstructured_3d_bitpacked_active<'py>(
+        &self,
+        py: Python<'py>,
+        lon: PyReadonlyArray1<'py, f64>,
+        lat: PyReadonlyArray1<'py, f64>,
+        area_mode: &str,
+        edge_rule: &str,
+        wrap_lon: bool,
+        use_overlap_resolution: bool,
+        parallel: bool,
+    ) -> PyResult<(Vec<usize>, Bound<'py, PyArray2<u8>>)> {
+        let n_cells = lon.len();
+        if n_cells != lat.len() {
+            return Err(PyValueError::new_err(
+                "unstructured lon and lat lengths differ",
+            ));
+        }
+        let opts = build_mask_options(
+            area_mode,
+            edge_rule,
+            wrap_lon,
+            use_overlap_resolution,
+            parallel,
+        )?;
+        let lon_owned;
+        let lon_slice = if let Ok(s) = lon.as_slice() {
+            s
+        } else {
+            lon_owned = lon.as_array().to_vec();
+            lon_owned.as_slice()
+        };
+        let lat_owned;
+        let lat_slice = if let Ok(s) = lat.as_slice() {
+            s
+        } else {
+            lat_owned = lat.as_array().to_vec();
+            lat_owned.as_slice()
+        };
+        let prep = Arc::clone(&self.inner);
+        let (active, packed) = maybe_detach(py, self.inner.len().max(1) * n_cells, move || {
+            prep.mask_unstructured_3d_bitpacked_active(lon_slice, lat_slice, opts)
+        })
+        .map_err(core_err_to_py)?;
+        let n_bytes = active.len().div_ceil(8);
+        let arr = PyArray1::from_vec(py, packed).reshape([n_bytes, n_cells])?;
+        Ok((active, arr))
+    }
+
+    #[pyo3(signature = (nside, nest=true, cell_ids=None, edge_rule="regionmask", use_overlap_resolution=true, parallel=true))]
+    #[allow(clippy::too_many_arguments)]
+    fn mask_healpix_3d_bitpacked<'py>(
+        &self,
+        py: Python<'py>,
+        nside: u64,
+        nest: bool,
+        cell_ids: Option<&Bound<'py, PyAny>>,
+        edge_rule: &str,
+        use_overlap_resolution: bool,
+        parallel: bool,
+    ) -> PyResult<Bound<'py, PyArray2<u8>>> {
+        let opts = build_mask_options("planar", edge_rule, true, use_overlap_resolution, parallel)?;
+        let ids_vec = extract_healpix_cell_ids(cell_ids)?;
+        let n_cells = healpix_n_cells(nside, ids_vec.as_deref())?;
+        let n_reg = self.inner.len();
+        let n_bytes = n_reg.div_ceil(8);
+        let prep = Arc::clone(&self.inner);
+        let packed = maybe_detach(py, n_bytes.max(1) * n_cells, move || {
+            prep.mask_healpix_3d_bitpacked(nside, nest, ids_vec.as_deref(), opts)
+        })
+        .map_err(core_err_to_py)?;
+        PyArray1::from_vec(py, packed).reshape([n_bytes, n_cells])
+    }
+
+    #[pyo3(signature = (nside, nest=true, cell_ids=None, edge_rule="regionmask", use_overlap_resolution=true, parallel=true))]
+    #[allow(clippy::too_many_arguments)]
+    fn mask_healpix_3d_bitpacked_active<'py>(
+        &self,
+        py: Python<'py>,
+        nside: u64,
+        nest: bool,
+        cell_ids: Option<&Bound<'py, PyAny>>,
+        edge_rule: &str,
+        use_overlap_resolution: bool,
+        parallel: bool,
+    ) -> PyResult<(Vec<usize>, Bound<'py, PyArray2<u8>>)> {
+        let opts = build_mask_options("planar", edge_rule, true, use_overlap_resolution, parallel)?;
+        let ids_vec = extract_healpix_cell_ids(cell_ids)?;
+        let n_cells = healpix_n_cells(nside, ids_vec.as_deref())?;
+        let prep = Arc::clone(&self.inner);
+        let (active, packed) = maybe_detach(py, self.inner.len().max(1) * n_cells, move || {
+            prep.mask_healpix_3d_bitpacked_active(nside, nest, ids_vec.as_deref(), opts)
+        })
+        .map_err(core_err_to_py)?;
+        let n_bytes = active.len().div_ceil(8);
+        let arr = PyArray1::from_vec(py, packed).reshape([n_bytes, n_cells])?;
+        Ok((active, arr))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4927,6 +5320,158 @@ fn _validate_coord_pair_stub(
     Ok((lon.len(), lat.len()))
 }
 
+fn extract_u8_packed_array<'py>(
+    packed: &Bound<'py, PyAny>,
+) -> PyResult<(Vec<usize>, usize, Vec<u8>)> {
+    let arr = packed.extract::<PyReadonlyArrayDyn<'py, u8>>()?;
+    let shape = arr.shape();
+    if shape.is_empty() {
+        return Err(PyValueError::new_err(
+            "bitpacked array must have at least 2 dimensions (bit_plane, *spatial)",
+        ));
+    }
+    let spatial_shape = shape[1..].to_vec();
+    let plane: usize = spatial_shape.iter().product();
+    let bytes = if let Some(s) = c_contiguous_slice(&arr) {
+        s.to_vec()
+    } else {
+        arr.as_array().iter().copied().collect()
+    };
+    Ok((spatial_shape, plane, bytes))
+}
+
+#[pyfunction]
+fn pack_bitmask_3d<'py>(
+    py: Python<'py>,
+    mask: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyArrayDyn<u8>>> {
+    let (shape, raw_u8): (Vec<usize>, Vec<u8>) =
+        if let Ok(arr) = mask.extract::<PyReadonlyArrayDyn<'py, bool>>() {
+            let s = arr.shape().to_vec();
+            let v: Vec<u8> = if let Some(sl) = c_contiguous_slice(&arr) {
+                sl.iter().map(|&b| u8::from(b)).collect()
+            } else {
+                arr.as_array().iter().map(|&b| u8::from(b)).collect()
+            };
+            (s, v)
+        } else if let Ok(arr) = mask.extract::<PyReadonlyArrayDyn<'py, u8>>() {
+            let s = arr.shape().to_vec();
+            let v: Vec<u8> = if let Some(sl) = c_contiguous_slice(&arr) {
+                sl.to_vec()
+            } else {
+                arr.as_array().iter().copied().collect()
+            };
+            (s, v)
+        } else {
+            return Err(PyValueError::new_err(
+                "mask must be a boolean or uint8 NumPy array",
+            ));
+        };
+    if shape.is_empty() {
+        return Err(PyValueError::new_err(
+            "mask must have shape (n_regions, *spatial_shape)",
+        ));
+    }
+    let n_regions = shape[0];
+    let spatial_shape = &shape[1..];
+    let plane: usize = spatial_shape.iter().product();
+    let packed = maybe_detach(py, raw_u8.len(), move || {
+        pack_bool_3d(&raw_u8, n_regions, plane)
+    })
+    .map_err(core_err_to_py)?;
+    let mut out_shape = Vec::with_capacity(1 + spatial_shape.len());
+    out_shape.push(n_regions.div_ceil(8));
+    out_shape.extend_from_slice(spatial_shape);
+    PyArray1::from_vec(py, packed).reshape(IxDyn(&out_shape))
+}
+
+#[pyfunction]
+fn unpack_bitmask_3d<'py>(
+    py: Python<'py>,
+    packed: &Bound<'py, PyAny>,
+    n_regions: usize,
+) -> PyResult<Bound<'py, PyArrayDyn<bool>>> {
+    let (spatial_shape, plane, bytes) = extract_u8_packed_array(packed)?;
+    let raw = maybe_detach(py, n_regions.max(1) * plane, move || {
+        unpack_bitpacked_3d(&bytes, n_regions, plane)
+    })
+    .map_err(core_err_to_py)?;
+    let bools: Vec<bool> = raw.into_iter().map(|v| v != 0).collect();
+    let mut out_shape = Vec::with_capacity(1 + spatial_shape.len());
+    out_shape.push(n_regions);
+    out_shape.extend_from_slice(&spatial_shape);
+    PyArray1::from_vec(py, bools).reshape(IxDyn(&out_shape))
+}
+
+#[pyfunction]
+fn unpack_bitmask_region<'py>(
+    py: Python<'py>,
+    packed: &Bound<'py, PyAny>,
+    n_regions: usize,
+    pos: usize,
+) -> PyResult<Bound<'py, PyArrayDyn<bool>>> {
+    let (spatial_shape, plane, bytes) = extract_u8_packed_array(packed)?;
+    let raw = maybe_detach(py, plane, move || {
+        unpack_bitpacked_region(&bytes, n_regions, plane, pos)
+    })
+    .map_err(core_err_to_py)?;
+    let bools: Vec<bool> = raw.into_iter().map(|v| v != 0).collect();
+    PyArray1::from_vec(py, bools).reshape(IxDyn(&spatial_shape))
+}
+
+#[pyfunction]
+fn bitmask_to_u64<'py>(
+    py: Python<'py>,
+    packed: &Bound<'py, PyAny>,
+    n_regions: usize,
+) -> PyResult<Bound<'py, PyArrayDyn<u64>>> {
+    let (spatial_shape, plane, bytes) = extract_u8_packed_array(packed)?;
+    let out = maybe_detach(py, plane, move || bitpacked_to_u64(&bytes, n_regions, plane))
+        .map_err(core_err_to_py)?;
+    PyArray1::from_vec(py, out).reshape(IxDyn(&spatial_shape))
+}
+
+#[pyfunction]
+fn bitmask_count<'py>(
+    py: Python<'py>,
+    packed: &Bound<'py, PyAny>,
+    n_regions: usize,
+) -> PyResult<Bound<'py, PyArrayDyn<u16>>> {
+    let (spatial_shape, plane, bytes) = extract_u8_packed_array(packed)?;
+    let out = maybe_detach(py, plane, move || bitpacked_count(&bytes, n_regions, plane))
+        .map_err(core_err_to_py)?;
+    PyArray1::from_vec(py, out).reshape(IxDyn(&spatial_shape))
+}
+
+#[pyfunction]
+fn bitmask_any<'py>(
+    py: Python<'py>,
+    packed: &Bound<'py, PyAny>,
+    n_regions: usize,
+) -> PyResult<Bound<'py, PyArrayDyn<bool>>> {
+    let (spatial_shape, plane, bytes) = extract_u8_packed_array(packed)?;
+    let raw = maybe_detach(py, plane, move || bitpacked_any(&bytes, n_regions, plane))
+        .map_err(core_err_to_py)?;
+    let bools: Vec<bool> = raw.into_iter().map(|v| v != 0).collect();
+    PyArray1::from_vec(py, bools).reshape(IxDyn(&spatial_shape))
+}
+
+#[pyfunction]
+#[pyo3(signature = (packed, region_numbers, fill_value=-1))]
+fn bitmask_to_2d_i32<'py>(
+    py: Python<'py>,
+    packed: &Bound<'py, PyAny>,
+    region_numbers: Vec<i32>,
+    fill_value: i32,
+) -> PyResult<Bound<'py, PyArrayDyn<i32>>> {
+    let (spatial_shape, plane, bytes) = extract_u8_packed_array(packed)?;
+    let out = maybe_detach(py, plane, move || {
+        bitpacked_to_2d_i32(&bytes, &region_numbers, plane, fill_value)
+    })
+    .map_err(core_err_to_py)?;
+    PyArray1::from_vec(py, out).reshape(IxDyn(&spatial_shape))
+}
+
 #[pymodule]
 fn _regionmaskx_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
@@ -4945,6 +5490,13 @@ fn _regionmaskx_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(gcj02_to_wgs84, m)?)?;
     m.add_function(wrap_pyfunction!(wgs84_to_gcj02, m)?)?;
     m.add_function(wrap_pyfunction!(healpix_centers, m)?)?;
+    m.add_function(wrap_pyfunction!(pack_bitmask_3d, m)?)?;
+    m.add_function(wrap_pyfunction!(unpack_bitmask_3d, m)?)?;
+    m.add_function(wrap_pyfunction!(unpack_bitmask_region, m)?)?;
+    m.add_function(wrap_pyfunction!(bitmask_to_u64, m)?)?;
+    m.add_function(wrap_pyfunction!(bitmask_count, m)?)?;
+    m.add_function(wrap_pyfunction!(bitmask_any, m)?)?;
+    m.add_function(wrap_pyfunction!(bitmask_to_2d_i32, m)?)?;
     m.add_function(wrap_pyfunction!(_validate_coord_pair_stub, m)?)?;
     Ok(())
 }
