@@ -58,4 +58,4 @@ incremental = false
 strip = "symbols"
 
 [profile.dist.package.regionmaskx-core]
-opt-level = 3
+opt-level = "s"

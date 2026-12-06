@@ -20,7 +20,6 @@ from regionmaskx import (
     clip_by_region,
     fill_coastal_halo,
     healpix_centers,
-    register_xarray_accessor,
 )
 from regionmaskx import _regionmaskx_rs as _rs
 
@@ -308,6 +307,7 @@ def test_optin_xarray_accessor_and_lazy_import_issue_38() -> None:
 
     # Opt-in import registers `.rmx` cleanly without warnings even across reload/re-register
     import regionmaskx.xarray as rmx_xr
+    from regionmaskx import register_xarray_accessor
 
     with warnings.catch_warnings(record=True) as rec:
         warnings.simplefilter("always")
