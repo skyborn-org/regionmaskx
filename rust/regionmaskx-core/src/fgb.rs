@@ -747,7 +747,9 @@ fn bboxes_intersect(a: [f64; 4], b: [f64; 4]) -> bool {
 
 fn validate_bbox(bbox: [f64; 4]) -> Result<(), CoreError> {
     if !bbox.iter().all(|v| v.is_finite()) {
-        return Err(geom_err("FlatGeobuf query bbox must contain finite numbers"));
+        return Err(geom_err(
+            "FlatGeobuf query bbox must contain finite numbers",
+        ));
     }
     Ok(())
 }
@@ -871,7 +873,9 @@ pub fn read_fgb_bytes(bytes: &[u8], bbox: Option<[f64; 4]>) -> Result<FgbDataset
         validate_bbox(q)?;
     }
     if bytes.len() < 8 {
-        return Err(geom_err("FlatGeobuf input shorter than 8-byte magic header"));
+        return Err(geom_err(
+            "FlatGeobuf input shorter than 8-byte magic header",
+        ));
     }
     if bytes[..8] != FGB_MAGIC_V3 {
         return Err(geom_err(
@@ -1501,14 +1505,14 @@ fn hilbert_bbox(bbox: [f64; 4], extent: [f64; 4]) -> u32 {
     let cx = 0.5 * (bbox[0] + bbox[2]);
     let cy = 0.5 * (bbox[1] + bbox[3]);
     let hx = if w > 0.0 {
-        ((f64::from(HILBERT_MAX) * (cx - extent[0]) / w).floor())
-            .clamp(0.0, f64::from(HILBERT_MAX)) as u32
+        ((f64::from(HILBERT_MAX) * (cx - extent[0]) / w).floor()).clamp(0.0, f64::from(HILBERT_MAX))
+            as u32
     } else {
         0
     };
     let hy = if h > 0.0 {
-        ((f64::from(HILBERT_MAX) * (cy - extent[1]) / h).floor())
-            .clamp(0.0, f64::from(HILBERT_MAX)) as u32
+        ((f64::from(HILBERT_MAX) * (cy - extent[1]) / h).floor()).clamp(0.0, f64::from(HILBERT_MAX))
+            as u32
     } else {
         0
     };
@@ -1597,9 +1601,8 @@ pub fn write_fgb_polygons(
     for (_, props) in features {
         for (k, _) in props {
             if !col_index.contains_key(k) {
-                let idx = u16::try_from(col_names.len()).map_err(|_| {
-                    geom_err("FlatGeobuf writer exceeded maximum 65535 columns")
-                })?;
+                let idx = u16::try_from(col_names.len())
+                    .map_err(|_| geom_err("FlatGeobuf writer exceeded maximum 65535 columns"))?;
                 col_index.insert(k.clone(), idx);
                 col_names.push(k.clone());
             }

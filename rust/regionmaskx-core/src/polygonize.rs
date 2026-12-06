@@ -211,11 +211,7 @@ pub fn polygonize_2d_mask_to_arena(
                         let mut edge_dirs: Vec<u8> = Vec::new();
                         let m = stack_v.len() - idx;
                         for k in 0..m {
-                            let d = if k + 1 < m {
-                                stack_dir[idx + k]
-                            } else {
-                                ndir
-                            };
+                            let d = if k + 1 < m { stack_dir[idx + k] } else { ndir };
                             let v0 = stack_v[idx + k];
                             let v1 = if k + 1 < m { stack_v[idx + k + 1] } else { nxt };
                             if edge_dirs.last() == Some(&d) {
@@ -354,10 +350,7 @@ fn ring_test_point(ring: &[(f64, f64)]) -> Option<(f64, f64)> {
     if ring.len() < 2 {
         return None;
     }
-    Some((
-        0.5 * (ring[0].0 + ring[1].0),
-        0.5 * (ring[0].1 + ring[1].1),
-    ))
+    Some((0.5 * (ring[0].0 + ring[1].0), 0.5 * (ring[0].1 + ring[1].1)))
 }
 
 #[inline]

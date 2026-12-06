@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-from shapely.geometry import Polygon
 
 import regionmaskx as rmx
 
 
-def _box(x0: float, y0: float, x1: float, y1: float) -> Polygon:
+def _box(x0: float, y0: float, x1: float, y1: float) -> object:
+    from shapely.geometry import Polygon
+
     return Polygon([(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)])
+
+
+def _box_ring(x0: float, y0: float, x1: float, y1: float) -> np.ndarray:
+    return np.array([(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)], dtype=np.float64)
 
 
 def _synthetic_tripolar_grid(n_lat: int = 24, n_lon: int = 36) -> tuple[np.ndarray, np.ndarray]:
@@ -47,7 +52,7 @@ def test_synthetic_tripolar_curvilinear_suite() -> None:
     lon2d, lat2d = _synthetic_tripolar_grid(24, 36)
 
     # Synthetic Arctic cap + subpolar band + antimeridian ocean box
-    arctic_poly = Polygon(
+    arctic_poly = np.array(
         [
             (-180.0, 70.0),
             (-90.0, 70.0),
@@ -59,11 +64,12 @@ def test_synthetic_tripolar_curvilinear_suite() -> None:
             (180.0, 90.0),
             (-180.0, 90.0),
             (-180.0, 70.0),
-        ]
+        ],
+        dtype=np.float64,
     )
     # Use open polar loop too via explicit coords
-    pacific_poly = _box(165.0, -15.0, 195.0, 30.0)
-    atlantic_poly = _box(-50.0, 0.0, -10.0, 45.0)
+    pacific_poly = _box_ring(165.0, -15.0, 195.0, 30.0)
+    atlantic_poly = _box_ring(-50.0, 0.0, -10.0, 45.0)
     reg = rmx.Regions(
         [arctic_poly, pacific_poly, atlantic_poly],
         numbers=[0, 1, 2],

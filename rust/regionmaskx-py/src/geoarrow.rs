@@ -230,12 +230,16 @@ fn cstr_opt<'a>(ptr: *const c_char) -> Option<&'a str> {
 }
 
 fn schema_format(schema: &ArrowSchema) -> Result<&str, String> {
-    cstr_opt(schema.format).ok_or_else(|| "ArrowSchema has null or invalid UTF-8 format".to_string())
+    cstr_opt(schema.format)
+        .ok_or_else(|| "ArrowSchema has null or invalid UTF-8 format".to_string())
 }
 
 fn schema_children(schema: &ArrowSchema) -> Result<Vec<&ArrowSchema>, String> {
     if schema.n_children < 0 {
-        return Err(format!("negative ArrowSchema n_children: {}", schema.n_children));
+        return Err(format!(
+            "negative ArrowSchema n_children: {}",
+            schema.n_children
+        ));
     }
     let n = schema.n_children as usize;
     if n == 0 {
@@ -285,7 +289,9 @@ fn parse_schema_metadata(schema: &ArrowSchema) -> Result<HashMap<String, String>
 
     let num_pairs = read_i32(&mut ptr);
     if !(0..=65_536).contains(&num_pairs) {
-        return Err(format!("invalid ArrowSchema metadata pair count: {num_pairs}"));
+        return Err(format!(
+            "invalid ArrowSchema metadata pair count: {num_pairs}"
+        ));
     }
 
     for _ in 0..num_pairs {
@@ -367,7 +373,10 @@ fn validate_array_header(array: &ArrowArray) -> Result<(usize, usize), String> {
 
 fn array_children(array: &ArrowArray) -> Result<Vec<&ArrowArray>, String> {
     if array.n_children < 0 {
-        return Err(format!("negative ArrowArray n_children: {}", array.n_children));
+        return Err(format!(
+            "negative ArrowArray n_children: {}",
+            array.n_children
+        ));
     }
     let n = array.n_children as usize;
     if n == 0 {
@@ -532,7 +541,9 @@ fn read_binary_item<'a>(
                 Ok(unsafe { std::slice::from_raw_parts(var_ptr.add(byte_off as usize), item_len) })
             }
         }
-        other => Err(format!("expected Arrow binary format ('z'/'Z'/'vz'), got '{other}'")),
+        other => Err(format!(
+            "expected Arrow binary format ('z'/'Z'/'vz'), got '{other}'"
+        )),
     }
 }
 
@@ -564,13 +575,15 @@ fn read_list_range(
             if start < 0 || end < start {
                 return Err(format!("invalid Arrow +L list offsets [{start}, {end})"));
             }
-            let s = usize::try_from(start)
-                .map_err(|_| "Arrow +L offset exceeds usize".to_string())?;
-            let e = usize::try_from(end)
-                .map_err(|_| "Arrow +L offset exceeds usize".to_string())?;
+            let s =
+                usize::try_from(start).map_err(|_| "Arrow +L offset exceeds usize".to_string())?;
+            let e =
+                usize::try_from(end).map_err(|_| "Arrow +L offset exceeds usize".to_string())?;
             Ok((s, e))
         }
-        other => Err(format!("expected Arrow list format '+l' or '+L', got '{other}'")),
+        other => Err(format!(
+            "expected Arrow list format '+l' or '+L', got '{other}'"
+        )),
     }
 }
 
@@ -588,7 +601,9 @@ fn read_float_at(array: &ArrowArray, format: &str, logical_idx: usize) -> Result
         }
         "f" => {
             // SAFETY: `"f"` buffer stores `f32` elements covering `offset + length`.
-            Ok(f64::from(unsafe { read_unaligned_at::<f32>(data_ptr, phys) }))
+            Ok(f64::from(unsafe {
+                read_unaligned_at::<f32>(data_ptr, phys)
+            }))
         }
         other => Err(format!(
             "expected Arrow float coordinate format ('g' or 'f'), got '{other}'"
@@ -628,7 +643,9 @@ impl<'a> CoordReader<'a> {
         let s_children = schema_children(schema)?;
         let a_children = array_children(array)?;
         if s_children.len() != a_children.len() {
-            return Err("ArrowSchema and ArrowArray child count mismatch on coordinates".to_string());
+            return Err(
+                "ArrowSchema and ArrowArray child count mismatch on coordinates".to_string(),
+            );
         }
 
         if let Some(rest) = fmt.strip_prefix("+w:") {
@@ -658,7 +675,9 @@ impl<'a> CoordReader<'a> {
             })
         } else if fmt == "+s" {
             if s_children.len() < 2 {
-                return Err("GeoArrow struct coordinate array must have at least 2 children".to_string());
+                return Err(
+                    "GeoArrow struct coordinate array must have at least 2 children".to_string(),
+                );
             }
             let mut x_idx = 0usize;
             let mut y_idx = 1usize;
@@ -693,7 +712,11 @@ impl<'a> CoordReader<'a> {
         }
     }
 
-    fn read_ring(&self, vert_start: usize, vert_end: usize) -> Result<(Vec<f64>, Vec<f64>), String> {
+    fn read_ring(
+        &self,
+        vert_start: usize,
+        vert_end: usize,
+    ) -> Result<(Vec<f64>, Vec<f64>), String> {
         let count = vert_end.saturating_sub(vert_start);
         let mut lons = Vec::with_capacity(count);
         let mut lats = Vec::with_capacity(count);
@@ -1116,16 +1139,16 @@ fn resolve_batch_columns<'a>(
         for (i, ch) in s_children.iter().enumerate() {
             if cstr_opt(ch.name) == Some(target_name) {
                 let kind = detect_geom_column_kind(ch)?.ok_or_else(|| {
-                    format!(
-                        "column '{target_name}' does not have a supported GeoArrow/WKB format"
-                    )
+                    format!("column '{target_name}' does not have a supported GeoArrow/WKB format")
                 })?;
                 geom_idx = Some((i, kind));
                 break;
             }
         }
         if geom_idx.is_none() {
-            return Err(format!("geometry column '{target_name}' not found in Arrow table"));
+            return Err(format!(
+                "geometry column '{target_name}' not found in Arrow table"
+            ));
         }
     } else {
         // Priority 1: explicit GeoArrow/OGC extension metadata
@@ -1142,8 +1165,7 @@ fn resolve_batch_columns<'a>(
         }
         // Priority 2: conventional geometry column names
         if geom_idx.is_none() {
-            const GEOM_NAMES: [&str; 5] =
-                ["geometry", "geom", "wkb_geometry", "shape", "the_geom"];
+            const GEOM_NAMES: [&str; 5] = ["geometry", "geom", "wkb_geometry", "shape", "the_geom"];
             for (i, ch) in s_children.iter().enumerate() {
                 if let Some(name) = cstr_opt(ch.name) {
                     if GEOM_NAMES.iter().any(|g| name.eq_ignore_ascii_case(g)) {
@@ -1253,7 +1275,11 @@ fn ingest_arrow_batch(
         }
     }
 
-    let decoder = GeomDecoder::build(resolved.geom_schema, resolved.geom_array, resolved.geom_kind)?;
+    let decoder = GeomDecoder::build(
+        resolved.geom_schema,
+        resolved.geom_array,
+        resolved.geom_kind,
+    )?;
     let geom_len = decoder.len()?;
     let n_rows = resolved.n_rows;
     if resolved.row_offset_in_children + n_rows > geom_len {
@@ -1320,7 +1346,9 @@ fn ingest_arrow_batch(
             Some(c) => pick_row_str(&row_vals, &[c]),
             None => pick_row_str(
                 &row_vals,
-                &["abbrev", "ABBREV", "abbr", "ABBR", "ISO_A3", "iso_a3", "ADM0_A3"],
+                &[
+                    "abbrev", "ABBREV", "abbr", "ABBR", "ISO_A3", "iso_a3", "ADM0_A3",
+                ],
             ),
         }
         .unwrap_or_else(|| format!("r{number}"));
@@ -1330,15 +1358,7 @@ fn ingest_arrow_batch(
             None => pick_row_str(&row_vals, &["iso_a3", "ISO_A3", "ADM0_A3", "ISO3"]),
         };
 
-        push_region_parts(
-            arena,
-            number,
-            name,
-            abbrev,
-            iso_a3,
-            parts,
-            convert_gcj02,
-        )?;
+        push_region_parts(arena, number, name, abbrev, iso_a3, parts, convert_gcj02)?;
 
         for (col_name, val) in owned_vals {
             if let Some(vec) = metadata.get_mut(&col_name) {

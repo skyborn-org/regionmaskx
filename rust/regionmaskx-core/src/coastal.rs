@@ -145,29 +145,14 @@ fn fill_halo_slice<T: HaloFloat>(
                 .enumerate()
                 .for_each(|(r, out_row)| {
                     for (c, slot) in out_row.iter_mut().enumerate() {
-                        *slot = fill_halo_cell(
-                            read_buf,
-                            n_lat,
-                            n_lon,
-                            r,
-                            c,
-                            wrap_lon,
-                            include_diag,
-                        );
+                        *slot =
+                            fill_halo_cell(read_buf, n_lat, n_lon, r, c, wrap_lon, include_diag);
                     }
                 });
         } else {
             for (r, out_row) in write_buf.chunks_exact_mut(n_lon).enumerate() {
                 for (c, slot) in out_row.iter_mut().enumerate() {
-                    *slot = fill_halo_cell(
-                        read_buf,
-                        n_lat,
-                        n_lon,
-                        r,
-                        c,
-                        wrap_lon,
-                        include_diag,
-                    );
+                    *slot = fill_halo_cell(read_buf, n_lat, n_lon, r, c, wrap_lon, include_diag);
                 }
             }
         }
@@ -231,10 +216,7 @@ fn fill_coastal_halo_impl<T: HaloFloat>(
             });
     } else {
         let par_rows = use_par && plane >= PAR_HALO_CELL_THRESHOLD;
-        for (dst_slice, src_slice) in out
-            .chunks_exact_mut(plane)
-            .zip(data.chunks_exact(plane))
-        {
+        for (dst_slice, src_slice) in out.chunks_exact_mut(plane).zip(data.chunks_exact(plane)) {
             fill_halo_slice(
                 src_slice,
                 dst_slice,

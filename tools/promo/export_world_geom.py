@@ -6,6 +6,8 @@ Reads real Natural Earth shapefiles (`ne_110m_land.shp` and
 `tools/promo/world_geom.js` for deterministic Canvas2D rendering.
 """
 
+# ruff: noqa: E402
+
 from __future__ import annotations
 
 import argparse

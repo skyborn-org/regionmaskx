@@ -8,8 +8,8 @@ use rayon::prelude::*;
 
 use crate::fractional::{
     active_curvilinear_min_frac_regions, active_rectilinear_min_frac_regions,
-    mask_curvilinear_3d_bool_min_frac_subset_into,
-    mask_rectilinear_3d_bool_min_frac_subset_into, validate_min_frac,
+    mask_curvilinear_3d_bool_min_frac_subset_into, mask_rectilinear_3d_bool_min_frac_subset_into,
+    validate_min_frac,
 };
 use crate::healpix::{
     active_healpix_bool_regions, mask_healpix_3d_bool_subset_into, validate_cell_ids,
@@ -190,7 +190,11 @@ pub fn bitpacked_to_u64(
     let mask_tail = last_byte_mask(n_regions);
     for byte_idx in 0..n_bytes {
         let shift = (byte_idx * 8) as u32;
-        let byte_mask = if byte_idx + 1 == n_bytes { mask_tail } else { 0xFF };
+        let byte_mask = if byte_idx + 1 == n_bytes {
+            mask_tail
+        } else {
+            0xFF
+        };
         let src = &packed[byte_idx * plane..(byte_idx + 1) * plane];
         for (d, &b) in out.iter_mut().zip(src.iter()) {
             *d |= (u64::from(b & byte_mask)) << shift;
@@ -215,7 +219,11 @@ pub fn bitpacked_count(
     }
     let mask_tail = last_byte_mask(n_regions);
     for byte_idx in 0..n_bytes {
-        let byte_mask = if byte_idx + 1 == n_bytes { mask_tail } else { 0xFF };
+        let byte_mask = if byte_idx + 1 == n_bytes {
+            mask_tail
+        } else {
+            0xFF
+        };
         let src = &packed[byte_idx * plane..(byte_idx + 1) * plane];
         for (d, &b) in out.iter_mut().zip(src.iter()) {
             *d += (b & byte_mask).count_ones() as u16;
@@ -236,7 +244,11 @@ pub fn bitpacked_any(packed: &[u8], n_regions: usize, plane: usize) -> Result<Ve
     }
     let mask_tail = last_byte_mask(n_regions);
     for byte_idx in 0..n_bytes {
-        let byte_mask = if byte_idx + 1 == n_bytes { mask_tail } else { 0xFF };
+        let byte_mask = if byte_idx + 1 == n_bytes {
+            mask_tail
+        } else {
+            0xFF
+        };
         let src = &packed[byte_idx * plane..(byte_idx + 1) * plane];
         for (d, &b) in acc.iter_mut().zip(src.iter()) {
             *d |= b & byte_mask;
@@ -268,7 +280,11 @@ pub fn bitpacked_to_2d_i32(
 
     for (cell_idx, dst) in out.iter_mut().enumerate() {
         for byte_idx in 0..n_bytes {
-            let mask = if byte_idx + 1 == n_bytes { mask_tail } else { 0xFF };
+            let mask = if byte_idx + 1 == n_bytes {
+                mask_tail
+            } else {
+                0xFF
+            };
             let byte = packed[byte_idx * plane + cell_idx] & mask;
             if byte != 0 {
                 let pos = byte_idx * 8 + (byte.trailing_zeros() as usize);
@@ -380,7 +396,14 @@ pub fn mask_rectilinear_3d_bitpacked_active(
             mask_rectilinear_3d_bool_min_frac_subset_into(regions, lon, lat, mf, opts, sub, buf)
         })?;
     } else {
-        mask_rectilinear_3d_bitpacked_subset_into(regions, lon, lat, opts, Some(&active), &mut out)?;
+        mask_rectilinear_3d_bitpacked_subset_into(
+            regions,
+            lon,
+            lat,
+            opts,
+            Some(&active),
+            &mut out,
+        )?;
     }
     Ok((active, out))
 }
@@ -415,7 +438,9 @@ pub fn mask_curvilinear_3d_bitpacked(
             CoreError::InvalidGrid("min_frac curvilinear requires corner bounds".to_string())
         })?;
         fill_bitpacked_via_batches(&all_idx, plane, &mut out, |sub, buf| {
-            mask_curvilinear_3d_bool_min_frac_subset_into(regions, lb, pb, shape, mf, opts, sub, buf)
+            mask_curvilinear_3d_bool_min_frac_subset_into(
+                regions, lb, pb, shape, mf, opts, sub, buf,
+            )
         })?;
     } else {
         fill_bitpacked_via_batches(&all_idx, plane, &mut out, |sub, buf| {
@@ -464,7 +489,9 @@ pub fn mask_curvilinear_3d_bitpacked_active(
             CoreError::InvalidGrid("min_frac curvilinear requires corner bounds".to_string())
         })?;
         fill_bitpacked_via_batches(&active, plane, &mut out, |sub, buf| {
-            mask_curvilinear_3d_bool_min_frac_subset_into(regions, lb, pb, shape, mf, opts, sub, buf)
+            mask_curvilinear_3d_bool_min_frac_subset_into(
+                regions, lb, pb, shape, mf, opts, sub, buf,
+            )
         })?;
     } else {
         fill_bitpacked_via_batches(&active, plane, &mut out, |sub, buf| {
@@ -532,11 +559,7 @@ pub fn mask_unstructured_3d_bitpacked_active(
     Ok((active, out))
 }
 
-fn healpix_n_cells(
-    nside: u64,
-    nest: bool,
-    cell_ids: Option<&[u64]>,
-) -> Result<usize, CoreError> {
+fn healpix_n_cells(nside: u64, nest: bool, cell_ids: Option<&[u64]>) -> Result<usize, CoreError> {
     if nest {
         validate_nside_pow2(nside)?;
     } else {
@@ -548,7 +571,9 @@ fn healpix_n_cells(
             Ok(ids.len())
         }
         None => usize::try_from(12 * nside * nside).map_err(|_| {
-            CoreError::InvalidGrid("full-sky HEALPix pixel count exceeds addressable memory".to_string())
+            CoreError::InvalidGrid(
+                "full-sky HEALPix pixel count exceeds addressable memory".to_string(),
+            )
         }),
     }
 }

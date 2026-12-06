@@ -2622,7 +2622,8 @@ where
             let rec = &arena.regions[region_at(plane_idx)];
             let p_start = rec.part_start as usize;
             let p_end = p_start + rec.part_count as usize;
-            if !(p_start..p_end).any(|p_idx| global_box.intersects_part(&parts[p_idx], opts.wrap_lon))
+            if !(p_start..p_end)
+                .any(|p_idx| global_box.intersects_part(&parts[p_idx], opts.wrap_lon))
             {
                 return None;
             }
@@ -2718,7 +2719,8 @@ where
         && (out_regions >= 8 || (plane >= PAR_WORK_THRESHOLD && out_regions * n_tile_rows >= 2));
 
     if use_par {
-        let total_hitting_strips: usize = strip_range.iter().flatten().map(|&(a, b)| b - a + 1).sum();
+        let total_hitting_strips: usize =
+            strip_range.iter().flatten().map(|&(a, b)| b - a + 1).sum();
         if total_hitting_strips == 0 {
             out.fill(target.zero());
             return Ok(());
@@ -3017,7 +3019,9 @@ where
                 let mut sp = Vec::new();
                 let mut tp = Vec::new();
                 let mut bp = Vec::new();
-                strip_any_hit(p_start, p_end, tr, &mut ba, &mut bb, &mut sp, &mut tp, &mut bp)
+                strip_any_hit(
+                    p_start, p_end, tr, &mut ba, &mut bb, &mut sp, &mut tp, &mut bp,
+                )
             });
             if hit {
                 active.push(reg_idx);
@@ -3309,7 +3313,8 @@ pub fn mask_curvilinear_i32_min_frac_into(
             let cols_in_tile = c1 - c0;
             let n_tile_cells = rows_in_strip * cols_in_tile;
 
-            let mut quads: [Option<PreparedQuad>; TILE_DIM * TILE_DIM] = [None; TILE_DIM * TILE_DIM];
+            let mut quads: [Option<PreparedQuad>; TILE_DIM * TILE_DIM] =
+                [None; TILE_DIM * TILE_DIM];
             let mut valid_count = 0usize;
             for lr in 0..rows_in_strip {
                 let r = r0 + lr;
@@ -3547,14 +3552,7 @@ pub fn mask_curvilinear_3d_bool_min_frac_active(
     })?;
     let mut out = vec![0u8; total];
     mask_curvilinear_3d_bool_min_frac_subset_into(
-        regions,
-        lon_b,
-        lat_b,
-        shape,
-        min_frac,
-        opts,
-        &active,
-        &mut out,
+        regions, lon_b, lat_b, shape, min_frac, opts, &active, &mut out,
     )?;
     Ok((active, out))
 }

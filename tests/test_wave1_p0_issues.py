@@ -10,9 +10,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-import xarray as xr
 
-import regionmaskx as rmx
 from regionmaskx import RegionGroupBy, Regions, defined_regions, register_provider
 
 
@@ -38,6 +36,7 @@ def _rect_grid() -> tuple[np.ndarray, np.ndarray]:
 
 def test_min_valid_frac_thresholding_across_paths() -> None:
     """#21: Enforce valid-weight fraction thresholds across plans, fastpaths, and Dask."""
+    xr = pytest.importorskip("xarray")
     dask = pytest.importorskip("dask")
     pytest.importorskip("dask.array")
     regs = _two_box_regions()
@@ -127,6 +126,7 @@ def test_min_valid_frac_thresholding_across_paths() -> None:
 
 def test_reduce_multi_and_regional_stats_single_pass() -> None:
     """#22: Multi-stat single-pass aggregation matches per-stat calls across backends."""
+    xr = pytest.importorskip("xarray")
     dask = pytest.importorskip("dask")
     pytest.importorskip("dask.array")
     regs = _two_box_regions()
@@ -239,6 +239,7 @@ def test_masked_array_support_and_coordinate_validation() -> None:
 
 def test_region_groupby_api_and_migration_docs() -> None:
     """#32: RegionGroupBy parity + migration guide int16 -1 sentinel documentation."""
+    xr = pytest.importorskip("xarray")
     regs = _two_box_regions()
     lon, lat = _rect_grid()
     arr = np.array(

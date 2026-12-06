@@ -137,8 +137,7 @@ impl CurvilinearTileBox {
                 }
             }
         }
-        let straddles_antimeridian =
-            any_straddle || (any_finite && (max_lon - min_lon) > 180.0);
+        let straddles_antimeridian = any_straddle || (any_finite && (max_lon - min_lon) > 180.0);
         Self {
             bbox: BBox::new(min_lon, min_lat, max_lon, max_lat),
             all_finite,
@@ -733,7 +732,8 @@ fn mask_curvilinear_3d_bool_planes_into(
             let rec = &arena.regions[region_at(plane_idx)];
             let p_start = rec.part_start as usize;
             let p_end = p_start + rec.part_count as usize;
-            if !(p_start..p_end).any(|p_idx| global_box.intersects_part(&parts[p_idx], opts.wrap_lon))
+            if !(p_start..p_end)
+                .any(|p_idx| global_box.intersects_part(&parts[p_idx], opts.wrap_lon))
             {
                 return None;
             }
@@ -823,7 +823,8 @@ fn mask_curvilinear_3d_bool_planes_into(
         && (out_regions >= 8 || (plane >= PAR_CELL_THRESHOLD && out_regions * n_tile_rows >= 2));
 
     if use_par {
-        let total_hitting_strips: usize = strip_range.iter().flatten().map(|&(a, b)| b - a + 1).sum();
+        let total_hitting_strips: usize =
+            strip_range.iter().flatten().map(|&(a, b)| b - a + 1).sum();
         if total_hitting_strips == 0 {
             out.fill(0);
             return Ok(());
@@ -951,7 +952,13 @@ pub(crate) fn precompute_curvilinear_center_tiles(
     }
 
     let global_box = CurvilinearTileBox::merge_slice(&strip_boxes);
-    (tile_boxes, strip_boxes, global_box, n_tile_rows, n_tile_cols)
+    (
+        tile_boxes,
+        strip_boxes,
+        global_box,
+        n_tile_rows,
+        n_tile_cols,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1003,7 +1010,13 @@ fn curvilinear_tile_any_hit(
         for r in r0..r1 {
             let g_row_base = r * n_lon;
             for c in c0..c1 {
-                if point_in_part(spatial, part, lon[g_row_base + c], lat[g_row_base + c], opts) {
+                if point_in_part(
+                    spatial,
+                    part,
+                    lon[g_row_base + c],
+                    lat[g_row_base + c],
+                    opts,
+                ) {
                     return true;
                 }
             }
@@ -1169,7 +1182,12 @@ pub fn active_curvilinear_bool_regions(
         Ok(candidate_regions
             .into_iter()
             .filter(|&reg_idx| {
-                is_region_active(reg_idx, &mut strip_parts, &mut tile_parts, &mut boundary_parts)
+                is_region_active(
+                    reg_idx,
+                    &mut strip_parts,
+                    &mut tile_parts,
+                    &mut boundary_parts,
+                )
             })
             .collect())
     }
@@ -1192,9 +1210,10 @@ pub fn mask_curvilinear_3d_bool_active(
         .0
         .checked_mul(shape.1)
         .ok_or_else(|| CoreError::InvalidGrid("curvilinear grid size overflow".to_string()))?;
-    let total = active.len().checked_mul(plane).ok_or_else(|| {
-        CoreError::InvalidGrid("3D active bool mask size overflow".to_string())
-    })?;
+    let total = active
+        .len()
+        .checked_mul(plane)
+        .ok_or_else(|| CoreError::InvalidGrid("3D active bool mask size overflow".to_string()))?;
     let mut out = vec![0u8; total];
     mask_curvilinear_3d_bool_subset_into(regions, lon, lat, shape, opts, &active, &mut out)?;
     Ok((active, out))

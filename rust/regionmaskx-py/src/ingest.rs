@@ -213,7 +213,11 @@ fn push_region_parts_inner(
                     PoleMode::None
                 };
 
-                let mut push_ring = |mut lons: Vec<f64>, mut lats: Vec<f64>, is_hole: bool, ring_i: usize| -> Result<(), String> {
+                let mut push_ring = |mut lons: Vec<f64>,
+                                     mut lats: Vec<f64>,
+                                     is_hole: bool,
+                                     ring_i: usize|
+                 -> Result<(), String> {
                     ensure_closed_ring(&mut lons, &mut lats);
                     let rbox = compute_bbox(&lons, &lats)
                         .ok_or_else(|| "empty ring after validation".to_string())?;
@@ -225,7 +229,9 @@ fn push_region_parts_inner(
                         part_antimeridian = false;
                         part_pole = PoleMode::None;
                     } else {
-                        if !(single_split && part.explicit_antimeridian.is_some()) && infer_antimeridian(&lons) {
+                        if !(single_split && part.explicit_antimeridian.is_some())
+                            && infer_antimeridian(&lons)
+                        {
                             part_antimeridian = true;
                         }
                         if ring_i == 0 && !(single_split && part.explicit_pole.is_some()) {

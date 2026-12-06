@@ -1770,52 +1770,59 @@ pub fn mask_rectilinear_3d_bitpacked_subset_into(
         let lat_edges = infer_lat_edges(lat)?;
         let lat_asc = n_lat < 2 || lat[1] > lat[0];
 
-        let fill_byte_plane = |byte_idx: usize, byte_plane: &mut [u8], scratch: &mut ScanlineScratch| {
-            let pos_start = byte_idx * 8;
-            let pos_end = (pos_start + 8).min(out_regions);
-            for pos in pos_start..pos_end {
-                let reg_idx = region_at(pos);
-                let bit_mask = 1u8 << (pos & 7);
-                if !region_may_intersect_grid(
-                    regions, reg_idx, lon_min, lon_max, lat_min, lat_max, opts.wrap_lon,
-                ) {
-                    continue;
-                }
-                let rec = &arena.regions[reg_idx];
-                let p_start = rec.part_start as usize;
-                let p_end = p_start + rec.part_count as usize;
-                for p_idx in p_start..p_end {
-                    let part = &spatial.parts()[p_idx];
-                    for (row_idx, row_out) in byte_plane.chunks_exact_mut(n_lon).enumerate() {
-                        let y = lat[row_idx];
-                        scanline_row_part(
-                            spatial,
-                            part,
-                            y,
-                            &lon_axis,
-                            lon_min,
-                            lon_max,
-                            n_lon,
-                            opts,
-                            scratch,
-                            |c| row_out[c] |= bit_mask,
-                        );
-                    }
-                    mark_all_touched_part_edges(
-                        spatial,
-                        part,
-                        &lon_edges,
-                        &lat_edges,
-                        lon_asc,
-                        lat_asc,
+        let fill_byte_plane =
+            |byte_idx: usize, byte_plane: &mut [u8], scratch: &mut ScanlineScratch| {
+                let pos_start = byte_idx * 8;
+                let pos_end = (pos_start + 8).min(out_regions);
+                for pos in pos_start..pos_end {
+                    let reg_idx = region_at(pos);
+                    let bit_mask = 1u8 << (pos & 7);
+                    if !region_may_intersect_grid(
+                        regions,
+                        reg_idx,
                         lon_min,
                         lon_max,
-                        opts,
-                        |r, c| byte_plane[r * n_lon + c] |= bit_mask,
-                    );
+                        lat_min,
+                        lat_max,
+                        opts.wrap_lon,
+                    ) {
+                        continue;
+                    }
+                    let rec = &arena.regions[reg_idx];
+                    let p_start = rec.part_start as usize;
+                    let p_end = p_start + rec.part_count as usize;
+                    for p_idx in p_start..p_end {
+                        let part = &spatial.parts()[p_idx];
+                        for (row_idx, row_out) in byte_plane.chunks_exact_mut(n_lon).enumerate() {
+                            let y = lat[row_idx];
+                            scanline_row_part(
+                                spatial,
+                                part,
+                                y,
+                                &lon_axis,
+                                lon_min,
+                                lon_max,
+                                n_lon,
+                                opts,
+                                scratch,
+                                |c| row_out[c] |= bit_mask,
+                            );
+                        }
+                        mark_all_touched_part_edges(
+                            spatial,
+                            part,
+                            &lon_edges,
+                            &lat_edges,
+                            lon_asc,
+                            lat_asc,
+                            lon_min,
+                            lon_max,
+                            opts,
+                            |r, c| byte_plane[r * n_lon + c] |= bit_mask,
+                        );
+                    }
                 }
-            }
-        };
+            };
 
         if opts.parallel && n_bytes >= 8 && should_parallelize(n_bytes * n_lat, opts) {
             out.par_chunks_exact_mut(plane).enumerate().for_each_init(
@@ -1840,7 +1847,13 @@ pub fn mask_rectilinear_3d_bitpacked_subset_into(
             .filter_map(|pos| {
                 let reg_idx = region_at(pos);
                 if region_may_intersect_grid(
-                    regions, reg_idx, lon_min, lon_max, lat_min, lat_max, opts.wrap_lon,
+                    regions,
+                    reg_idx,
+                    lon_min,
+                    lon_max,
+                    lat_min,
+                    lat_max,
+                    opts.wrap_lon,
                 ) {
                     Some((reg_idx, 1u8 << (pos & 7)))
                 } else {
@@ -1892,7 +1905,13 @@ pub fn mask_rectilinear_3d_bitpacked_subset_into(
                 .filter_map(|pos| {
                     let reg_idx = region_at(pos);
                     if region_may_intersect_grid(
-                        regions, reg_idx, lon_min, lon_max, lat_min, lat_max, opts.wrap_lon,
+                        regions,
+                        reg_idx,
+                        lon_min,
+                        lon_max,
+                        lat_min,
+                        lat_max,
+                        opts.wrap_lon,
                     ) {
                         Some((reg_idx, 1u8 << (pos & 7)))
                     } else {
@@ -1903,9 +1922,10 @@ pub fn mask_rectilinear_3d_bitpacked_subset_into(
             if active_slots.is_empty() {
                 continue;
             }
-            byte_plane.par_chunks_exact_mut(n_lon).enumerate().for_each_init(
-                ScanlineScratch::default,
-                |scratch, (row_idx, row_out)| {
+            byte_plane
+                .par_chunks_exact_mut(n_lon)
+                .enumerate()
+                .for_each_init(ScanlineScratch::default, |scratch, (row_idx, row_out)| {
                     let y = lat[row_idx];
                     for &(reg_idx, bit_mask) in &active_slots {
                         let rec = &arena.regions[reg_idx];
@@ -1930,8 +1950,7 @@ pub fn mask_rectilinear_3d_bitpacked_subset_into(
                             );
                         }
                     }
-                },
-            );
+                });
         }
     } else {
         for (byte_idx, byte_plane) in out.chunks_exact_mut(plane).enumerate() {

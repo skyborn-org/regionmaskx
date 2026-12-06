@@ -156,9 +156,9 @@ fn parse_reduction_kind(s: &str, ddof: u8, q: Option<f64>) -> PyResult<Reduction
                 })?;
                 ReductionKind::Quantile { q: qv }
             } else if let Some(rest) = low.strip_prefix('q') {
-                let raw: f64 = rest.parse().map_err(|_| {
-                    PyValueError::new_err(format!("invalid reduction kind '{s}'"))
-                })?;
+                let raw: f64 = rest
+                    .parse()
+                    .map_err(|_| PyValueError::new_err(format!("invalid reduction kind '{s}'")))?;
                 let qv = if raw > 1.0 && raw <= 100.0 {
                     raw / 100.0
                 } else {
@@ -166,9 +166,9 @@ fn parse_reduction_kind(s: &str, ddof: u8, q: Option<f64>) -> PyResult<Reduction
                 };
                 ReductionKind::Quantile { q: qv }
             } else if let Some(rest) = low.strip_prefix('p') {
-                let raw: f64 = rest.parse().map_err(|_| {
-                    PyValueError::new_err(format!("invalid reduction kind '{s}'"))
-                })?;
+                let raw: f64 = rest
+                    .parse()
+                    .map_err(|_| PyValueError::new_err(format!("invalid reduction kind '{s}'")))?;
                 ReductionKind::Quantile { q: raw / 100.0 }
             } else {
                 return Err(PyValueError::new_err(format!(
@@ -631,23 +631,24 @@ fn extract_optional_bounds_1d(
     if val.is_none() {
         return Ok(None);
     }
-    let (shape, vec): (Vec<usize>, Vec<f64>) = if let Ok(arr) = val.extract::<PyReadonlyArrayDyn<'_, f64>>() {
-        let s = arr.shape().to_vec();
-        let v = if let Some(sl) = c_contiguous_slice(&arr) {
-            sl.to_vec()
+    let (shape, vec): (Vec<usize>, Vec<f64>) =
+        if let Ok(arr) = val.extract::<PyReadonlyArrayDyn<'_, f64>>() {
+            let s = arr.shape().to_vec();
+            let v = if let Some(sl) = c_contiguous_slice(&arr) {
+                sl.to_vec()
+            } else {
+                arr.as_array().iter().copied().collect()
+            };
+            (s, v)
+        } else if let Ok(arr) = val.extract::<PyReadonlyArrayDyn<'_, f32>>() {
+            let s = arr.shape().to_vec();
+            let v = arr.as_array().iter().map(|&x| x as f64).collect();
+            (s, v)
         } else {
-            arr.as_array().iter().copied().collect()
+            return Err(PyValueError::new_err(format!(
+                "{name} must be a float32 or float64 NumPy array"
+            )));
         };
-        (s, v)
-    } else if let Ok(arr) = val.extract::<PyReadonlyArrayDyn<'_, f32>>() {
-        let s = arr.shape().to_vec();
-        let v = arr.as_array().iter().map(|&x| x as f64).collect();
-        (s, v)
-    } else {
-        return Err(PyValueError::new_err(format!(
-            "{name} must be a float32 or float64 NumPy array"
-        )));
-    };
 
     let valid_shape = if n_cells == 0 {
         shape == [0] || shape == [1] || shape == [0, 2]
@@ -743,10 +744,16 @@ fn extract_categorical_i64(
     }
     if let Ok(arr) = data.extract::<PyReadonlyArrayDyn<'_, bool>>() {
         let (lead_s, lead_l) = validate_categorical_shape(arr.shape(), grid_shape)?;
-        let vals = arr.as_array().iter().map(|&v| i64::from(u8::from(v))).collect();
+        let vals = arr
+            .as_array()
+            .iter()
+            .map(|&v| i64::from(u8::from(v)))
+            .collect();
         return Ok((lead_s, lead_l, vals, nodata));
     }
-    let convert_float = |shape: &[usize], iter: Box<dyn Iterator<Item = f64> + '_>| -> PyResult<CategoricalI64Payload> {
+    let convert_float = |shape: &[usize],
+                         iter: Box<dyn Iterator<Item = f64> + '_>|
+     -> PyResult<CategoricalI64Payload> {
         let (lead_s, lead_l) = validate_categorical_shape(shape, grid_shape)?;
         let sentinel = nodata.unwrap_or(i64::MIN);
         let mut vals = Vec::with_capacity(iter.size_hint().0);
@@ -809,8 +816,9 @@ where
         let mut items: Vec<Py<PyDict>> = Vec::with_capacity(dims[0]);
         for _ in 0..dims[0] {
             items.push(
-                iter.next()
-                    .ok_or_else(|| PyRuntimeError::new_err("internal value_counts length mismatch"))?,
+                iter.next().ok_or_else(|| {
+                    PyRuntimeError::new_err("internal value_counts length mismatch")
+                })?,
             );
         }
         let lst = PyList::new(py, items)?;
@@ -1032,13 +1040,17 @@ impl PyReductionPlan {
                     s.to_str()?.to_owned()
                 } else if let Ok(b) = obj.cast::<PyBytes>() {
                     std::str::from_utf8(b.as_bytes())
-                        .map_err(|e| PyValueError::new_err(format!("invalid UTF-8 meta_json: {e}")))?
+                        .map_err(|e| {
+                            PyValueError::new_err(format!("invalid UTF-8 meta_json: {e}"))
+                        })?
                         .to_owned()
                 } else if let Ok(ba) = obj.cast::<PyByteArray>() {
                     // SAFETY: GIL is held while reading bytearray slice without re-entering Python.
                     let slice = unsafe { ba.as_bytes() };
                     std::str::from_utf8(slice)
-                        .map_err(|e| PyValueError::new_err(format!("invalid UTF-8 meta_json: {e}")))?
+                        .map_err(|e| {
+                            PyValueError::new_err(format!("invalid UTF-8 meta_json: {e}"))
+                        })?
                         .to_owned()
                 } else {
                     return Err(PyValueError::new_err(
@@ -1114,7 +1126,8 @@ impl PyReductionPlan {
         let mut eff_shape = grid_shape.unwrap_or_default();
         let mut out_meta = raw_str.clone();
 
-        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&raw_str)
+        if let Ok(serde_json::Value::Object(map)) =
+            serde_json::from_str::<serde_json::Value>(&raw_str)
         {
             let is_envelope = map.get("__rmxp_v").and_then(|v| v.as_u64()) == Some(1)
                 && map.get("meta").is_some_and(|v| v.is_string());
@@ -1497,7 +1510,9 @@ fn compute_spatial_offsets(
 ) -> Vec<isize> {
     match grid_shape.len() {
         1 => unstructured_spatial_offsets(plan, spatial_strides[0]),
-        2 => rectilinear_spatial_offsets(plan, grid_shape[1], spatial_strides[0], spatial_strides[1]),
+        2 => {
+            rectilinear_spatial_offsets(plan, grid_shape[1], spatial_strides[0], spatial_strides[1])
+        }
         nd => {
             let mut offsets = Vec::with_capacity(plan.nnz());
             for &cell in &plan.cell_indices {
@@ -1620,7 +1635,14 @@ fn dispatch_plan_reduce_multi<'py, T: PySampleFloat + numpy::Element>(
         let pl = Arc::clone(plan);
         let kinds_owned = rkinds.to_vec();
         let out_vec = maybe_detach(py, total_elems, move || {
-            T::reduce_plan_multi(&pl, slice, leading_len, &kinds_owned, min_valid_frac, parallel)
+            T::reduce_plan_multi(
+                &pl,
+                slice,
+                leading_len,
+                &kinds_owned,
+                min_valid_frac,
+                parallel,
+            )
         })
         .map_err(core_err_to_py)?;
         return PyArray1::from_vec(py, out_vec).reshape(out_shape);
@@ -3040,14 +3062,7 @@ impl PyPreparedRegions {
             let active_slice = active_indices.as_slice();
             maybe_detach(py, total, move || {
                 let dst = unsafe { dst_ptr.as_mut_slice(total) };
-                prep.mask_curvilinear_3d_frac_subset_into(
-                    &lb,
-                    &pb,
-                    shape,
-                    opts,
-                    active_slice,
-                    dst,
-                )
+                prep.mask_curvilinear_3d_frac_subset_into(&lb, &pb, shape, opts, active_slice, dst)
             })
             .map_err(core_err_to_py)?;
         }
@@ -4688,10 +4703,11 @@ impl PyPreparedRegions {
         let n_lat = lat_slice.len();
         let n_lon = lon_slice.len();
         let prep = Arc::clone(&self.inner);
-        let (active, packed) = maybe_detach(py, self.inner.len().max(1) * n_lat * n_lon, move || {
-            prep.mask_rectilinear_3d_bitpacked_active(lon_slice, lat_slice, min_frac, opts)
-        })
-        .map_err(core_err_to_py)?;
+        let (active, packed) =
+            maybe_detach(py, self.inner.len().max(1) * n_lat * n_lon, move || {
+                prep.mask_rectilinear_3d_bitpacked_active(lon_slice, lat_slice, min_frac, opts)
+            })
+            .map_err(core_err_to_py)?;
         let n_bytes = active.len().div_ceil(8);
         let arr = PyArray1::from_vec(py, packed).reshape([n_bytes, n_lat, n_lon])?;
         Ok((active, arr))
@@ -4815,29 +4831,30 @@ impl PyPreparedRegions {
             lat_owned.as_slice()
         };
         let prep = Arc::clone(&self.inner);
-        let (active, packed) = maybe_detach(py, self.inner.len().max(1) * n_lat * n_lon, move || {
-            if min_frac.is_some() {
-                let (lb, pb) = infer_curvilinear_bounds(lon_slice, lat_slice, (n_lat, n_lon))?;
-                prep.mask_curvilinear_3d_bitpacked_active(
-                    lon_slice,
-                    lat_slice,
-                    Some((&lb, &pb)),
-                    (n_lat, n_lon),
-                    min_frac,
-                    opts,
-                )
-            } else {
-                prep.mask_curvilinear_3d_bitpacked_active(
-                    lon_slice,
-                    lat_slice,
-                    None,
-                    (n_lat, n_lon),
-                    None,
-                    opts,
-                )
-            }
-        })
-        .map_err(core_err_to_py)?;
+        let (active, packed) =
+            maybe_detach(py, self.inner.len().max(1) * n_lat * n_lon, move || {
+                if min_frac.is_some() {
+                    let (lb, pb) = infer_curvilinear_bounds(lon_slice, lat_slice, (n_lat, n_lon))?;
+                    prep.mask_curvilinear_3d_bitpacked_active(
+                        lon_slice,
+                        lat_slice,
+                        Some((&lb, &pb)),
+                        (n_lat, n_lon),
+                        min_frac,
+                        opts,
+                    )
+                } else {
+                    prep.mask_curvilinear_3d_bitpacked_active(
+                        lon_slice,
+                        lat_slice,
+                        None,
+                        (n_lat, n_lon),
+                        None,
+                        opts,
+                    )
+                }
+            })
+            .map_err(core_err_to_py)?;
         let n_bytes = active.len().div_ceil(8);
         let arr = PyArray1::from_vec(py, packed).reshape([n_bytes, n_lat, n_lon])?;
         Ok((active, arr))
@@ -5234,8 +5251,15 @@ fn dispatch_unstructured_reduce<'py, T: PySampleFloat + numpy::Element>(
                 let plan = prep_c
                     .build_unstructured_reduction_plan(lon_slice, lat_slice, w1d, false, opts)
                     .map_err(|e| e.to_string())?;
-                T::reduce_plan(&plan, slice, leading_len, rkind, min_valid_frac, opts.parallel)
-                    .map_err(|e| e.to_string())
+                T::reduce_plan(
+                    &plan,
+                    slice,
+                    leading_len,
+                    rkind,
+                    min_valid_frac,
+                    opts.parallel,
+                )
+                .map_err(|e| e.to_string())
             },
         )
         .map_err(PyValueError::new_err)?;
@@ -5323,8 +5347,15 @@ fn dispatch_curvilinear_reduce<'py, T: PySampleFloat + numpy::Element>(
                         opts,
                     )
                     .map_err(|e| e.to_string())?;
-                T::reduce_plan(&plan, slice, leading_len, rkind, min_valid_frac, opts.parallel)
-                    .map_err(|e| e.to_string())
+                T::reduce_plan(
+                    &plan,
+                    slice,
+                    leading_len,
+                    rkind,
+                    min_valid_frac,
+                    opts.parallel,
+                )
+                .map_err(|e| e.to_string())
             },
         )
         .map_err(PyValueError::new_err)?;
@@ -5775,10 +5806,7 @@ fn parse_i32_str_py(s: &str) -> Option<i32> {
     let trimmed = s.trim();
     trimmed.parse::<i32>().ok().or_else(|| {
         trimmed.parse::<f64>().ok().and_then(|f| {
-            if f.is_finite()
-                && f.fract() == 0.0
-                && f >= (i32::MIN as f64)
-                && f <= (i32::MAX as f64)
+            if f.is_finite() && f.fract() == 0.0 && f >= (i32::MIN as f64) && f <= (i32::MAX as f64)
             {
                 Some(f as i32)
             } else {
@@ -5927,7 +5955,9 @@ fn arena_from_fgb_path(
             Some(c) => pick_fgb_str(&feat.properties, &[c]),
             None => pick_fgb_str(
                 &feat.properties,
-                &["abbrev", "ABBREV", "abbr", "ABBR", "ISO_A3", "iso_a3", "ADM0_A3"],
+                &[
+                    "abbrev", "ABBREV", "abbr", "ABBR", "ISO_A3", "iso_a3", "ADM0_A3",
+                ],
             ),
         }
         .unwrap_or_else(|| format!("r{number}"));
@@ -6243,10 +6273,7 @@ fn extract_fgb_parts(obj: &Bound<'_, PyAny>) -> PyResult<FgbPolygonParts> {
                 is_ring_list = true;
             } else if let Ok(seq) = first_elem.cast::<PySequence>() {
                 if seq.len().unwrap_or(0) >= 2
-                    && seq
-                        .get_item(0)
-                        .and_then(|v| v.extract::<f64>())
-                        .is_ok()
+                    && seq.get_item(0).and_then(|v| v.extract::<f64>()).is_ok()
                 {
                     is_ring_list = true;
                 }
@@ -6465,8 +6492,10 @@ fn bitmask_to_u64<'py>(
     n_regions: usize,
 ) -> PyResult<Bound<'py, PyArrayDyn<u64>>> {
     let (spatial_shape, plane, bytes) = extract_u8_packed_array(packed)?;
-    let out = maybe_detach(py, plane, move || bitpacked_to_u64(&bytes, n_regions, plane))
-        .map_err(core_err_to_py)?;
+    let out = maybe_detach(py, plane, move || {
+        bitpacked_to_u64(&bytes, n_regions, plane)
+    })
+    .map_err(core_err_to_py)?;
     PyArray1::from_vec(py, out).reshape(IxDyn(&spatial_shape))
 }
 

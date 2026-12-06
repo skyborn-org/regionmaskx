@@ -187,15 +187,13 @@ impl MultiAccum {
         }
         let ci = cell_idx as i64;
         if (flags.need_min || flags.need_argmin)
-            && (v < self.min_val
-                || (v == self.min_val && (self.min_idx < 0 || ci < self.min_idx)))
+            && (v < self.min_val || (v == self.min_val && (self.min_idx < 0 || ci < self.min_idx)))
         {
             self.min_val = v;
             self.min_idx = ci;
         }
         if (flags.need_max || flags.need_argmax)
-            && (v > self.max_val
-                || (v == self.max_val && (self.max_idx < 0 || ci < self.max_idx)))
+            && (v > self.max_val || (v == self.max_val && (self.max_idx < 0 || ci < self.max_idx)))
         {
             self.max_val = v;
             self.max_idx = ci;
@@ -951,7 +949,9 @@ impl ReductionPlan {
             ));
         }
         if bytes[..4] != RMXP_MAGIC {
-            return Err(CoreError::InvalidGrid("invalid RMXP magic bytes".to_string()));
+            return Err(CoreError::InvalidGrid(
+                "invalid RMXP magic bytes".to_string(),
+            ));
         }
         let version = u16::from_le_bytes([bytes[4], bytes[5]]);
         if version != RMXP_VERSION {
@@ -1823,7 +1823,14 @@ impl ReductionPlan {
             .checked_mul(self.n_regions)
             .ok_or_else(|| CoreError::InvalidGrid("output length overflow".to_string()))?;
         let mut out = vec![0.0f64; out_len];
-        self.reduce_slice_into_with_options(data, leading_len, kind, min_valid_frac, &mut out, parallel)?;
+        self.reduce_slice_into_with_options(
+            data,
+            leading_len,
+            kind,
+            min_valid_frac,
+            &mut out,
+            parallel,
+        )?;
         Ok(out)
     }
 
@@ -1854,7 +1861,14 @@ impl ReductionPlan {
             .checked_mul(self.n_regions)
             .ok_or_else(|| CoreError::InvalidGrid("output length overflow".to_string()))?;
         let mut out = vec![0.0f64; out_len];
-        self.reduce_slice_into_with_options(data, leading_len, kind, min_valid_frac, &mut out, parallel)?;
+        self.reduce_slice_into_with_options(
+            data,
+            leading_len,
+            kind,
+            min_valid_frac,
+            &mut out,
+            parallel,
+        )?;
         Ok(out)
     }
 
@@ -1952,7 +1966,14 @@ impl ReductionPlan {
             let cells = &self.cell_indices[start..end];
             let ws = &self.weights[start..end];
             let total_w = region_totals.as_ref().map_or(0.0, |t| t[r]);
-            reduce_region_seq(grid, cells, ws, kind, need_mvf.then_some((mvf.unwrap_or(0.0), total_w)), scratch)
+            reduce_region_seq(
+                grid,
+                cells,
+                ws,
+                kind,
+                need_mvf.then_some((mvf.unwrap_or(0.0), total_w)),
+                scratch,
+            )
         };
 
         let reduce_one_region_par = |grid: &[T], r: usize, scratch: &mut Vec<(f64, f64)>| -> f64 {
@@ -2104,7 +2125,10 @@ impl ReductionPlan {
                             }
                             (local, d)
                         })
-                        .reduce(|| (f64::NEG_INFINITY, 0.0), |a, b| (a.0.max(b.0), a.1 + b.1));
+                        .reduce(
+                            || (f64::NEG_INFINITY, 0.0),
+                            |a, b| (a.0.max(b.0), a.1 + b.1),
+                        );
                     if (need_mvf && coverage_insufficient(vw, total_w, mvf)) || !m.is_finite() {
                         f64::NAN
                     } else {
@@ -2350,44 +2374,42 @@ impl ReductionPlan {
 
         let flags = MultiFlags::from_kinds(kinds);
         let region_totals = self.region_total_weights();
-        let eval_slice_region = |grid: &[T],
-                                 r: usize,
-                                 scratch: &mut Vec<(f64, f64)>|
-         -> (MultiAccum, bool) {
-            let start = self.indptr[r];
-            let end = self.indptr[r + 1];
-            let cells = &self.cell_indices[start..end];
-            let ws = &self.weights[start..end];
-            let mut acc = MultiAccum::default();
-            if flags.need_samples {
-                scratch.clear();
-                for (&idx, &w) in cells.iter().zip(ws.iter()) {
-                    let v = grid[idx as usize].to_f64();
-                    acc.push_at(v, w, idx, flags);
-                    if v.is_finite() && w.is_finite() && w > 0.0 {
-                        scratch.push((v, w));
+        let eval_slice_region =
+            |grid: &[T], r: usize, scratch: &mut Vec<(f64, f64)>| -> (MultiAccum, bool) {
+                let start = self.indptr[r];
+                let end = self.indptr[r + 1];
+                let cells = &self.cell_indices[start..end];
+                let ws = &self.weights[start..end];
+                let mut acc = MultiAccum::default();
+                if flags.need_samples {
+                    scratch.clear();
+                    for (&idx, &w) in cells.iter().zip(ws.iter()) {
+                        let v = grid[idx as usize].to_f64();
+                        acc.push_at(v, w, idx, flags);
+                        if v.is_finite() && w.is_finite() && w > 0.0 {
+                            scratch.push((v, w));
+                        }
                     }
+                    if scratch.len() > 1 {
+                        scratch.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                    }
+                    (acc, true)
+                } else {
+                    for (&idx, &w) in cells.iter().zip(ws.iter()) {
+                        acc.push_at(grid[idx as usize].to_f64(), w, idx, flags);
+                    }
+                    (acc, false)
                 }
-                if scratch.len() > 1 {
-                    scratch.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-                }
-                (acc, true)
-            } else {
-                for (&idx, &w) in cells.iter().zip(ws.iter()) {
-                    acc.push_at(grid[idx as usize].to_f64(), w, idx, flags);
-                }
-                (acc, false)
-            }
-        };
+            };
 
         let threads = rayon::current_num_threads();
         let use_par = parallel && threads > 1;
         let out_ptr = out.as_mut_ptr() as usize;
 
         if use_par && leading_len >= 4 {
-            (0..leading_len).into_par_iter().for_each_init(
-                Vec::<(f64, f64)>::new,
-                |scratch, t| {
+            (0..leading_len)
+                .into_par_iter()
+                .for_each_init(Vec::<(f64, f64)>::new, |scratch, t| {
                     let grid = &data[t * self.n_cells..(t + 1) * self.n_cells];
                     let ptr = out_ptr as *mut f64;
                     let mut tmp = vec![0.0_f64; n_stats];
@@ -2412,8 +2434,7 @@ impl ReductionPlan {
                             }
                         }
                     }
-                },
-            );
+                });
         } else if use_par && self.nnz() >= REDUCE_PAR_NNZ_THRESHOLD && self.n_regions >= 2 {
             for t in 0..leading_len {
                 let grid = &data[t * self.n_cells..(t + 1) * self.n_cells];

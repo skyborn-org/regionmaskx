@@ -10,9 +10,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-import xarray as xr
 
-import regionmaskx as rmx
 from regionmaskx import (
     Regions,
     defined_regions,
@@ -40,6 +38,7 @@ def _two_box_regions() -> Regions:
 
 def test_mask_2d_naming_compat_issue_35() -> None:
     """#35: Regions.mask(..., name='region') & set_options(mask_2d_name=...) work across grids and Dask."""
+    xr = pytest.importorskip("xarray")
     dask = pytest.importorskip("dask")
     pytest.importorskip("dask.array")
     gpd = pytest.importorskip("geopandas")
@@ -106,6 +105,7 @@ def test_mask_2d_naming_compat_issue_35() -> None:
 
 def test_geodataframe_crs_reprojection_and_include_metadata_issue_27() -> None:
     """#27: auto_reproject/target_crs on from_geodataframe() & include_metadata coords on reductions."""
+    xr = pytest.importorskip("xarray")
     gpd = pytest.importorskip("geopandas")
     dask = pytest.importorskip("dask")
     from shapely.geometry import box
@@ -238,6 +238,7 @@ def test_regions_merge_and_dissolve_issue_28(monkeypatch: pytest.MonkeyPatch) ->
 
 def test_explicit_1d_bounds_and_cf_autodetect_issue_26() -> None:
     """#26: Explicit 1D bounds (n+1) / (n, 2) and CF bounds auto-detection across fractional APIs."""
+    xr = pytest.importorskip("xarray")
     box_a = np.array([[2.0, 10.0], [8.0, 10.0], [8.0, 20.0], [2.0, 20.0], [2.0, 10.0]])
     regs = Regions([box_a], numbers=[1], names=["Target"], abbrevs=["TGT"], overlap=False)
 
@@ -323,6 +324,7 @@ def test_explicit_1d_bounds_and_cf_autodetect_issue_26() -> None:
 
 def test_categorical_value_counts_and_majority_issue_25() -> None:
     """#25: regional_value_counts & regional_majority across NumPy, MaskedArray, xarray, and GroupBy."""
+    xr = pytest.importorskip("xarray")
     regs = _two_box_regions()
     lon = np.array([2.5, 7.5, 12.5, 17.5], dtype=np.float64)
     lat = np.array([2.5, 7.5], dtype=np.float64)
@@ -399,6 +401,7 @@ def test_categorical_value_counts_and_majority_issue_25() -> None:
 
 def test_regions_from_mask_roundtrip_and_shapely_validity_issue_34() -> None:
     """#34: Regions.from_mask vectorizes 2D int/bool/MaskedArray/xarray masks with valid polygons."""
+    xr = pytest.importorskip("xarray")
     gpd = pytest.importorskip("geopandas")
     pytest.importorskip("shapely")
 

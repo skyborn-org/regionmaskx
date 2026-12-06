@@ -12,7 +12,6 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-import xarray as xr
 
 from regionmaskx import (
     BitpackedMask3D,
@@ -289,6 +288,7 @@ def test_geoarrow_duckdb_optional_issue_37() -> None:
 
 def test_optin_xarray_accessor_and_lazy_import_issue_38() -> None:
     """#38 + #119: Lazy top-level import, warning-free opt-in .rmx registration, DataArray & Dataset parity."""
+    xr = pytest.importorskip("xarray")
     repo_root = Path(__file__).resolve().parent.parent
     probe_code = (
         "import sys, regionmaskx\n"
@@ -430,6 +430,7 @@ def test_clip_by_region_invert_matplotlib_and_cartopy_issue_39() -> None:
 
 def test_fill_coastal_halo_issue_39() -> None:
     """#39: fill_coastal_halo across ndarray f32/f64, MaskedArray, DataArray, Dataset, wrap_lon, connectivity."""
+    xr = pytest.importorskip("xarray")
     arr_f64 = np.array(
         [
             [10.0, np.nan, np.nan, 20.0],
@@ -602,6 +603,7 @@ def test_assign_regions_polars_and_pyarrow_issue_40() -> None:
 
 def test_reduction_plan_save_load_mmap_and_bitpacked_compile_issue_41(tmp_path: Path) -> None:
     """#41: RMXP v1 save/load(mmap=True/False), corruption detection, BitpackedMask3D.compile_reducer."""
+    xr = pytest.importorskip("xarray")
     regs = _two_box_regions()
     lon = np.array([2.5, 7.5, 22.5, 27.5], dtype=np.float64)
     lat = np.array([2.5, 7.5], dtype=np.float64)
@@ -701,6 +703,7 @@ def _weighted_skew_kurtosis_ref(vals: np.ndarray, weights: np.ndarray) -> tuple[
 
 def test_higher_moments_skew_and_kurtosis_issue_42() -> None:
     """#42: Exact weighted skew & excess kurtosis parity + fused stats + Dask."""
+    xr = pytest.importorskip("xarray")
     regs = _two_box_regions()
     lon = np.array([2.5, 7.5, 22.5, 27.5], dtype=np.float64)
     lat = np.array([2.0, 8.0], dtype=np.float64)
@@ -740,6 +743,7 @@ def test_higher_moments_skew_and_kurtosis_issue_42() -> None:
 
 def test_argmin_argmax_across_grid_types_issue_42() -> None:
     """#42: regional_argmin/argmax across rectilinear, transposed, curvilinear, unstructured, HEALPix, min_valid_frac."""
+    xr = pytest.importorskip("xarray")
     regs = _two_box_regions()
     lon = np.array([2.5, 7.5, 22.5, 27.5], dtype=np.float64)
     lat = np.array([2.0, 8.0], dtype=np.float64)
@@ -815,6 +819,7 @@ def test_argmin_argmax_across_grid_types_issue_42() -> None:
 
 def test_regional_area_km2_global_curvilinear_and_data_aware_issue_42() -> None:
     """#42: Exact spherical Earth area (4*pi*R^2), curvilinear quad, and data-aware NaN masking."""
+    xr = pytest.importorskip("xarray")
     earth_area_km2 = 4.0 * math.pi * EARTH_RADIUS_KM**2
     global_reg = Regions(
         [_box(-180.0, -90.0, 180.0, 90.0)],

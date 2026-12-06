@@ -1,5 +1,7 @@
 """Lazy compatibility shim mirroring ``regionmask.core.plot`` without importing Matplotlib eagerly."""
 
+# ruff: noqa: F822
+
 from __future__ import annotations
 
 from typing import Any

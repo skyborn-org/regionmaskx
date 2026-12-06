@@ -1591,7 +1591,9 @@ fn mask_healpix_3d_bool_planes_into(
         if opts.parallel && out_regions >= 8 {
             out.par_chunks_exact_mut(n_cells)
                 .enumerate()
-                .for_each(|(plane_idx, plane)| eval_region_nest(region_at(plane_idx), plane, false));
+                .for_each(|(plane_idx, plane)| {
+                    eval_region_nest(region_at(plane_idx), plane, false)
+                });
         } else {
             let par_tiles = opts.parallel
                 && n_cells >= PAR_HEALPIX_THRESHOLD
@@ -1642,7 +1644,9 @@ fn mask_healpix_3d_bool_planes_into(
         if opts.parallel && out_regions >= 8 {
             out.par_chunks_exact_mut(n_cells)
                 .enumerate()
-                .for_each(|(plane_idx, plane)| eval_region_ring(region_at(plane_idx), plane, false));
+                .for_each(|(plane_idx, plane)| {
+                    eval_region_ring(region_at(plane_idx), plane, false)
+                });
         } else {
             let par_rings = opts.parallel
                 && n_cells >= PAR_HEALPIX_THRESHOLD

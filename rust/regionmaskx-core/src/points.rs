@@ -79,14 +79,7 @@ pub fn spherical_point_to_segment_km(
 
 /// Exact Euclidean distance from `(px, py)` to planar line segment `(x0, y0) -> (x1, y1)`.
 #[inline]
-pub fn planar_point_to_segment_dist(
-    px: f64,
-    py: f64,
-    x0: f64,
-    y0: f64,
-    x1: f64,
-    y1: f64,
-) -> f64 {
+pub fn planar_point_to_segment_dist(px: f64, py: f64, x0: f64, y0: f64, x1: f64, y1: f64) -> f64 {
     let dx = x1 - x0;
     let dy = y1 - y0;
     let len2 = dx * dx + dy * dy;
@@ -209,7 +202,14 @@ fn query_radius_candidates(
         return;
     }
     if planar_metric {
-        spatial.query_candidates_into(px - radius, py - radius, px + radius, py + radius, false, out);
+        spatial.query_candidates_into(
+            px - radius,
+            py - radius,
+            px + radius,
+            py + radius,
+            false,
+            out,
+        );
         return;
     }
     let dlat = (radius / 110.5).min(180.0);
@@ -291,7 +291,10 @@ fn find_nearest_boundary(
                 } else {
                     spherical_point_to_segment_km(px, py, e.x0, e.y0, e.x1, e.y1)
                 };
-                if d < best_dist || ((d - best_dist).abs() <= 1e-12 && (best_region < 0 || reg_idx < best_region)) {
+                if d < best_dist
+                    || ((d - best_dist).abs() <= 1e-12
+                        && (best_region < 0 || reg_idx < best_region))
+                {
                     best_dist = d;
                     best_region = reg_idx;
                 }

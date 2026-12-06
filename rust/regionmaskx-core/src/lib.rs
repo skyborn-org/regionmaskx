@@ -528,9 +528,7 @@ impl PreparedRegions {
         lat_b: Option<&[f64]>,
         opts: MaskOptions,
     ) -> Result<Vec<usize>, CoreError> {
-        fractional::active_rectilinear_frac_regions_with_bounds(
-            self, lon, lat, lon_b, lat_b, opts,
-        )
+        fractional::active_rectilinear_frac_regions_with_bounds(self, lon, lat, lon_b, lat_b, opts)
     }
 
     /// Computes `f32` fractional overlap subset directly into `out` with optional explicit 1D bounds.

@@ -920,7 +920,10 @@ fn clean_ring_spikes_and_collinear(pts: &mut Vec<(f64, f64)>, is_projected: bool
     changed
 }
 
-fn split_self_touching_vertices(pts: &[(f64, f64)], is_projected: bool) -> (Vec<Vec<(f64, f64)>>, bool) {
+fn split_self_touching_vertices(
+    pts: &[(f64, f64)],
+    is_projected: bool,
+) -> (Vec<Vec<(f64, f64)>>, bool) {
     use std::collections::HashMap;
 
     let mut buckets: HashMap<(i64, i64), Vec<usize>> = HashMap::with_capacity(pts.len());
@@ -1301,7 +1304,9 @@ pub fn repair_polygon_part(
                     depth += 1;
                     // Track matching enclosing exteriors in descending area order.
                     if let Some(p_idx) = parts.iter().position(|part| {
-                        part.exterior.0.len() == pxs.len() && part.exterior.0 == *pxs && part.exterior.1 == *pys
+                        part.exterior.0.len() == pxs.len()
+                            && part.exterior.0 == *pxs
+                            && part.exterior.1 == *pys
                     }) {
                         enclosing_exteriors.push(p_idx);
                     }
@@ -1464,7 +1469,9 @@ impl RegionArenaBuilder {
 
         let part_count = (self.arena.parts.len() as u32) - part_start;
         let bbox = region_bbox.ok_or_else(|| {
-            CoreError::InvalidGeometry("region has no valid non-degenerate polygon parts".to_string())
+            CoreError::InvalidGeometry(
+                "region has no valid non-degenerate polygon parts".to_string(),
+            )
         })?;
         let (centroid_lon, centroid_lat) = if total_abs_area > 0.0 {
             (weighted_cx / total_abs_area, weighted_cy / total_abs_area)

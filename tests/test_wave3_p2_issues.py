@@ -8,9 +8,7 @@ import sys
 
 import numpy as np
 import pytest
-import xarray as xr
 
-import regionmaskx as rmx
 from regionmaskx import (
     BitpackedMask3D,
     Regions,
@@ -22,6 +20,7 @@ from regionmaskx import (
 
 def test_polygon_topology_auto_repair_issue_30() -> None:
     """#30: Auto-repair duplicates, unclosed rings, spikes, NaNs, figure-8, X-bowties, and keyholes."""
+    xr = pytest.importorskip("xarray")
     # 1. Messy box: unclosed, consecutive duplicate, 180-deg fold-back spike, collinear border pts,
     #    NaN vertex, and zero-area degenerate hole.
     messy_poly = np.array(
@@ -140,6 +139,7 @@ def test_polygon_topology_auto_repair_issue_30() -> None:
 
 def test_bitpacked_3d_masks_issue_29() -> None:
     """#29: 1-bit bitpacked 3D & 2.5D uint64 masks across all grid types and helpers."""
+    xr = pytest.importorskip("xarray")
     # Build 64 overlapping boxes over a rectilinear grid so n_regions=64 exercises 8x compression
     # cleanly as well as exact uint64 bit 63 packing.
     boxes = []

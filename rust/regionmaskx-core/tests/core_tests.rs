@@ -2198,7 +2198,10 @@ fn test_tripolar_bounds_polar_cap_and_zero_copy_curvilinear() {
     for c in 0..=n_lon {
         let b_lat = lat_b[n_lat * (n_lon + 1) + c];
         if b_lat.is_finite() {
-            assert!((82.0..=90.0).contains(&b_lat), "unexpected top bound lat {b_lat}");
+            assert!(
+                (82.0..=90.0).contains(&b_lat),
+                "unexpected top bound lat {b_lat}"
+            );
         }
     }
 
@@ -2206,13 +2209,17 @@ fn test_tripolar_bounds_polar_cap_and_zero_copy_curvilinear() {
     // 0: Polar cap with >360° coastal wiggle across ±180° (PoleMode::North, >= 68..74°N)
     // 1: Mid-latitude complementary band [-180..180] x [20..68] (Wait: simple open polar cap + box)
     // 2: Far empty region outside grid lat [-89..-80]
-    let cap_lons = [
-        -180.0, 176.0, -176.0, -90.0, 0.0, 90.0, 176.0, 180.0,
-    ];
+    let cap_lons = [-180.0, 176.0, -176.0, -90.0, 0.0, 90.0, 176.0, 180.0];
     let cap_lats = [70.0, 72.0, 74.0, 70.0, 70.0, 70.0, 70.0, 70.0];
     let mut builder = RegionArenaBuilder::new();
     builder
-        .push_region(0, "ArcticCap", "AC", None, &[(&cap_lons, &cap_lats, vec![])])
+        .push_region(
+            0,
+            "ArcticCap",
+            "AC",
+            None,
+            &[(&cap_lons, &cap_lats, vec![])],
+        )
         .unwrap();
     builder
         .push_region(
@@ -2220,7 +2227,11 @@ fn test_tripolar_bounds_polar_cap_and_zero_copy_curvilinear() {
             "MidBox",
             "MB",
             None,
-            &[(&[165.0, 195.0, 195.0, 165.0], &[-10.0, -10.0, 30.0, 30.0], vec![])],
+            &[(
+                &[165.0, 195.0, 195.0, 165.0],
+                &[-10.0, -10.0, 30.0, 30.0],
+                vec![],
+            )],
         )
         .unwrap();
     builder
@@ -2229,7 +2240,11 @@ fn test_tripolar_bounds_polar_cap_and_zero_copy_curvilinear() {
             "EmptySouth",
             "ES",
             None,
-            &[(&[0.0, 10.0, 10.0, 0.0], &[-88.0, -88.0, -82.0, -82.0], vec![])],
+            &[(
+                &[0.0, 10.0, 10.0, 0.0],
+                &[-88.0, -88.0, -82.0, -82.0],
+                vec![],
+            )],
         )
         .unwrap();
     let regions = PreparedRegions::new(builder.build()).unwrap();
@@ -2251,7 +2266,14 @@ fn test_tripolar_bounds_polar_cap_and_zero_copy_curvilinear() {
         assert_eq!(act_b, vec![0, 1]);
         let mut sub_b = vec![255u8; act_b.len() * plane];
         regions
-            .mask_curvilinear_3d_bool_subset_into(&lon, &lat, (n_lat, n_lon), opts, &act_b, &mut sub_b)
+            .mask_curvilinear_3d_bool_subset_into(
+                &lon,
+                &lat,
+                (n_lat, n_lon),
+                opts,
+                &act_b,
+                &mut sub_b,
+            )
             .unwrap();
         assert_eq!(sub_b, dense_b[..2 * plane]);
 
@@ -2361,7 +2383,11 @@ fn test_quads_bowtie_guard_and_sequential_unwrap() {
             "All",
             "ALL",
             None,
-            &[(&[-180.0, 180.0, 180.0, -180.0], &[-90.0, -90.0, 90.0, 90.0], vec![])],
+            &[(
+                &[-180.0, 180.0, 180.0, -180.0],
+                &[-90.0, -90.0, 90.0, 90.0],
+                vec![],
+            )],
         )
         .unwrap();
     let regions = PreparedRegions::new(builder.build()).unwrap();
@@ -2467,14 +2493,20 @@ fn test_explicit_1d_bounds_frac_and_plan_parity() {
         )
         .unwrap();
     let data = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0];
-    let res = plan.reduce_f64(&data, 1, ReductionKind::Mean, false).unwrap();
+    let res = plan
+        .reduce_f64(&data, 1, ReductionKind::Mean, false)
+        .unwrap();
     let expected_f32 = f_n1
         .iter()
         .zip(data.iter())
         .map(|(&w, &d)| ((w as f32) as f64) * d)
         .sum::<f64>()
         / f_n1.iter().map(|&w| (w as f32) as f64).sum::<f64>();
-    let expected_f64 = f_n1.iter().zip(data.iter()).map(|(w, d)| w * d).sum::<f64>()
+    let expected_f64 = f_n1
+        .iter()
+        .zip(data.iter())
+        .map(|(w, d)| w * d)
+        .sum::<f64>()
         / f_n1.iter().sum::<f64>();
     assert!((res[0] - expected_f32).abs() < 1e-12);
     assert!((res[0] - expected_f64).abs() < 1e-6);
@@ -2509,8 +2541,9 @@ fn test_categorical_value_counts_and_majority() {
     // Slice 0: R0 has code 10 (w=1+2=3) vs code 20 (w=3) => tie-break smallest code 10; R1 has code 99 (nodata) & code 5
     // Slice 1: R0 all nodata (99); R1 code 7 (w=3) vs code 8 (w=1)
     let data: Vec<i64> = vec![
-        10, 10, 99, 5, 20, 99, 5, 99, // slice 0 (wait: row1 R0 is [20(w=3), 99(w=1)], R1 is [5, 99])
-        99, 99, 7, 7, 99, 99, 7, 8,  // slice 1
+        10, 10, 99, 5, 20, 99, 5,
+        99, // slice 0 (wait: row1 R0 is [20(w=3), 99(w=1)], R1 is [5, 99])
+        99, 99, 7, 7, 99, 99, 7, 8, // slice 1
     ];
     for par in [false, true] {
         let vc = plan
@@ -2564,7 +2597,15 @@ fn test_polygonize_2d_mask_holes_saddles_and_roundtrip() {
         .unwrap();
     let expected_mapped: Vec<i32> = mask
         .iter()
-        .map(|&v| if v == -1 { -1 } else if v == 1 { 0 } else { 1 })
+        .map(|&v| {
+            if v == -1 {
+                -1
+            } else if v == 1 {
+                0
+            } else {
+                1
+            }
+        })
         .collect();
     assert_eq!(remask, expected_mapped);
 
@@ -2635,12 +2676,8 @@ fn test_curvilinear_adaptive_strip_batching_and_polar_parity() {
 fn test_topology_auto_repair_spikes_collinear_bowties_keyholes_and_polar() {
     // 1. Messy box: unclosed, duplicate vertices, NaN vertex, 180-deg fold-back spike,
     //    collinear straight-border points, plus a zero-area degenerate hole.
-    let messy_x = [
-        0.0, 5.0, 10.0, 10.0, 14.0, 10.0, 10.0, 5.0, 0.0, f64::NAN,
-    ];
-    let messy_y = [
-        0.0, 0.0, 0.0, 5.0, 5.0, 5.0, 10.0, 10.0, 10.0, 3.0,
-    ];
+    let messy_x = [0.0, 5.0, 10.0, 10.0, 14.0, 10.0, 10.0, 5.0, 0.0, f64::NAN];
+    let messy_y = [0.0, 0.0, 0.0, 5.0, 5.0, 5.0, 10.0, 10.0, 10.0, 3.0];
     let deg_hole_x = [2.0, 4.0, 6.0];
     let deg_hole_y = [2.0, 2.0, 2.0];
     let mut b1 = RegionArenaBuilder::new();
@@ -2699,7 +2736,9 @@ fn test_topology_auto_repair_spikes_collinear_bowties_keyholes_and_polar() {
     let r3 = PreparedRegions::new(b3.build()).unwrap();
     let probe_lon = [2.0, 8.0, 5.0, 5.0];
     let probe_lat = [5.0, 8.0];
-    let m3 = r3.mask_rectilinear_i32(&probe_lon, &probe_lat, opts).unwrap();
+    let m3 = r3
+        .mask_rectilinear_i32(&probe_lon, &probe_lat, opts)
+        .unwrap();
     // (row=0, lat=5): lon=2 inside left lobe, lon=8 inside right lobe (region_idx=0)
     assert_eq!(m3[0], 0);
     assert_eq!(m3[1], 0);
@@ -2707,12 +2746,8 @@ fn test_topology_auto_repair_spikes_collinear_bowties_keyholes_and_polar() {
     assert_eq!(m3[6], -1);
 
     // 4. ESRI keyhole donut: outer [0..10]x[0..10] pinched to interior cutout [3..7]x[3..7]
-    let key_x = [
-        0.0, 10.0, 10.0, 0.0, 0.0, 3.0, 3.0, 7.0, 7.0, 3.0,
-    ];
-    let key_y = [
-        0.0, 0.0, 10.0, 10.0, 0.0, 3.0, 7.0, 7.0, 3.0, 3.0,
-    ];
+    let key_x = [0.0, 10.0, 10.0, 0.0, 0.0, 3.0, 3.0, 7.0, 7.0, 3.0];
+    let key_y = [0.0, 0.0, 10.0, 10.0, 0.0, 3.0, 7.0, 7.0, 3.0, 3.0];
     let mut b4 = RegionArenaBuilder::new();
     b4.push_region(4, "Keyhole", "KEY", None, &[(&key_x, &key_y, vec![])])
         .unwrap();
@@ -2763,7 +2798,13 @@ fn test_bitpacked_3d_masks_and_helpers_parity() {
         let xs = [x0, x0 + 3.0, x0 + 3.0, x0];
         let ys = [y0, y0, y0 + 3.0, y0 + 3.0];
         builder
-            .push_region(100 + i, format!("R{i}"), format!("r{i}"), None, &[(&xs, &ys, vec![])])
+            .push_region(
+                100 + i,
+                format!("R{i}"),
+                format!("r{i}"),
+                None,
+                &[(&xs, &ys, vec![])],
+            )
             .unwrap();
     }
     let regions = PreparedRegions::new(builder.build()).unwrap();
@@ -2782,7 +2823,10 @@ fn test_bitpacked_3d_masks_and_helpers_parity() {
             .mask_rectilinear_3d_bitpacked(&lon, &lat, None, opts)
             .unwrap();
         assert_eq!(dense_bp.len(), 65usize.div_ceil(8) * plane);
-        assert_eq!(unpack_bitpacked_3d(&dense_bp, 65, plane).unwrap(), dense_bool);
+        assert_eq!(
+            unpack_bitpacked_3d(&dense_bp, 65, plane).unwrap(),
+            dense_bool
+        );
         assert_eq!(pack_bool_3d(&dense_bool, 65, plane).unwrap(), dense_bp);
         assert!(bitpacked_to_u64(&dense_bp, 65, plane).is_err());
 
@@ -2793,7 +2837,9 @@ fn test_bitpacked_3d_masks_and_helpers_parity() {
         }
 
         // drop=True active parity (3D masks preserve overlaps regardless of use_overlap_resolution)
-        let (act_bool_idx, act_bool) = regions.mask_rectilinear_3d_bool_active(&lon, &lat, opts).unwrap();
+        let (act_bool_idx, act_bool) = regions
+            .mask_rectilinear_3d_bool_active(&lon, &lat, opts)
+            .unwrap();
         let (act_bp_idx, act_bp) = regions
             .mask_rectilinear_3d_bitpacked_active(&lon, &lat, None, opts)
             .unwrap();
@@ -2830,8 +2876,14 @@ fn test_bitpacked_3d_masks_and_helpers_parity() {
     for i in 0..64_i32 {
         let xs = [0.0, 4.0, 4.0, 0.0];
         let ys = [0.0, 0.0, 4.0, 4.0];
-        b64.push_region(i, format!("Q{i}"), format!("q{i}"), None, &[(&xs, &ys, vec![])])
-            .unwrap();
+        b64.push_region(
+            i,
+            format!("Q{i}"),
+            format!("q{i}"),
+            None,
+            &[(&xs, &ys, vec![])],
+        )
+        .unwrap();
     }
     let regs64 = PreparedRegions::new(b64.build()).unwrap();
     let opts = MaskOptions {
@@ -2864,7 +2916,10 @@ fn test_bitpacked_3d_masks_and_helpers_parity() {
         .mask_curvilinear_3d_bool_active(&lon2d, &lat2d, (nlat, nlon), opts)
         .unwrap();
     assert_eq!(curv_idx, curv_b_idx);
-    assert_eq!(unpack_bitpacked_3d(&curv_bp, curv_idx.len(), plane).unwrap(), curv_b);
+    assert_eq!(
+        unpack_bitpacked_3d(&curv_bp, curv_idx.len(), plane).unwrap(),
+        curv_b
+    );
 
     let (un_idx, un_bp) = regs64
         .mask_unstructured_3d_bitpacked_active(&lon2d, &lat2d, opts)
@@ -2873,7 +2928,10 @@ fn test_bitpacked_3d_masks_and_helpers_parity() {
         .mask_unstructured_3d_bool_active(&lon2d, &lat2d, opts)
         .unwrap();
     assert_eq!(un_idx, un_b_idx);
-    assert_eq!(unpack_bitpacked_3d(&un_bp, un_idx.len(), plane).unwrap(), un_b);
+    assert_eq!(
+        unpack_bitpacked_3d(&un_bp, un_idx.len(), plane).unwrap(),
+        un_b
+    );
 
     let (hp_idx, hp_bp) = regs64
         .mask_healpix_3d_bitpacked_active(4, true, None, opts)
@@ -2968,7 +3026,13 @@ fn test_mask_points_and_nearest_region_coastal_snapping() {
     let hole_x = [3.0, 7.0, 7.0, 3.0];
     let hole_y = [3.0, 3.0, 7.0, 7.0];
     builder
-        .push_region(0, "Shell", "SH", None, &[(&ext_x, &ext_y, vec![(&hole_x, &hole_y)])])
+        .push_region(
+            0,
+            "Shell",
+            "SH",
+            None,
+            &[(&ext_x, &ext_y, vec![(&hole_x, &hole_y)])],
+        )
         .unwrap();
     // Region 1: [170, 179] x [0, 10] near antimeridian
     let am_x = [170.0, 179.0, 179.0, 170.0];
@@ -3106,8 +3170,12 @@ fn test_bitpacked_plan_and_rmxp_persistence_roundtrip() {
         ReductionKind::ArgMax,
         ReductionKind::WeightSum,
     ];
-    let r1 = bp_plan.reduce_multi_f64(&data, 1, &kinds, None, true).unwrap();
-    let r2 = rt_plan.reduce_multi_f64(&data, 1, &kinds, None, false).unwrap();
+    let r1 = bp_plan
+        .reduce_multi_f64(&data, 1, &kinds, None, true)
+        .unwrap();
+    let r2 = rt_plan
+        .reduce_multi_f64(&data, 1, &kinds, None, false)
+        .unwrap();
     for (a, b) in r1.iter().zip(r2.iter()) {
         assert!((a.is_nan() && b.is_nan()) || (a - b).abs() < 1e-12);
     }
@@ -3192,8 +3260,12 @@ fn test_higher_moments_arg_extrema_and_spherical_cell_areas() {
     let data_f32: Vec<f32> = data.iter().map(|&v| v as f32).collect();
 
     for par in [false, true] {
-        let (min_v, min_i) = plan.reduce_arg_extrema_f64(&data, 1, false, None, par).unwrap();
-        let (max_v, max_i) = plan.reduce_arg_extrema_f64(&data, 1, true, None, par).unwrap();
+        let (min_v, min_i) = plan
+            .reduce_arg_extrema_f64(&data, 1, false, None, par)
+            .unwrap();
+        let (max_v, max_i) = plan
+            .reduce_arg_extrema_f64(&data, 1, true, None, par)
+            .unwrap();
         assert_eq!(min_v[0], 1.0);
         assert_eq!(min_i[0], 1); // tie between cell 1 and 3 -> smallest cell_idx 1
         assert_eq!(max_v[0], 9.0);
@@ -3230,7 +3302,7 @@ fn test_higher_moments_arg_extrema_and_spherical_cell_areas() {
         assert_eq!(multi[2 * 4], 1.0); // ArgMin R0
         assert_eq!(multi[3 * 4], 2.0); // ArgMax R0
         assert!((multi[4 * 4] - 8.0).abs() < 1e-12); // WeightSum R0 = 1+2+1.5+3+0.5 = 8
-        // R1 (3 cells): Skew finite, Kurtosis NaN
+                                                     // R1 (3 cells): Skew finite, Kurtosis NaN
         assert!(multi[1].is_finite());
         assert!(multi[4 + 1].is_nan());
         // R2 (2 cells): Skew NaN, Kurtosis NaN
@@ -3246,7 +3318,9 @@ fn test_higher_moments_arg_extrema_and_spherical_cell_areas() {
 
     // Constant values -> Skew & Kurtosis NaN; min_valid_frac gate failure -> NaN
     let const_data = [3.0; 10];
-    let sk_const = plan.reduce_f64(&const_data, 1, ReductionKind::Skew, false).unwrap();
+    let sk_const = plan
+        .reduce_f64(&const_data, 1, ReductionKind::Skew, false)
+        .unwrap();
     let ku_const = plan
         .reduce_f64(&const_data, 1, ReductionKind::Kurtosis, false)
         .unwrap();
@@ -3298,11 +3372,15 @@ fn test_higher_moments_arg_extrema_and_spherical_cell_areas() {
         );
     }
     assert_eq!(
-        big_plan.reduce_f64(&big_vals, 1, ReductionKind::ArgMin, true).unwrap()[0],
+        big_plan
+            .reduce_f64(&big_vals, 1, ReductionKind::ArgMin, true)
+            .unwrap()[0],
         100.0
     );
     assert_eq!(
-        big_plan.reduce_f64(&big_vals, 1, ReductionKind::ArgMax, true).unwrap()[0],
+        big_plan
+            .reduce_f64(&big_vals, 1, ReductionKind::ArgMax, true)
+            .unwrap()[0],
         500.0
     );
 
