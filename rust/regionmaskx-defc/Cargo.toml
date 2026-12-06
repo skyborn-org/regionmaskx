@@ -1,0 +1,21 @@
+[package]
+name = "regionmaskx-defc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Offline compiler and RMXR v1 binary format encoder/decoder for regionmaskx built-in and custom region packs"
+
+[[bin]]
+name = "regionmaskx-defc"
+path = "src/bin/regionmaskx_defc.rs"
+
+[dependencies]
+thiserror = { workspace = true }
+zstd = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+blake3 = { workspace = true }
+shapefile = { workspace = true }
+geojson = { workspace = true }

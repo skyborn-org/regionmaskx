@@ -1,0 +1,23 @@
+[package]
+name = "regionmaskx-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "PyO3 Python extension module for regionmaskx"
+
+[lib]
+name = "_regionmaskx_rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+regionmaskx-core = { workspace = true }
+regionmaskx-defc = { workspace = true }
+regionmaskx-registry = { workspace = true }
+pyo3 = { workspace = true }
+numpy = { workspace = true }
+rayon = { workspace = true }
+geojson = { workspace = true }
+shapefile = { workspace = true }
+serde_json = { workspace = true }

@@ -1,0 +1,419 @@
+//! Pure-Rust geospatial region masking, analytical fractional overlap,
+//! and fused regional reduction core for `regionmaskx`.
+
+pub mod fractional;
+pub mod geometry;
+pub mod reduce;
+pub mod scanline;
+pub mod spatial;
+pub mod unstructured;
+
+use thiserror::Error;
+
+pub use geometry::{gcj02_to_wgs84, union_bboxes, wgs84_to_gcj02, RegionArenaBuilder};
+pub use reduce::{ReductionPlan, SampleFloat};
+
+/// Area computation mode for fractional overlap and regional reductions.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AreaMode {
+    /// Planar Cartesian `(lon, lat)` degree-space area.
+    #[default]
+    Planar = 0,
+    /// Exact spherical area using `y = sin(lat)` projection (`cos(phi) dphi dlon = d(sin phi) dlon`).
+    Spherical = 1,
+}
+
+/// Tie-breaking rule for grid points falling directly on polygon boundaries.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum EdgeRule {
+    /// Match upstream `regionmask` boundary conventions.
+    #[default]
+    Regionmask = 0,
+    /// Include boundary points (`<=` / `>=`).
+    Inclusive = 1,
+    /// Rasterize any cell touched by the polygon boundary or interior.
+    AllTouched = 2,
+}
+
+/// Polar wrap-around topology for a polygon part.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PoleMode {
+    /// Polygon does not enclose either pole.
+    #[default]
+    None = 0,
+    /// Polygon encloses the North Pole (`+90°`).
+    North = 1,
+    /// Polygon encloses the South Pole (`-90°`).
+    South = 2,
+    /// Polygon encloses both poles.
+    Both = 3,
+}
+
+/// Statistical reduction operator for fused regional aggregation.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ReductionKind {
+    /// Weighted or unweighted arithmetic mean (ignoring `NaN`).
+    #[default]
+    Mean = 0,
+    /// Weighted or unweighted sum (ignoring `NaN`).
+    Sum = 1,
+    /// Valid (non-`NaN`) cell count per region.
+    Count = 2,
+}
+
+/// Options controlling mask rasterization and regional reductions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MaskOptions {
+    pub area_mode: AreaMode,
+    pub edge_rule: EdgeRule,
+    pub wrap_lon: bool,
+    pub use_overlap_resolution: bool,
+    pub parallel: bool,
+}
+
+impl Default for MaskOptions {
+    fn default() -> Self {
+        Self {
+            area_mode: AreaMode::Planar,
+            edge_rule: EdgeRule::Regionmask,
+            wrap_lon: true,
+            use_overlap_resolution: true,
+            parallel: true,
+        }
+    }
+}
+
+/// Axis-aligned bounding box in `(lon, lat)` degrees.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BBox {
+    pub min_lon: f64,
+    pub min_lat: f64,
+    pub max_lon: f64,
+    pub max_lat: f64,
+}
+
+impl BBox {
+    pub const fn new(min_lon: f64, min_lat: f64, max_lon: f64, max_lat: f64) -> Self {
+        Self {
+            min_lon,
+            min_lat,
+            max_lon,
+            max_lat,
+        }
+    }
+}
+
+/// Metadata for a single closed ring stored inside [`RegionArena`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RingMeta {
+    pub vertex_start: u32,
+    pub vertex_len: u32,
+    pub is_hole: bool,
+    pub bbox: BBox,
+}
+
+/// Single polygon component (exterior ring + zero or more interior hole rings).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PolygonPart {
+    pub region_idx: u32,
+    pub ring_start: u32,
+    pub ring_count: u32,
+    pub bbox: BBox,
+    pub pole_mode: PoleMode,
+    pub crosses_antimeridian: bool,
+}
+
+/// Metadata and polygon span for a logical region.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegionRecord {
+    pub number: i32,
+    pub name: String,
+    pub abbrev: String,
+    pub iso_a3: Option<String>,
+    pub part_start: u32,
+    pub part_count: u32,
+    pub bbox: BBox,
+    pub centroid_lon: f64,
+    pub centroid_lat: f64,
+}
+
+/// Contiguous memory arena holding all region polygons and coordinate buffers.
+#[derive(Debug, Clone, Default)]
+pub struct RegionArena {
+    pub lons: Vec<f64>,
+    pub lats: Vec<f64>,
+    pub rings: Vec<RingMeta>,
+    pub parts: Vec<PolygonPart>,
+    pub regions: Vec<RegionRecord>,
+}
+
+impl RegionArena {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.regions.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.regions.is_empty()
+    }
+
+    /// Returns `(lons, lats)` coordinate slices for the ring at `ring_idx`.
+    pub fn ring_coords(&self, ring_idx: usize) -> Option<(&[f64], &[f64])> {
+        let meta = self.rings.get(ring_idx)?;
+        let start = meta.vertex_start as usize;
+        let end = start.checked_add(meta.vertex_len as usize)?;
+        Some((self.lons.get(start..end)?, self.lats.get(start..end)?))
+    }
+}
+
+/// Sparse CSR representation of a 3D `(region, lat, lon)` mask.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SparseMask3D {
+    pub n_regions: usize,
+    pub n_lat: usize,
+    pub n_lon: usize,
+    pub indptr: Vec<usize>,
+    pub cell_indices: Vec<u32>,
+    pub weights: Option<Vec<f32>>,
+}
+
+impl SparseMask3D {
+    pub fn empty(n_regions: usize, n_lat: usize, n_lon: usize, fractional: bool) -> Self {
+        Self {
+            n_regions,
+            n_lat,
+            n_lon,
+            indptr: vec![0; n_regions + 1],
+            cell_indices: Vec::new(),
+            weights: if fractional { Some(Vec::new()) } else { None },
+        }
+    }
+
+    pub fn nnz(&self) -> usize {
+        self.cell_indices.len()
+    }
+
+    pub fn is_fractional(&self) -> bool {
+        self.weights.is_some()
+    }
+}
+
+/// Errors returned by `regionmaskx-core` operations.
+#[derive(Debug, Error)]
+pub enum CoreError {
+    #[error("invalid grid dimensions: {0}")]
+    InvalidGrid(String),
+    #[error("invalid polygon geometry: {0}")]
+    InvalidGeometry(String),
+    #[error("operation not yet implemented: {0}")]
+    Unimplemented(&'static str),
+}
+
+/// Pre-indexed region collection ready for repeated multi-grid masking and reduction.
+#[derive(Debug, Clone)]
+pub struct PreparedRegions {
+    arena: RegionArena,
+    spatial_index: spatial::RegionSpatialIndex,
+}
+
+impl PreparedRegions {
+    /// Builds spatial indices around `arena`.
+    pub fn new(arena: RegionArena) -> Result<Self, CoreError> {
+        let spatial_index = spatial::RegionSpatialIndex::build(&arena);
+        Ok(Self {
+            arena,
+            spatial_index,
+        })
+    }
+
+    pub fn arena(&self) -> &RegionArena {
+        &self.arena
+    }
+
+    pub fn spatial_index(&self) -> &spatial::RegionSpatialIndex {
+        &self.spatial_index
+    }
+
+    pub fn len(&self) -> usize {
+        self.arena.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.arena.is_empty()
+    }
+
+    /// Computes a compact 2D `i32` region-index mask (`-1` sentinel outside all regions)
+    /// over a 1D rectilinear `(lat, lon)` grid.
+    pub fn mask_rectilinear_i32(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        opts: MaskOptions,
+    ) -> Result<Vec<i32>, CoreError> {
+        scanline::mask_rectilinear_i32(self, lon, lat, opts)
+    }
+
+    /// Computes a 2D `i32` region-index mask directly into caller-allocated `out`.
+    pub fn mask_rectilinear_i32_into(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        opts: MaskOptions,
+        out: &mut [i32],
+    ) -> Result<(), CoreError> {
+        scanline::mask_rectilinear_i32_into(self, lon, lat, opts, out)
+    }
+
+    /// Computes a dense 3D `(region, lat, lon)` boolean (`0`/`1` `u8`) mask over a 1D rectilinear grid.
+    pub fn mask_rectilinear_3d_bool(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        opts: MaskOptions,
+    ) -> Result<Vec<u8>, CoreError> {
+        scanline::mask_rectilinear_3d_bool(self, lon, lat, opts)
+    }
+
+    /// Computes a dense 3D `(region, lat, lon)` boolean (`0`/`1` `u8`) mask directly into caller-allocated `out`.
+    pub fn mask_rectilinear_3d_bool_into(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        opts: MaskOptions,
+        out: &mut [u8],
+    ) -> Result<(), CoreError> {
+        scanline::mask_rectilinear_3d_bool_into(self, lon, lat, opts, out)
+    }
+
+    /// Computes an analytical 3D `(region, lat, lon)` fractional overlap mask (`f32`).
+    pub fn mask_rectilinear_3d_frac(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        opts: MaskOptions,
+    ) -> Result<Vec<f32>, CoreError> {
+        fractional::mask_rectilinear_3d_frac(self, lon, lat, opts)
+    }
+
+    /// Computes an analytical 3D `(region, lat, lon)` fractional overlap mask directly into caller-allocated `out`.
+    pub fn mask_rectilinear_3d_frac_into(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        opts: MaskOptions,
+        out: &mut [f32],
+    ) -> Result<(), CoreError> {
+        fractional::mask_rectilinear_3d_frac_into(self, lon, lat, opts, out)
+    }
+
+    /// Computes a CSR sparse 3D `(region, lat, lon)` mask.
+    pub fn mask_rectilinear_3d_sparse(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        fractional: bool,
+        opts: MaskOptions,
+    ) -> Result<SparseMask3D, CoreError> {
+        if fractional {
+            fractional::mask_rectilinear_3d_sparse_frac(self, lon, lat, opts)
+        } else {
+            scanline::mask_rectilinear_3d_sparse_bool(self, lon, lat, opts)
+        }
+    }
+
+    /// Computes a 2D `i32` region-index mask over a 2D curvilinear `(nlat, nlon)` grid.
+    pub fn mask_curvilinear_i32(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        shape: (usize, usize),
+        opts: MaskOptions,
+    ) -> Result<Vec<i32>, CoreError> {
+        unstructured::mask_curvilinear_i32(self, lon, lat, shape, opts)
+    }
+
+    /// Computes a 1D `i32` region-index mask over unstructured `(ncells,)` coordinates.
+    pub fn mask_unstructured_i32(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        opts: MaskOptions,
+    ) -> Result<Vec<i32>, CoreError> {
+        unstructured::mask_unstructured_i32(self, lon, lat, opts)
+    }
+
+    /// Executes a fused regional weighted reduction directly from raw `(leading, lat, lon)` data.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reduce_rectilinear_f64(
+        &self,
+        data: &[f64],
+        leading_len: usize,
+        lon: &[f64],
+        lat: &[f64],
+        weights: Option<&[f64]>,
+        kind: ReductionKind,
+        opts: MaskOptions,
+    ) -> Result<Vec<f64>, CoreError> {
+        reduce::reduce_rectilinear_f64(self, data, leading_len, lon, lat, weights, kind, opts)
+    }
+
+    /// Executes a fused regional weighted reduction from raw `(leading, lat, lon)` `f32` data.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reduce_rectilinear_f32(
+        &self,
+        data: &[f32],
+        leading_len: usize,
+        lon: &[f64],
+        lat: &[f64],
+        weights: Option<&[f64]>,
+        kind: ReductionKind,
+        opts: MaskOptions,
+    ) -> Result<Vec<f64>, CoreError> {
+        reduce::reduce_rectilinear_f32(self, data, leading_len, lon, lat, weights, kind, opts)
+    }
+
+    /// Builds a reusable sparse reduction plan over a 1D rectilinear grid.
+    pub fn build_rectilinear_reduction_plan(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        weights: Option<&[f64]>,
+        fractional: bool,
+        cos_lat: bool,
+        opts: MaskOptions,
+    ) -> Result<ReductionPlan, CoreError> {
+        ReductionPlan::build_rectilinear(self, lon, lat, weights, fractional, cos_lat, opts)
+    }
+
+    /// Builds a reusable sparse reduction plan over 1D unstructured `(ncells,)` coordinates.
+    pub fn build_unstructured_reduction_plan(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        weights: Option<&[f64]>,
+        cos_lat: bool,
+        opts: MaskOptions,
+    ) -> Result<ReductionPlan, CoreError> {
+        ReductionPlan::build_unstructured(self, lon, lat, weights, cos_lat, opts)
+    }
+
+    /// Builds a reusable sparse reduction plan over 2D curvilinear `(nlat, nlon)` coordinates.
+    pub fn build_curvilinear_reduction_plan(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        shape: (usize, usize),
+        weights: Option<&[f64]>,
+        cos_lat: bool,
+        opts: MaskOptions,
+    ) -> Result<ReductionPlan, CoreError> {
+        ReductionPlan::build_curvilinear(self, lon, lat, shape, weights, cos_lat, opts)
+    }
+}

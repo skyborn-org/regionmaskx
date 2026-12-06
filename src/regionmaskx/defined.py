@@ -1,0 +1,292 @@
+"""Lazy built-in region catalog and plugin provider registry (`regionmaskx.data_providers`)."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from importlib.metadata import entry_points
+from pathlib import Path
+from typing import Any
+
+from . import _regionmaskx_rs as _rs
+from .core import Regions
+from .options import get_options
+
+_CUSTOM_PROVIDERS: dict[str, Callable[[], Any]] = {}
+_ENTRY_POINTS_LOADED = False
+_CACHE: dict[str, Regions] = {}
+
+
+def _discover_entry_points() -> None:
+    global _ENTRY_POINTS_LOADED
+    if _ENTRY_POINTS_LOADED:
+        return
+    _ENTRY_POINTS_LOADED = True
+    try:
+        eps = entry_points(group="regionmaskx.data_providers")
+    except TypeError:  # pragma: no cover
+        eps = entry_points().get("regionmaskx.data_providers", ())
+    for ep in eps:
+        if ep.name not in _CUSTOM_PROVIDERS:
+            _CUSTOM_PROVIDERS[ep.name] = ep.load()
+
+
+def register_provider(name: str, loader: Callable[[], Any]) -> None:
+    """Register an external region pack provider (e.g., China standard boundary packs)."""
+    if not callable(loader):
+        raise TypeError("provider loader must be callable")
+    _CUSTOM_PROVIDERS[name] = loader
+    _CACHE.pop(f"provider:{name}", None)
+
+
+def list_providers() -> list[str]:
+    """List registered external region pack providers (including ``regionmaskx.data_providers`` entry points)."""
+    _discover_entry_points()
+    return sorted(_CUSTOM_PROVIDERS)
+
+
+def _load_dataset(
+    dataset_ids: str | tuple[str, ...],
+    *,
+    display_name: str,
+    overlap: bool,
+    fallback_source: str | None = None,
+) -> Regions:
+    candidates = (dataset_ids,) if isinstance(dataset_ids, str) else dataset_ids
+    cache_key = f"ds:{candidates[0]}"
+    if cache_key in _CACHE:
+        return _CACHE[cache_key]
+
+    data_dir = get_options().get("data_dir")
+    if data_dir:
+        base = Path(data_dir)
+        for ds_id in candidates:
+            for fname in (f"{ds_id}.rmx.zst", f"{ds_id.replace('.', '_')}.rmx.zst"):
+                p = base / fname
+                if p.is_file():
+                    reg = Regions.from_pack(p, dataset_id=ds_id, name=display_name, overlap=overlap)
+                    _CACHE[cache_key] = reg
+                    return reg
+            overlay = base / "overlay.rmx.zst"
+            if overlay.is_file():
+                try:
+                    reg = Regions.from_pack(
+                        overlay, dataset_id=ds_id, name=display_name, overlap=overlap
+                    )
+                    _CACHE[cache_key] = reg
+                    return reg
+                except KeyError:
+                    pass
+
+    available = set(_rs.list_builtin_datasets())
+    for ds_id in candidates:
+        if ds_id in available:
+            prep, meta = _rs.load_builtin_dataset(ds_id)
+            cols = meta.get("columns", {})
+            reg = Regions(
+                prep,
+                name=display_name,
+                source=fallback_source or f"regionmaskx built-in ({ds_id} v{meta.get('upstream_version', '?')})",
+                overlap=overlap,
+                crs=str(meta.get("crs", "EPSG:4326")),
+                metadata=cols,
+            )
+            _CACHE[cache_key] = reg
+            return reg
+
+    raise KeyError(
+        f"Dataset {candidates[0]!r} is not bundled in the core offline registry "
+        f"(available: {sorted(available)}). Install optional data pack or set REGIONMASKX_DATA_DIR."
+    )
+
+
+class _AR6Namespace:
+    @property
+    def all(self) -> Regions:
+        return _load_dataset(
+            ("ar6.all", "ar6_v4.all", "ar6"),
+            display_name="AR6 reference regions (all)",
+            overlap=False,
+            fallback_source="IPCC WGI v4 (Iturbide et al., 2020, CC BY 4.0)",
+        )
+
+    @property
+    def land(self) -> Regions:
+        return _load_dataset(
+            ("ar6.land", "ar6_v4.land"),
+            display_name="AR6 reference regions (land)",
+            overlap=False,
+            fallback_source="IPCC WGI v4 (Iturbide et al., 2020, CC BY 4.0)",
+        )
+
+    @property
+    def ocean(self) -> Regions:
+        return _load_dataset(
+            ("ar6.ocean", "ar6_v4.ocean"),
+            display_name="AR6 reference regions (ocean)",
+            overlap=False,
+            fallback_source="IPCC WGI v4 (Iturbide et al., 2020, CC BY 4.0)",
+        )
+
+    def __repr__(self) -> str:
+        return "<regionmaskx.defined_regions.ar6 (.all, .land, .ocean)>"
+
+
+class _NaturalEarthVersionNamespace:
+    __slots__ = ("_version", "_fallback_version")
+
+    def __init__(self, version: str, fallback_version: str | None = None) -> None:
+        self._version = version
+        self._fallback_version = fallback_version
+
+    def _candidates(self, layer: str) -> tuple[str, ...]:
+        out = [
+            f"natural_earth_{self._version}.{layer}",
+            f"natural_earth.{self._version}.{layer}",
+            f"ne_{self._version}.{layer}",
+        ]
+        if self._fallback_version:
+            out.extend(
+                [
+                    f"natural_earth_{self._fallback_version}.{layer}",
+                    f"natural_earth.{self._fallback_version}.{layer}",
+                ]
+            )
+        out.append(layer)
+        return tuple(out)
+
+    @property
+    def countries_110(self) -> Regions:
+        return _load_dataset(
+            self._candidates("countries_110"),
+            display_name=f"Natural Earth {self._version} countries 110m",
+            overlap=False,
+        )
+
+    @property
+    def land_110(self) -> Regions:
+        return _load_dataset(
+            self._candidates("land_110"),
+            display_name=f"Natural Earth {self._version} land 110m",
+            overlap=False,
+        )
+
+    @property
+    def countries_50(self) -> Regions:
+        return _load_dataset(
+            self._candidates("countries_50"),
+            display_name=f"Natural Earth {self._version} countries 50m",
+            overlap=False,
+        )
+
+    @property
+    def land_50(self) -> Regions:
+        return _load_dataset(
+            self._candidates("land_50"),
+            display_name=f"Natural Earth {self._version} land 50m",
+            overlap=False,
+        )
+
+    @property
+    def ocean_basins_50(self) -> Regions:
+        return _load_dataset(
+            self._candidates("ocean_basins_50"),
+            display_name=f"Natural Earth {self._version} ocean basins 50m",
+            overlap=False,
+        )
+
+    @property
+    def us_states_50(self) -> Regions:
+        return _load_dataset(
+            self._candidates("us_states_50"),
+            display_name=f"Natural Earth {self._version} US states 50m",
+            overlap=False,
+        )
+
+    @property
+    def countries_10(self) -> Regions:
+        return _load_dataset(
+            self._candidates("countries_10"),
+            display_name=f"Natural Earth {self._version} countries 10m",
+            overlap=False,
+        )
+
+    @property
+    def land_10(self) -> Regions:
+        return _load_dataset(
+            self._candidates("land_10"),
+            display_name=f"Natural Earth {self._version} land 10m",
+            overlap=False,
+        )
+
+    @property
+    def us_states_10(self) -> Regions:
+        return _load_dataset(
+            self._candidates("us_states_10"),
+            display_name=f"Natural Earth {self._version} US states 10m",
+            overlap=False,
+        )
+
+    def __repr__(self) -> str:
+        return f"<regionmaskx.defined_regions.natural_earth_{self._version}>"
+
+
+class _DefinedRegions:
+    """Offline-first built-in climate/Natural Earth regions and extensible provider registry."""
+
+    def __init__(self) -> None:
+        self.ar6 = _AR6Namespace()
+        self.natural_earth_v5_1_2 = _NaturalEarthVersionNamespace("v5_1_2")
+        self.natural_earth_v5_0_0 = _NaturalEarthVersionNamespace("v5_0_0", fallback_version="v5_1_2")
+        self.natural_earth = self.natural_earth_v5_1_2
+
+    @property
+    def giorgi(self) -> Regions:
+        return _load_dataset(
+            "giorgi",
+            display_name="Giorgi reference regions",
+            overlap=False,
+            fallback_source="Giorgi & Francisco (2000)",
+        )
+
+    @property
+    def srex(self) -> Regions:
+        return _load_dataset(
+            "srex",
+            display_name="SREX reference regions",
+            overlap=False,
+            fallback_source="Seneviratne et al. (2012)",
+        )
+
+    @property
+    def prudence(self) -> Regions:
+        return _load_dataset(
+            "prudence",
+            display_name="PRUDENCE European regions",
+            overlap=True,
+            fallback_source="Christensen & Christensen (2007)",
+        )
+
+    def __getattr__(self, name: str) -> Any:
+        _discover_entry_points()
+        loader = _CUSTOM_PROVIDERS.get(name)
+        if loader is not None:
+            cache_key = f"provider:{name}"
+            if cache_key not in _CACHE:
+                res = loader()
+                _CACHE[cache_key] = res
+            return _CACHE[cache_key]
+        raise AttributeError(
+            f"'defined_regions' has no dataset or provider {name!r}; "
+            f"registered providers: {list_providers()}"
+        )
+
+    def __repr__(self) -> str:
+        providers = list_providers()
+        extra = f", providers={providers}" if providers else ""
+        return (
+            "<regionmaskx.defined_regions: giorgi, srex, prudence, ar6, "
+            f"natural_earth, natural_earth_v5_1_2, natural_earth_v5_0_0{extra}>"
+        )
+
+
+defined_regions = _DefinedRegions()

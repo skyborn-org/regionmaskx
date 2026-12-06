@@ -1,0 +1,12 @@
+[package]
+name = "regionmaskx-registry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Embedded RMXR v1 built-in region registry and dataset lookup engine for regionmaskx"
+
+[dependencies]
+regionmaskx-defc = { workspace = true }
+thiserror = { workspace = true }

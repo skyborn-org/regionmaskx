@@ -1,0 +1,321 @@
+//! Fused zero-copy regional reductions supporting both `f32` and `f64` contiguous
+//! and non-contiguous/strided (e.g. transposed MODIS `(Time, Lon, Lat)`) arrays.
+
+use rayon::prelude::*;
+use regionmaskx_core::{
+    CoreError, MaskOptions, PreparedRegions, ReductionKind, ReductionPlan, SampleFloat,
+    SparseMask3D,
+};
+
+/// Extends `SampleFloat` to dispatch directly to `ReductionPlan::reduce_{f64,f32}`.
+pub trait PySampleFloat: SampleFloat {
+    fn reduce_plan(
+        plan: &ReductionPlan,
+        data: &[Self],
+        leading_len: usize,
+        kind: ReductionKind,
+        parallel: bool,
+    ) -> Result<Vec<f64>, CoreError>;
+}
+
+impl PySampleFloat for f64 {
+    #[inline]
+    fn reduce_plan(
+        plan: &ReductionPlan,
+        data: &[Self],
+        leading_len: usize,
+        kind: ReductionKind,
+        parallel: bool,
+    ) -> Result<Vec<f64>, CoreError> {
+        plan.reduce_f64(data, leading_len, kind, parallel)
+    }
+}
+
+impl PySampleFloat for f32 {
+    #[inline]
+    fn reduce_plan(
+        plan: &ReductionPlan,
+        data: &[Self],
+        leading_len: usize,
+        kind: ReductionKind,
+        parallel: bool,
+    ) -> Result<Vec<f64>, CoreError> {
+        plan.reduce_f32(data, leading_len, kind, parallel)
+    }
+}
+
+/// Minimum total elements before releasing GIL and running parallel reduction.
+pub const REDUCE_PAR_THRESHOLD: usize = 16_384;
+const INTRA_REGION_CHUNK: usize = 16_384;
+
+/// Thread-safe read-only raw pointer wrapper for zero-copy strided NumPy array views
+/// inside `py.detach(...)` while the GIL-held `PyReadonlyArrayDyn` borrows remain alive.
+#[derive(Clone, Copy)]
+pub struct SendConstPtr<T>(pub *const T);
+
+// SAFETY: Only constructed from a valid NumPy array view whose backing buffer remains
+// immutable and alive for the duration of `py.detach(...)`.
+unsafe impl<T> Send for SendConstPtr<T> {}
+unsafe impl<T> Sync for SendConstPtr<T> {}
+
+impl<T: Copy> SendConstPtr<T> {
+    /// Reads element at signed element offset `off` from base pointer.
+    ///
+    /// # Safety
+    /// Caller must ensure `base + off` is within the bounds of the underlying NumPy buffer.
+    #[inline]
+    pub unsafe fn read_at(self, off: isize) -> T {
+        unsafe { *self.0.offset(off) }
+    }
+}
+
+/// Computes element offsets for each flattened leading-dimension slice given arbitrary strides.
+pub fn compute_leading_offsets(leading_shape: &[usize], leading_strides: &[isize]) -> Vec<isize> {
+    if leading_shape.is_empty() {
+        return vec![0];
+    }
+    let leading_len: usize = leading_shape.iter().product();
+    if leading_len == 0 {
+        return Vec::new();
+    }
+    let nd = leading_shape.len();
+    let mut offsets = Vec::with_capacity(leading_len);
+    let mut idx = vec![0usize; nd];
+    for _ in 0..leading_len {
+        let mut off = 0isize;
+        for d in 0..nd {
+            off += (idx[d] as isize) * leading_strides[d];
+        }
+        offsets.push(off);
+        for d in (0..nd).rev() {
+            idx[d] += 1;
+            if idx[d] < leading_shape[d] {
+                break;
+            }
+            idx[d] = 0;
+        }
+    }
+    offsets
+}
+
+#[inline]
+fn finalize_reduction(val_acc: f64, w_acc: f64, count: usize, kind: ReductionKind) -> f64 {
+    match kind {
+        ReductionKind::Mean => {
+            if count == 0 || w_acc == 0.0 {
+                f64::NAN
+            } else {
+                val_acc / w_acc
+            }
+        }
+        ReductionKind::Sum => {
+            if count == 0 {
+                0.0
+            } else {
+                val_acc
+            }
+        }
+        ReductionKind::Count => count as f64,
+    }
+}
+
+/// Executes a fused reduction directly over a non-contiguous/strided `(..., n_cells)` NumPy view
+/// touching ONLY the active masked cells in `plan` (zero full-array copy).
+///
+/// # Safety
+/// `base_ptr` must point to element `[0, ...]` of a valid array whose elements at
+/// `lead_off + spatial_offsets[k]` are all in-bounds and immutable for the call duration.
+pub unsafe fn reduce_plan_strided<T: SampleFloat>(
+    plan: &ReductionPlan,
+    base_ptr: SendConstPtr<T>,
+    leading_offsets: &[isize],
+    spatial_offsets: &[isize],
+    kind: ReductionKind,
+    parallel: bool,
+) -> Vec<f64> {
+    let leading_len = leading_offsets.len();
+    let n_regions = plan.n_regions;
+    let mut out = vec![0.0_f64; leading_len * n_regions];
+    if leading_len == 0 || n_regions == 0 {
+        return out;
+    }
+
+    let reduce_region_seq = |lead_off: isize, r: usize| -> f64 {
+        let start = plan.indptr[r];
+        let end = plan.indptr[r + 1];
+        let mut val_acc = 0.0_f64;
+        let mut w_acc = 0.0_f64;
+        let mut count = 0usize;
+        for (&sp_off, &w) in spatial_offsets[start..end]
+            .iter()
+            .zip(&plan.weights[start..end])
+        {
+            let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
+            if x.is_finite() {
+                val_acc += x * w;
+                w_acc += w;
+                count += 1;
+            }
+        }
+        finalize_reduction(val_acc, w_acc, count, kind)
+    };
+
+    let threads = rayon::current_num_threads();
+    let use_par = parallel && threads > 1;
+
+    if use_par && leading_len >= threads.max(4) {
+        out.par_chunks_mut(n_regions)
+            .zip(leading_offsets.par_iter())
+            .for_each(|(row_out, &lead_off)| {
+                for (r, slot) in row_out.iter_mut().enumerate() {
+                    *slot = reduce_region_seq(lead_off, r);
+                }
+            });
+    } else if use_par && plan.nnz() >= REDUCE_PAR_THRESHOLD {
+        if n_regions >= 2 * threads {
+            for (lead_idx, &lead_off) in leading_offsets.iter().enumerate() {
+                let row_out = &mut out[lead_idx * n_regions..(lead_idx + 1) * n_regions];
+                row_out.par_iter_mut().enumerate().for_each(|(r, slot)| {
+                    *slot = reduce_region_seq(lead_off, r);
+                });
+            }
+        } else {
+            for (lead_idx, &lead_off) in leading_offsets.iter().enumerate() {
+                let row_out = &mut out[lead_idx * n_regions..(lead_idx + 1) * n_regions];
+                for (r, slot) in row_out.iter_mut().enumerate() {
+                    let start = plan.indptr[r];
+                    let end = plan.indptr[r + 1];
+                    let len = end - start;
+                    if len >= INTRA_REGION_CHUNK * 2 {
+                        let sp_slice = &spatial_offsets[start..end];
+                        let w_slice = &plan.weights[start..end];
+                        let (val_acc, w_acc, count) = sp_slice
+                            .par_chunks(INTRA_REGION_CHUNK)
+                            .zip(w_slice.par_chunks(INTRA_REGION_CHUNK))
+                            .map(|(sp_c, w_c)| {
+                                let mut va = 0.0_f64;
+                                let mut wa = 0.0_f64;
+                                let mut cnt = 0usize;
+                                for (&sp_off, &w) in sp_c.iter().zip(w_c.iter()) {
+                                    let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
+                                    if x.is_finite() {
+                                        va += x * w;
+                                        wa += w;
+                                        cnt += 1;
+                                    }
+                                }
+                                (va, wa, cnt)
+                            })
+                            .reduce(
+                                || (0.0_f64, 0.0_f64, 0usize),
+                                |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2),
+                            );
+                        *slot = finalize_reduction(val_acc, w_acc, count, kind);
+                    } else {
+                        *slot = reduce_region_seq(lead_off, r);
+                    }
+                }
+            }
+        }
+    } else {
+        for (lead_idx, &lead_off) in leading_offsets.iter().enumerate() {
+            let row_out = &mut out[lead_idx * n_regions..(lead_idx + 1) * n_regions];
+            for (r, slot) in row_out.iter_mut().enumerate() {
+                *slot = reduce_region_seq(lead_off, r);
+            }
+        }
+    }
+
+    out
+}
+
+/// Precomputes strided spatial element offsets for a rectilinear `(n_lat, n_lon)` `ReductionPlan`.
+pub fn rectilinear_spatial_offsets(
+    plan: &ReductionPlan,
+    n_lon: usize,
+    s_lat: isize,
+    s_lon: isize,
+) -> Vec<isize> {
+    let n_lon_i = n_lon as isize;
+    let mut offsets = Vec::with_capacity(plan.nnz());
+    for &cell in &plan.cell_indices {
+        let c = cell as isize;
+        let lat_i = c / n_lon_i;
+        let lon_i = c % n_lon_i;
+        offsets.push(lat_i * s_lat + lon_i * s_lon);
+    }
+    offsets
+}
+
+/// Precomputes strided spatial element offsets for a 1D `(n_cells,)` `ReductionPlan`.
+pub fn unstructured_spatial_offsets(plan: &ReductionPlan, s_cell: isize) -> Vec<isize> {
+    let mut offsets = Vec::with_capacity(plan.nnz());
+    for &cell in &plan.cell_indices {
+        offsets.push((cell as isize) * s_cell);
+    }
+    offsets
+}
+
+/// Reduces contiguous `f64` `data` of shape `(leading_len, n_lat, n_lon)` over rectilinear grids.
+#[allow(clippy::too_many_arguments)]
+pub fn reduce_rectilinear_f64_slice(
+    regions: &PreparedRegions,
+    data: &[f64],
+    leading_len: usize,
+    lon: &[f64],
+    lat: &[f64],
+    weights_2d: Option<&[f64]>,
+    kind: ReductionKind,
+    fractional: bool,
+    opts: MaskOptions,
+) -> Result<Vec<f64>, String> {
+    if !fractional {
+        return regions
+            .reduce_rectilinear_f64(data, leading_len, lon, lat, weights_2d, kind, opts)
+            .map_err(|e| e.to_string());
+    }
+    let plan = regions
+        .build_rectilinear_reduction_plan(lon, lat, weights_2d, true, false, opts)
+        .map_err(|e| e.to_string())?;
+    plan.reduce_f64(data, leading_len, kind, opts.parallel)
+        .map_err(|e| e.to_string())
+}
+
+/// Reduces contiguous `f32` `data` of shape `(leading_len, n_lat, n_lon)` directly using `f64` accumulators.
+#[allow(clippy::too_many_arguments)]
+pub fn reduce_rectilinear_f32_slice(
+    regions: &PreparedRegions,
+    data: &[f32],
+    leading_len: usize,
+    lon: &[f64],
+    lat: &[f64],
+    weights_2d: Option<&[f64]>,
+    kind: ReductionKind,
+    fractional: bool,
+    opts: MaskOptions,
+) -> Result<Vec<f64>, String> {
+    if !fractional {
+        return regions
+            .reduce_rectilinear_f32(data, leading_len, lon, lat, weights_2d, kind, opts)
+            .map_err(|e| e.to_string());
+    }
+    let plan = regions
+        .build_rectilinear_reduction_plan(lon, lat, weights_2d, true, false, opts)
+        .map_err(|e| e.to_string())?;
+    plan.reduce_f32(data, leading_len, kind, opts.parallel)
+        .map_err(|e| e.to_string())
+}
+
+/// Runs fused CSR sparse regional reduction over contiguous `(leading_len, spatial_len)` slices.
+pub fn reduce_with_sparse_slice<T: PySampleFloat>(
+    sparse: &SparseMask3D,
+    data: &[T],
+    leading_len: usize,
+    weights_2d: Option<&[f64]>,
+    kind: ReductionKind,
+    parallel: bool,
+) -> Result<Vec<f64>, String> {
+    let plan = ReductionPlan::from_sparse_mask(sparse, None, weights_2d, false)
+        .map_err(|e| e.to_string())?;
+    T::reduce_plan(&plan, data, leading_len, kind, parallel).map_err(|e| e.to_string())
+}

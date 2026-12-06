@@ -1,0 +1,1148 @@
+//! Pure-Rust geometry ingestion into `regionmaskx_core::RegionArena`:
+//! `__geo_interface__`, WKB, GeoJSON, Shapefile, `RMXR` datasets, subset, and union.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use geojson::{Feature, GeoJson, GeometryValue, JsonObject};
+use numpy::{PyReadonlyArray2, PyUntypedArrayMethods};
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::{PyAnyMethods, PyByteArray, PyBytes, PyDict, PySequence};
+use regionmaskx_core::geometry::{compute_bbox, ring_signed_area};
+use regionmaskx_core::{BBox, PoleMode, PolygonPart, RegionArena, RegionRecord, RingMeta};
+use regionmaskx_defc::{
+    EncodedDataset, PART_FLAG_ANTIMERIDIAN, PART_FLAG_POLE_NORTH, PART_FLAG_POLE_SOUTH,
+};
+use shapefile::{PolygonRing, Shape};
+
+use crate::geo::gcj02_to_wgs84_point;
+
+/// Extra stringified metadata columns preserved alongside region geometries.
+pub type MetadataColumns = HashMap<String, Vec<Option<String>>>;
+
+/// In-progress polygon part before packing into `RegionArena`.
+pub struct RawPart {
+    /// Rings in this part: `(lons, lats, is_hole)`. First ring is exterior.
+    pub rings: Vec<(Vec<f64>, Vec<f64>, bool)>,
+    pub explicit_pole: Option<PoleMode>,
+    pub explicit_antimeridian: Option<bool>,
+}
+
+/// Computes polygon centroid `(lon, lat)` from its exterior ring, falling back to bbox center.
+fn ring_centroid(lons: &[f64], lats: &[f64], bbox: BBox) -> (f64, f64) {
+    let n = lons.len();
+    if n < 3 {
+        return (
+            0.5 * (bbox.min_lon + bbox.max_lon),
+            0.5 * (bbox.min_lat + bbox.max_lat),
+        );
+    }
+    let mut area2 = 0.0_f64;
+    let mut cx = 0.0_f64;
+    let mut cy = 0.0_f64;
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let cross = lons[i] * lats[j] - lons[j] * lats[i];
+        area2 += cross;
+        cx += (lons[i] + lons[j]) * cross;
+        cy += (lats[i] + lats[j]) * cross;
+    }
+    if area2.abs() < 1e-12 {
+        (
+            0.5 * (bbox.min_lon + bbox.max_lon),
+            0.5 * (bbox.min_lat + bbox.max_lat),
+        )
+    } else {
+        let factor = 1.0 / (3.0 * area2);
+        (cx * factor, cy * factor)
+    }
+}
+
+fn ensure_closed_ring(lons: &mut Vec<f64>, lats: &mut Vec<f64>) {
+    if lons.len() >= 3 && (lons[0] != lons[lons.len() - 1] || lats[0] != lats[lats.len() - 1]) {
+        lons.push(lons[0]);
+        lats.push(lats[0]);
+    }
+}
+
+fn apply_gcj02_transform(lons: &mut [f64], lats: &mut [f64]) {
+    for (x, y) in lons.iter_mut().zip(lats.iter_mut()) {
+        let (wx, wy) = gcj02_to_wgs84_point(*x, *y);
+        *x = wx;
+        *y = wy;
+    }
+}
+
+fn infer_antimeridian(lons: &[f64]) -> bool {
+    for w in lons.windows(2) {
+        if (w[1] - w[0]).abs() > 180.0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn infer_pole_from_ring(lons: &[f64], lats: &[f64], bbox: BBox) -> PoleMode {
+    let span = bbox.max_lon - bbox.min_lon;
+    if span < 300.0 || lons.len() < 4 {
+        return PoleMode::None;
+    }
+    let has_north = bbox.max_lat >= 89.5;
+    let has_south = bbox.min_lat <= -89.5;
+    // If ring spans nearly full 360° and reaches a pole, verify winding/pole contact.
+    let mut unwrapped_sum = 0.0_f64;
+    for w in lons.windows(2) {
+        let mut d = w[1] - w[0];
+        if d > 180.0 {
+            d -= 360.0;
+        } else if d < -180.0 {
+            d += 360.0;
+        }
+        unwrapped_sum += d;
+    }
+    let _ = lats;
+    if unwrapped_sum.abs() > 300.0 {
+        match (has_north, has_south) {
+            (true, true) => PoleMode::Both,
+            (true, false) => PoleMode::North,
+            (false, true) => PoleMode::South,
+            (false, false) => PoleMode::None,
+        }
+    } else {
+        PoleMode::None
+    }
+}
+
+fn union_bbox(a: Option<BBox>, b: BBox) -> BBox {
+    match a {
+        None => b,
+        Some(prev) => BBox::new(
+            prev.min_lon.min(b.min_lon),
+            prev.min_lat.min(b.min_lat),
+            prev.max_lon.max(b.max_lon),
+            prev.max_lat.max(b.max_lat),
+        ),
+    }
+}
+
+/// Appends one logical region (with one or more `RawPart`s) into `arena`.
+#[allow(clippy::too_many_arguments)]
+pub fn push_region_parts(
+    arena: &mut RegionArena,
+    number: i32,
+    name: String,
+    abbrev: String,
+    iso_a3: Option<String>,
+    mut parts: Vec<RawPart>,
+    convert_gcj02: bool,
+) -> Result<(), String> {
+    let region_idx = arena.regions.len() as u32;
+    let part_start = arena.parts.len() as u32;
+    let mut region_bbox: Option<BBox> = None;
+    let mut best_area = -1.0_f64;
+    let mut centroid = (0.0_f64, 0.0_f64);
+
+    for part in &mut parts {
+        if part.rings.is_empty() {
+            continue;
+        }
+        let ring_start = arena.rings.len() as u32;
+        let mut part_bbox: Option<BBox> = None;
+        let mut part_antimeridian = part.explicit_antimeridian.unwrap_or(false);
+        let mut part_pole = part.explicit_pole.unwrap_or(PoleMode::None);
+
+        for (ring_i, (lons, lats, is_hole)) in part.rings.iter_mut().enumerate() {
+            if lons.len() != lats.len() {
+                return Err(format!(
+                    "ring coordinate length mismatch: {} != {}",
+                    lons.len(),
+                    lats.len()
+                ));
+            }
+            if lons.len() < 3 {
+                continue;
+            }
+            if convert_gcj02 {
+                apply_gcj02_transform(lons, lats);
+            }
+            ensure_closed_ring(lons, lats);
+
+            let rbox = compute_bbox(lons, lats)
+                .ok_or_else(|| "empty ring after validation".to_string())?;
+            if part.explicit_antimeridian.is_none() && infer_antimeridian(lons) {
+                part_antimeridian = true;
+            }
+            if ring_i == 0 && part.explicit_pole.is_none() {
+                part_pole = infer_pole_from_ring(lons, lats, rbox);
+            }
+            if ring_i == 0 && !*is_hole {
+                let area = ring_signed_area(lons, lats).abs();
+                if area > best_area {
+                    best_area = area;
+                    centroid = ring_centroid(lons, lats, rbox);
+                }
+            }
+            part_bbox = Some(union_bbox(part_bbox, rbox));
+
+            let vertex_start = arena.lons.len() as u32;
+            let vertex_len = lons.len() as u32;
+            arena.lons.extend_from_slice(lons);
+            arena.lats.extend_from_slice(lats);
+            arena.rings.push(RingMeta {
+                vertex_start,
+                vertex_len,
+                is_hole: *is_hole,
+                bbox: rbox,
+            });
+        }
+
+        let ring_count = (arena.rings.len() as u32) - ring_start;
+        if ring_count == 0 {
+            continue;
+        }
+        let pbox = part_bbox.unwrap_or(BBox::new(0.0, 0.0, 0.0, 0.0));
+        region_bbox = Some(union_bbox(region_bbox, pbox));
+        arena.parts.push(PolygonPart {
+            region_idx,
+            ring_start,
+            ring_count,
+            bbox: pbox,
+            pole_mode: part_pole,
+            crosses_antimeridian: part_antimeridian,
+        });
+    }
+
+    let part_count = (arena.parts.len() as u32) - part_start;
+    let final_bbox = region_bbox.unwrap_or(BBox::new(0.0, 0.0, 0.0, 0.0));
+    if best_area < 0.0 {
+        centroid = (
+            0.5 * (final_bbox.min_lon + final_bbox.max_lon),
+            0.5 * (final_bbox.min_lat + final_bbox.max_lat),
+        );
+    }
+
+    arena.regions.push(RegionRecord {
+        number,
+        name,
+        abbrev,
+        iso_a3,
+        part_start,
+        part_count,
+        bbox: final_bbox,
+        centroid_lon: centroid.0,
+        centroid_lat: centroid.1,
+    });
+    Ok(())
+}
+
+/// Decodes an `EncodedDataset` from `RMXR` v1 into a `RegionArena`.
+pub fn arena_from_encoded_dataset(ds: &EncodedDataset) -> Result<RegionArena, String> {
+    let mut arena = RegionArena::new();
+    let inv_scale = if ds.header.quant_scale > 0.0 {
+        1.0 / ds.header.quant_scale
+    } else {
+        return Err("invalid zero quant_scale in RMXR dataset".to_string());
+    };
+
+    for r in &ds.regions {
+        let p_start = r.part_start as usize;
+        let p_end = p_start.saturating_add(r.part_count as usize);
+        let part_slice = ds
+            .parts
+            .get(p_start..p_end)
+            .ok_or_else(|| format!("out-of-bounds part slice for region `{}`", r.name))?;
+
+        let mut raw_parts = Vec::with_capacity(part_slice.len());
+        for p in part_slice {
+            let rg_start = p.ring_start as usize;
+            let rg_end = rg_start.saturating_add(p.ring_count as usize);
+            let ring_slice = ds
+                .rings
+                .get(rg_start..rg_end)
+                .ok_or_else(|| format!("out-of-bounds ring slice for region `{}`", r.name))?;
+
+            let mut decoded_rings = Vec::with_capacity(ring_slice.len());
+            for ring in ring_slice {
+                let n = 1 + ring.delta_lons.len();
+                let mut lons = Vec::with_capacity(n + 1);
+                let mut lats = Vec::with_capacity(n + 1);
+                let mut qx = ring.origin_lon_q as i64;
+                let mut qy = ring.origin_lat_q as i64;
+                lons.push(qx as f64 * inv_scale);
+                lats.push(qy as f64 * inv_scale);
+                for (&dx, &dy) in ring.delta_lons.iter().zip(ring.delta_lats.iter()) {
+                    qx += dx as i64;
+                    qy += dy as i64;
+                    lons.push(qx as f64 * inv_scale);
+                    lats.push(qy as f64 * inv_scale);
+                }
+                decoded_rings.push((lons, lats, ring.is_hole));
+            }
+
+            let north = (p.flags & PART_FLAG_POLE_NORTH) != 0;
+            let south = (p.flags & PART_FLAG_POLE_SOUTH) != 0;
+            let pole_mode = match (north, south) {
+                (true, true) => PoleMode::Both,
+                (true, false) => PoleMode::North,
+                (false, true) => PoleMode::South,
+                (false, false) => PoleMode::None,
+            };
+            raw_parts.push(RawPart {
+                rings: decoded_rings,
+                explicit_pole: Some(pole_mode),
+                explicit_antimeridian: Some((p.flags & PART_FLAG_ANTIMERIDIAN) != 0),
+            });
+        }
+
+        push_region_parts(
+            &mut arena,
+            r.number,
+            r.name.clone(),
+            r.abbrev.clone(),
+            r.iso_a3.clone(),
+            raw_parts,
+            false,
+        )?;
+        // Preserve canonical quantized centroid from RMXR header if present.
+        if let Some(rec) = arena.regions.last_mut() {
+            if r.centroid_q != [0, 0] || (r.bbox_q[0] <= 0 && r.bbox_q[2] >= 0) {
+                rec.centroid_lon = r.centroid_q[0] as f64 * inv_scale;
+                rec.centroid_lat = r.centroid_q[1] as f64 * inv_scale;
+            }
+        }
+    }
+    Ok(arena)
+}
+
+/// Builds a subset `RegionArena` preserving region order in `indices`.
+pub fn arena_subset(src: &RegionArena, indices: &[usize]) -> Result<RegionArena, String> {
+    let mut out = RegionArena::new();
+    for &idx in indices {
+        let rec = src
+            .regions
+            .get(idx)
+            .ok_or_else(|| format!("region index {idx} out of range"))?;
+        let p_start = rec.part_start as usize;
+        let p_end = p_start + rec.part_count as usize;
+        let mut raw_parts = Vec::with_capacity(rec.part_count as usize);
+        for p in &src.parts[p_start..p_end] {
+            let rg_start = p.ring_start as usize;
+            let rg_end = rg_start + p.ring_count as usize;
+            let mut rings = Vec::with_capacity(p.ring_count as usize);
+            for rg_idx in rg_start..rg_end {
+                let meta = &src.rings[rg_idx];
+                let (lons, lats) = src
+                    .ring_coords(rg_idx)
+                    .ok_or_else(|| "corrupt ring span in RegionArena".to_string())?;
+                rings.push((lons.to_vec(), lats.to_vec(), meta.is_hole));
+            }
+            raw_parts.push(RawPart {
+                rings,
+                explicit_pole: Some(p.pole_mode),
+                explicit_antimeridian: Some(p.crosses_antimeridian),
+            });
+        }
+        push_region_parts(
+            &mut out,
+            rec.number,
+            rec.name.clone(),
+            rec.abbrev.clone(),
+            rec.iso_a3.clone(),
+            raw_parts,
+            false,
+        )?;
+        if let Some(dst_rec) = out.regions.last_mut() {
+            dst_rec.centroid_lon = rec.centroid_lon;
+            dst_rec.centroid_lat = rec.centroid_lat;
+        }
+    }
+    Ok(out)
+}
+
+/// Combines two `RegionArena`s into a single `RegionArena` (preserving all regions).
+pub fn arena_union(a: &RegionArena, b: &RegionArena, numbers: &[i32]) -> Result<RegionArena, String> {
+    let total = a.len() + b.len();
+    if numbers.len() != total {
+        return Err(format!(
+            "numbers length {} does not match combined region count {}",
+            numbers.len(),
+            total
+        ));
+    }
+    let mut out = RegionArena::new();
+    let mut cursor = 0usize;
+    for src in [a, b] {
+        for idx in 0..src.len() {
+            let rec = &src.regions[idx];
+            let p_start = rec.part_start as usize;
+            let p_end = p_start + rec.part_count as usize;
+            let mut raw_parts = Vec::with_capacity(rec.part_count as usize);
+            for p in &src.parts[p_start..p_end] {
+                let rg_start = p.ring_start as usize;
+                let rg_end = rg_start + p.ring_count as usize;
+                let mut rings = Vec::with_capacity(p.ring_count as usize);
+                for rg_idx in rg_start..rg_end {
+                    let meta = &src.rings[rg_idx];
+                    let (lons, lats) = src
+                        .ring_coords(rg_idx)
+                        .ok_or_else(|| "corrupt ring span in RegionArena".to_string())?;
+                    rings.push((lons.to_vec(), lats.to_vec(), meta.is_hole));
+                }
+                raw_parts.push(RawPart {
+                    rings,
+                    explicit_pole: Some(p.pole_mode),
+                    explicit_antimeridian: Some(p.crosses_antimeridian),
+                });
+            }
+            push_region_parts(
+                &mut out,
+                numbers[cursor],
+                rec.name.clone(),
+                rec.abbrev.clone(),
+                rec.iso_a3.clone(),
+                raw_parts,
+                false,
+            )?;
+            if let Some(dst_rec) = out.regions.last_mut() {
+                dst_rec.centroid_lon = rec.centroid_lon;
+                dst_rec.centroid_lat = rec.centroid_lat;
+            }
+            cursor += 1;
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust WKB parser
+// ---------------------------------------------------------------------------
+
+struct WkbReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> WkbReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn read_u8(&mut self) -> Result<u8, String> {
+        let b = *self
+            .data
+            .get(self.pos)
+            .ok_or_else(|| "unexpected EOF reading WKB byte".to_string())?;
+        self.pos += 1;
+        Ok(b)
+    }
+
+    fn read_u32(&mut self, le: bool) -> Result<u32, String> {
+        let slice = self
+            .data
+            .get(self.pos..self.pos + 4)
+            .ok_or_else(|| "unexpected EOF reading WKB u32".to_string())?;
+        self.pos += 4;
+        let arr: [u8; 4] = slice.try_into().unwrap();
+        Ok(if le {
+            u32::from_le_bytes(arr)
+        } else {
+            u32::from_be_bytes(arr)
+        })
+    }
+
+    fn read_f64(&mut self, le: bool) -> Result<f64, String> {
+        let slice = self
+            .data
+            .get(self.pos..self.pos + 8)
+            .ok_or_else(|| "unexpected EOF reading WKB f64".to_string())?;
+        self.pos += 8;
+        let arr: [u8; 8] = slice.try_into().unwrap();
+        Ok(if le {
+            f64::from_le_bytes(arr)
+        } else {
+            f64::from_be_bytes(arr)
+        })
+    }
+
+    fn parse_ring(&mut self, le: bool, dims: usize) -> Result<(Vec<f64>, Vec<f64>), String> {
+        let n_pts = self.read_u32(le)? as usize;
+        let mut lons = Vec::with_capacity(n_pts);
+        let mut lats = Vec::with_capacity(n_pts);
+        for _ in 0..n_pts {
+            let x = self.read_f64(le)?;
+            let y = self.read_f64(le)?;
+            for _ in 2..dims {
+                let _ = self.read_f64(le)?;
+            }
+            lons.push(x);
+            lats.push(y);
+        }
+        Ok((lons, lats))
+    }
+
+    fn parse_polygon(&mut self, le: bool, dims: usize) -> Result<RawPart, String> {
+        let n_rings = self.read_u32(le)? as usize;
+        let mut rings = Vec::with_capacity(n_rings);
+        for idx in 0..n_rings {
+            let (lons, lats) = self.parse_ring(le, dims)?;
+            rings.push((lons, lats, idx > 0));
+        }
+        Ok(RawPart {
+            rings,
+            explicit_pole: None,
+            explicit_antimeridian: None,
+        })
+    }
+
+    fn parse_geometry(&mut self, out: &mut Vec<RawPart>) -> Result<(), String> {
+        let order = self.read_u8()?;
+        let le = match order {
+            0 => false,
+            1 => true,
+            _ => return Err(format!("invalid WKB byte order: {order}")),
+        };
+        let raw_type = self.read_u32(le)?;
+
+        // Handle EWKB flags (PostGIS/Shapely) + ISO Z/M/ZM (+1000/+2000/+3000)
+        let has_ewkb_z = (raw_type & 0x8000_0000) != 0;
+        let has_ewkb_m = (raw_type & 0x4000_0000) != 0;
+        let has_ewkb_srid = (raw_type & 0x2000_0000) != 0;
+        if has_ewkb_srid {
+            let _srid = self.read_u32(le)?;
+        }
+        let masked = raw_type & 0x0FFF_FFFF;
+        let iso_dim_flag = masked / 1000;
+        let base_type = masked % 1000;
+
+        let dims = if has_ewkb_z || has_ewkb_m {
+            2 + usize::from(has_ewkb_z) + usize::from(has_ewkb_m)
+        } else {
+            match iso_dim_flag {
+                0 => 2,
+                1 | 2 => 3,
+                3 => 4,
+                _ => 2,
+            }
+        };
+
+        match base_type {
+            3 => {
+                // Polygon
+                out.push(self.parse_polygon(le, dims)?);
+            }
+            6 | 7 => {
+                // MultiPolygon or GeometryCollection
+                let count = self.read_u32(le)? as usize;
+                for _ in 0..count {
+                    self.parse_geometry(out)?;
+                }
+            }
+            other => {
+                return Err(format!(
+                    "unsupported WKB geometry type {other} (expected Polygon/MultiPolygon/GeometryCollection)"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn parse_wkb_parts(bytes: &[u8]) -> Result<Vec<RawPart>, String> {
+    let mut r = WkbReader::new(bytes);
+    let mut parts = Vec::new();
+    r.parse_geometry(&mut parts)?;
+    Ok(parts)
+}
+
+pub fn arena_from_wkb_list(
+    wkb_list: &[&[u8]],
+    numbers: &[i32],
+    names: &[String],
+    abbrevs: &[String],
+    iso_a3s: &[Option<String>],
+    convert_gcj02: bool,
+) -> Result<RegionArena, String> {
+    let mut arena = RegionArena::new();
+    for i in 0..wkb_list.len() {
+        let parts = parse_wkb_parts(wkb_list[i])?;
+        push_region_parts(
+            &mut arena,
+            numbers[i],
+            names[i].clone(),
+            abbrevs[i].clone(),
+            iso_a3s[i].clone(),
+            parts,
+            convert_gcj02,
+        )?;
+    }
+    Ok(arena)
+}
+
+// ---------------------------------------------------------------------------
+// Python `__geo_interface__` / ndarray / WKB mixed ingestion
+// ---------------------------------------------------------------------------
+
+fn extract_ring_coords(obj: &Bound<'_, PyAny>) -> PyResult<(Vec<f64>, Vec<f64>)> {
+    if let Ok(arr) = obj.extract::<PyReadonlyArray2<'_, f64>>() {
+        let shape = arr.shape();
+        if shape[1] < 2 {
+            return Err(PyValueError::new_err(
+                "ring coordinate array must have shape (N, >=2)",
+            ));
+        }
+        let n = shape[0];
+        let mut lons = Vec::with_capacity(n);
+        let mut lats = Vec::with_capacity(n);
+        let view = arr.as_array();
+        for row in 0..n {
+            lons.push(view[[row, 0]]);
+            lats.push(view[[row, 1]]);
+        }
+        return Ok((lons, lats));
+    }
+
+    let seq = obj.cast::<PySequence>()?;
+    let n = seq.len()?;
+    let mut lons = Vec::with_capacity(n);
+    let mut lats = Vec::with_capacity(n);
+    for idx in 0..n {
+        let pt = seq.get_item(idx)?;
+        let pt_seq = pt.cast::<PySequence>()?;
+        if pt_seq.len()? < 2 {
+            return Err(PyValueError::new_err(
+                "coordinate point must have at least 2 elements (lon, lat)",
+            ));
+        }
+        lons.push(pt_seq.get_item(0)?.extract::<f64>()?);
+        lats.push(pt_seq.get_item(1)?.extract::<f64>()?);
+    }
+    Ok((lons, lats))
+}
+
+fn parse_geo_interface_dict(dict: &Bound<'_, PyDict>, out: &mut Vec<RawPart>) -> PyResult<()> {
+    let gtype: String = dict
+        .get_item("type")?
+        .ok_or_else(|| PyValueError::new_err("__geo_interface__ missing 'type'"))?
+        .extract()?;
+
+    match gtype.as_str() {
+        "Polygon" => {
+            let coords = dict
+                .get_item("coordinates")?
+                .ok_or_else(|| PyValueError::new_err("Polygon missing 'coordinates'"))?;
+            let rings_seq = coords.cast::<PySequence>()?;
+            let n_rings = rings_seq.len()?;
+            let mut rings = Vec::with_capacity(n_rings);
+            for i in 0..n_rings {
+                let (lons, lats) = extract_ring_coords(&rings_seq.get_item(i)?)?;
+                rings.push((lons, lats, i > 0));
+            }
+            out.push(RawPart {
+                rings,
+                explicit_pole: None,
+                explicit_antimeridian: None,
+            });
+        }
+        "MultiPolygon" => {
+            let coords = dict
+                .get_item("coordinates")?
+                .ok_or_else(|| PyValueError::new_err("MultiPolygon missing 'coordinates'"))?;
+            let polys_seq = coords.cast::<PySequence>()?;
+            for p_idx in 0..polys_seq.len()? {
+                let poly_item = polys_seq.get_item(p_idx)?;
+                let rings_seq = poly_item.cast::<PySequence>()?;
+                let n_rings = rings_seq.len()?;
+                let mut rings = Vec::with_capacity(n_rings);
+                for r_idx in 0..n_rings {
+                    let (lons, lats) = extract_ring_coords(&rings_seq.get_item(r_idx)?)?;
+                    rings.push((lons, lats, r_idx > 0));
+                }
+                out.push(RawPart {
+                    rings,
+                    explicit_pole: None,
+                    explicit_antimeridian: None,
+                });
+            }
+        }
+        "GeometryCollection" => {
+            let geoms = dict
+                .get_item("geometries")?
+                .ok_or_else(|| PyValueError::new_err("GeometryCollection missing 'geometries'"))?;
+            let geoms_seq = geoms.cast::<PySequence>()?;
+            for i in 0..geoms_seq.len()? {
+                let item = geoms_seq.get_item(i)?;
+                let sub_dict = item.cast::<PyDict>()?;
+                parse_geo_interface_dict(sub_dict, out)?;
+            }
+        }
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "unsupported geometry type '{other}' (expected Polygon, MultiPolygon, or GeometryCollection)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn parse_py_geometry(item: &Bound<'_, PyAny>) -> PyResult<Vec<RawPart>> {
+    if let Ok(b) = item.cast::<PyBytes>() {
+        return parse_wkb_parts(b.as_bytes()).map_err(PyValueError::new_err);
+    }
+    if let Ok(ba) = item.cast::<PyByteArray>() {
+        // SAFETY: GIL is held while reading bytearray slice without re-entering Python.
+        let slice = unsafe { ba.as_bytes() };
+        return parse_wkb_parts(slice).map_err(PyValueError::new_err);
+    }
+    if let Ok(dict) = item.cast::<PyDict>() {
+        let mut parts = Vec::new();
+        parse_geo_interface_dict(dict, &mut parts)?;
+        return Ok(parts);
+    }
+    if item.hasattr("__geo_interface__")? {
+        let gi = item.getattr("__geo_interface__")?;
+        let dict = gi.cast::<PyDict>()?;
+        let mut parts = Vec::new();
+        parse_geo_interface_dict(dict, &mut parts)?;
+        return Ok(parts);
+    }
+    // Fallback: coordinate array (N, 2) or sequence of [lon, lat] pairs -> single Polygon
+    let (lons, lats) = extract_ring_coords(item)?;
+    Ok(vec![RawPart {
+        rings: vec![(lons, lats, false)],
+        explicit_pole: None,
+        explicit_antimeridian: None,
+    }])
+}
+
+pub fn arena_from_py_geometries(
+    geoms: &Bound<'_, PyAny>,
+    numbers: &[i32],
+    names: &[String],
+    abbrevs: &[String],
+    iso_a3s: &[Option<String>],
+    convert_gcj02: bool,
+) -> PyResult<RegionArena> {
+    let seq = geoms.cast::<PySequence>()?.len()?;
+    if seq != numbers.len() {
+        return Err(PyValueError::new_err(format!(
+            "geometry count ({seq}) != numbers count ({})",
+            numbers.len()
+        )));
+    }
+    let py_seq = geoms.cast::<PySequence>()?;
+    let mut arena = RegionArena::new();
+    for i in 0..seq {
+        let item = py_seq.get_item(i)?;
+        let parts = parse_py_geometry(&item)?;
+        push_region_parts(
+            &mut arena,
+            numbers[i],
+            names[i].clone(),
+            abbrevs[i].clone(),
+            iso_a3s[i].clone(),
+            parts,
+            convert_gcj02,
+        )
+        .map_err(PyValueError::new_err)?;
+    }
+    Ok(arena)
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust GeoJSON & Shapefile ingestion
+// ---------------------------------------------------------------------------
+
+fn geojson_ring_to_vecs(ring: &[geojson::Position]) -> (Vec<f64>, Vec<f64>) {
+    let mut lons = Vec::with_capacity(ring.len());
+    let mut lats = Vec::with_capacity(ring.len());
+    for pt in ring {
+        if pt.len() >= 2 {
+            lons.push(pt[0]);
+            lats.push(pt[1]);
+        }
+    }
+    (lons, lats)
+}
+
+fn geojson_geometry_to_parts(val: &GeometryValue, out: &mut Vec<RawPart>) -> Result<(), String> {
+    match val {
+        GeometryValue::Polygon { coordinates } => {
+            let mut rings = Vec::with_capacity(coordinates.len());
+            for (i, ring) in coordinates.iter().enumerate() {
+                let (lons, lats) = geojson_ring_to_vecs(ring);
+                rings.push((lons, lats, i > 0));
+            }
+            out.push(RawPart {
+                rings,
+                explicit_pole: None,
+                explicit_antimeridian: None,
+            });
+        }
+        GeometryValue::MultiPolygon { coordinates } => {
+            for poly in coordinates {
+                let mut rings = Vec::with_capacity(poly.len());
+                for (i, ring) in poly.iter().enumerate() {
+                    let (lons, lats) = geojson_ring_to_vecs(ring);
+                    rings.push((lons, lats, i > 0));
+                }
+                out.push(RawPart {
+                    rings,
+                    explicit_pole: None,
+                    explicit_antimeridian: None,
+                });
+            }
+        }
+        GeometryValue::GeometryCollection { geometries } => {
+            for g in geometries {
+                geojson_geometry_to_parts(&g.value, out)?;
+            }
+        }
+        other => {
+            return Err(format!(
+                "unsupported GeoJSON geometry type `{}`",
+                other.type_name()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn json_val_to_string(v: &serde_json::Value) -> Option<String> {
+    match v {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::Bool(b) => Some(b.to_string()),
+        other => Some(other.to_string()),
+    }
+}
+
+fn json_val_to_i32(v: &serde_json::Value) -> Option<i32> {
+    match v {
+        serde_json::Value::Number(n) => n.as_i64().and_then(|x| i32::try_from(x).ok()),
+        serde_json::Value::String(s) => s.trim().parse::<i32>().ok(),
+        _ => None,
+    }
+}
+
+fn pick_prop_str(props: Option<&JsonObject>, keys: &[&str]) -> Option<String> {
+    let map = props?;
+    for k in keys {
+        if let Some(v) = map.get(*k) {
+            if let Some(s) = json_val_to_string(v) {
+                if !s.is_empty() {
+                    return Some(s);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn pick_prop_i32(props: Option<&JsonObject>, key: Option<&str>) -> Option<i32> {
+    let map = props?;
+    if let Some(k) = key {
+        return map.get(k).and_then(json_val_to_i32);
+    }
+    for k in ["number", "id", "adcode", "OBJECTID", "FID"] {
+        if let Some(v) = map.get(k).and_then(json_val_to_i32) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+pub fn arena_from_geojson(
+    geojson_str: &str,
+    number_col: Option<&str>,
+    name_col: Option<&str>,
+    abbrev_col: Option<&str>,
+    iso_col: Option<&str>,
+    convert_gcj02: bool,
+) -> Result<(RegionArena, MetadataColumns), String> {
+    let parsed: GeoJson = geojson_str
+        .parse()
+        .map_err(|err: geojson::Error| format!("failed to parse GeoJSON: {err}"))?;
+
+    let features: Vec<Feature> = match parsed {
+        GeoJson::FeatureCollection(fc) => fc.features,
+        GeoJson::Feature(f) => vec![f],
+        GeoJson::Geometry(g) => vec![Feature {
+            bbox: None,
+            geometry: Some(g),
+            id: None,
+            properties: None,
+            foreign_members: None,
+        }],
+    };
+
+    let mut arena = RegionArena::new();
+    let mut metadata: MetadataColumns = HashMap::new();
+    let mut col_names: Vec<String> = Vec::new();
+
+    for f in &features {
+        if let Some(props) = &f.properties {
+            for k in props.keys() {
+                if !metadata.contains_key(k) {
+                    metadata.insert(k.clone(), Vec::new());
+                    col_names.push(k.clone());
+                }
+            }
+        }
+    }
+
+    for (idx, f) in features.iter().enumerate() {
+        let Some(geom) = &f.geometry else {
+            continue;
+        };
+        let mut parts = Vec::new();
+        geojson_geometry_to_parts(&geom.value, &mut parts)?;
+        if parts.is_empty() {
+            continue;
+        }
+        let props = f.properties.as_ref();
+        let row_idx = arena.len();
+        let number = pick_prop_i32(props, number_col).unwrap_or(row_idx as i32);
+        let name = match name_col {
+            Some(col) => pick_prop_str(props, &[col]),
+            None => pick_prop_str(
+                props,
+                &["name", "NAME", "Name", "ADMIN", "region_name", "省", "市"],
+            ),
+        }
+        .unwrap_or_else(|| format!("Region{row_idx}"));
+        let abbrev = match abbrev_col {
+            Some(col) => pick_prop_str(props, &[col]),
+            None => pick_prop_str(
+                props,
+                &["abbrev", "ABBREV", "abbr", "ABBR", "ISO_A3", "iso_a3"],
+            ),
+        }
+        .unwrap_or_else(|| format!("r{number}"));
+        let iso_a3 = match iso_col {
+            Some(col) => pick_prop_str(props, &[col]),
+            None => pick_prop_str(props, &["iso_a3", "ISO_A3", "ADM0_A3", "ISO3"]),
+        };
+
+        push_region_parts(
+            &mut arena,
+            number,
+            name,
+            abbrev,
+            iso_a3,
+            parts,
+            convert_gcj02,
+        )?;
+
+        for col in &col_names {
+            let val = props.and_then(|p| p.get(col)).and_then(json_val_to_string);
+            if let Some(vec) = metadata.get_mut(col) {
+                while vec.len() < row_idx {
+                    vec.push(None);
+                }
+                vec.push(val);
+            }
+        }
+        let _ = idx;
+    }
+
+    let final_len = arena.len();
+    for vec in metadata.values_mut() {
+        while vec.len() < final_len {
+            vec.push(None);
+        }
+    }
+
+    Ok((arena, metadata))
+}
+
+fn shapefile_rings_to_parts<P>(rings: &[PolygonRing<P>], xy: impl Fn(&P) -> (f64, f64)) -> Vec<RawPart> {
+    let mut parts: Vec<RawPart> = Vec::new();
+    for ring in rings {
+        let pts = ring.points();
+        let mut lons = Vec::with_capacity(pts.len());
+        let mut lats = Vec::with_capacity(pts.len());
+        for p in pts {
+            let (x, y) = xy(p);
+            lons.push(x);
+            lats.push(y);
+        }
+        match ring {
+            PolygonRing::Outer(_) => {
+                parts.push(RawPart {
+                    rings: vec![(lons, lats, false)],
+                    explicit_pole: None,
+                    explicit_antimeridian: None,
+                });
+            }
+            PolygonRing::Inner(_) => {
+                if let Some(last) = parts.last_mut() {
+                    last.rings.push((lons, lats, true));
+                } else {
+                    parts.push(RawPart {
+                        rings: vec![(lons, lats, false)],
+                        explicit_pole: None,
+                        explicit_antimeridian: None,
+                    });
+                }
+            }
+        }
+    }
+    parts
+}
+
+fn shape_to_parts(shape: Shape) -> Result<Vec<RawPart>, String> {
+    match shape {
+        Shape::Polygon(p) => Ok(shapefile_rings_to_parts(p.rings(), |pt| (pt.x, pt.y))),
+        Shape::PolygonM(p) => Ok(shapefile_rings_to_parts(p.rings(), |pt| (pt.x, pt.y))),
+        Shape::PolygonZ(p) => Ok(shapefile_rings_to_parts(p.rings(), |pt| (pt.x, pt.y))),
+        Shape::NullShape => Ok(Vec::new()),
+        other => Err(format!(
+            "unsupported Shapefile geometry type: {:?}",
+            other.shapetype()
+        )),
+    }
+}
+
+fn dbase_val_to_string(v: &shapefile::dbase::FieldValue) -> Option<String> {
+    use shapefile::dbase::FieldValue;
+    match v {
+        FieldValue::Character(s) => s.as_ref().map(|x| x.trim().to_string()).filter(|x| !x.is_empty()),
+        FieldValue::Numeric(n) => n.map(|x| {
+            if (x.fract()).abs() == 0.0 && x.abs() < 1e15 {
+                format!("{}", x as i64)
+            } else {
+                x.to_string()
+            }
+        }),
+        FieldValue::Float(n) => n.map(|x| x.to_string()),
+        FieldValue::Integer(n) => Some(n.to_string()),
+        FieldValue::Double(n) => Some(n.to_string()),
+        FieldValue::Currency(n) => Some(n.to_string()),
+        FieldValue::Logical(b) => b.map(|x| x.to_string()),
+        FieldValue::Date(d) => d.map(|x| format!("{:04}-{:02}-{:02}", x.year(), x.month(), x.day())),
+        FieldValue::DateTime(dt) => Some(format!("{dt:?}")),
+        FieldValue::Memo(s) => Some(s.trim().to_string()).filter(|x| !x.is_empty()),
+    }
+}
+
+pub fn arena_from_shapefile(
+    path: &Path,
+    number_col: Option<&str>,
+    name_col: Option<&str>,
+    abbrev_col: Option<&str>,
+    iso_col: Option<&str>,
+    convert_gcj02: bool,
+) -> Result<(RegionArena, MetadataColumns), String> {
+    let mut arena = RegionArena::new();
+    let mut metadata: MetadataColumns = HashMap::new();
+
+    let dbf_path = path.with_extension("dbf");
+    if dbf_path.exists() {
+        let mut reader = shapefile::Reader::from_path(path)
+            .map_err(|err| format!("failed to open shapefile `{}`: {err}", path.display()))?;
+        let records = reader
+            .read()
+            .map_err(|err| format!("failed to read shapefile `{}`: {err}", path.display()))?;
+
+        let mut col_names: Vec<String> = Vec::new();
+        for (_, rec) in &records {
+            for k in rec.as_ref().keys() {
+                if !metadata.contains_key(k) {
+                    metadata.insert(k.clone(), Vec::new());
+                    col_names.push(k.clone());
+                }
+            }
+        }
+
+        for (shape, rec) in records {
+            let parts = shape_to_parts(shape)?;
+            if parts.is_empty() {
+                continue;
+            }
+            let row_idx = arena.len();
+            let row_map: HashMap<&str, Option<String>> = rec
+                .as_ref()
+                .iter()
+                .map(|(k, v)| (k.as_str(), dbase_val_to_string(v)))
+                .collect();
+
+            let pick_str = |candidates: &[&str]| -> Option<String> {
+                for &k in candidates {
+                    if let Some(Some(s)) = row_map.get(k) {
+                        if !s.is_empty() {
+                            return Some(s.clone());
+                        }
+                    }
+                }
+                None
+            };
+
+            let number = match number_col {
+                Some(col) => pick_str(&[col]).and_then(|s| s.parse::<i32>().ok()),
+                None => pick_str(&["number", "NUMBER", "id", "ID", "adcode", "ADCODE"])
+                    .and_then(|s| s.parse::<i32>().ok()),
+            }
+            .unwrap_or(row_idx as i32);
+
+            let name = match name_col {
+                Some(col) => pick_str(&[col]),
+                None => pick_str(&["NAME", "name", "Name", "ADMIN", "NAME_EN", "NAME_LONG"]),
+            }
+            .unwrap_or_else(|| format!("Region{row_idx}"));
+
+            let abbrev = match abbrev_col {
+                Some(col) => pick_str(&[col]),
+                None => pick_str(&["ABBREV", "abbrev", "ABBR", "abbr", "ISO_A3", "ADM0_A3"]),
+            }
+            .unwrap_or_else(|| format!("r{number}"));
+
+            let iso_a3 = match iso_col {
+                Some(col) => pick_str(&[col]),
+                None => pick_str(&["ISO_A3", "iso_a3", "ADM0_A3", "ISO3"]),
+            };
+
+            push_region_parts(
+                &mut arena,
+                number,
+                name,
+                abbrev,
+                iso_a3,
+                parts,
+                convert_gcj02,
+            )?;
+
+            for col in &col_names {
+                let val = row_map.get(col.as_str()).cloned().flatten();
+                if let Some(vec) = metadata.get_mut(col) {
+                    vec.push(val);
+                }
+            }
+        }
+    } else {
+        let reader = shapefile::ShapeReader::from_path(path)
+            .map_err(|err| format!("failed to open .shp `{}`: {err}", path.display()))?;
+        let shapes = reader
+            .read()
+            .map_err(|err| format!("failed to read .shp `{}`: {err}", path.display()))?;
+        for shape in shapes {
+            let parts = shape_to_parts(shape)?;
+            if parts.is_empty() {
+                continue;
+            }
+            let row_idx = arena.len();
+            push_region_parts(
+                &mut arena,
+                row_idx as i32,
+                format!("Region{row_idx}"),
+                format!("r{row_idx}"),
+                None,
+                parts,
+                convert_gcj02,
+            )?;
+        }
+    }
+
+    Ok((arena, metadata))
+}

@@ -1,0 +1,277 @@
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use regionmaskx_defc::{
+    compile_geojson_str, compile_giorgi, EncodedRegistryBundle, IngestOptions, WkbRegionInput,
+    DEFAULT_QUANT_SCALE,
+};
+use regionmaskx_registry::{
+    from_geojson, from_geojson_str, from_rmx_pack, from_rmx_pack_dataset, from_wkb, OverlayStore,
+    RegionRegistry, RegistryError,
+};
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("regionmaskx_reg_test_{label}_{nanos}"));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn build_wkb_polygon_le(coords: &[(f64, f64)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(1u8);
+    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&(coords.len() as u32).to_le_bytes());
+    for &(x, y) in coords {
+        out.extend_from_slice(&x.to_le_bytes());
+        out.extend_from_slice(&y.to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn registry_o1_lookups_and_overlay_override() {
+    let giorgi = compile_giorgi(DEFAULT_QUANT_SCALE).unwrap();
+    let custom_gj = r#"{
+      "type": "FeatureCollection",
+      "features": [
+        {
+          "type": "Feature",
+          "properties": {"num": 1, "NAME": "China", "POSTAL": "CN", "ISO_A3": "CHN"},
+          "geometry": {"type": "Polygon", "coordinates": [[[73.0, 18.0], [135.0, 18.0], [135.0, 53.0], [73.0, 53.0], [73.0, 18.0]]]}
+        },
+        {
+          "type": "Feature",
+          "properties": {"num": 2, "NAME": "TestDup", "POSTAL": "CN"},
+          "geometry": {"type": "Polygon", "coordinates": [[[32.0, 35.0], [34.0, 35.0], [34.0, 36.0], [32.0, 36.0], [32.0, 35.0]]]}
+        }
+      ]
+    }"#;
+    let custom_ds = compile_geojson_str(
+        custom_gj,
+        &IngestOptions {
+            dataset_id: "custom.countries".to_string(),
+            number_field: Some("num".to_string()),
+            name_field: Some("NAME".to_string()),
+            abbrev_field: Some("POSTAL".to_string()),
+            iso_a3_field: Some("ISO_A3".to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let bundle = EncodedRegistryBundle {
+        datasets: vec![giorgi, custom_ds],
+    };
+    let zst = bundle.to_zstd(19).unwrap();
+    let reg = RegionRegistry::from_zstd(&zst).unwrap();
+
+    assert_eq!(reg.dataset_ids(), vec!["giorgi", "custom.countries"]);
+    assert_eq!(reg.lookup_by_number("giorgi", 1).unwrap().abbrev, "AUS");
+    assert_eq!(reg.lookup_by_abbrev("giorgi", "EAS").unwrap().number, 17);
+    assert_eq!(reg.lookup_by_name("giorgi", "Tibet").unwrap().number, 20);
+    assert_eq!(
+        reg.lookup_by_iso_a3("custom.countries", "CHN")
+            .unwrap()
+            .name,
+        "China"
+    );
+
+    // Duplicate abbreviation lookup reports both matches and resolve_region flags ambiguity
+    assert_eq!(reg.lookup_all_by_abbrev("custom.countries", "CN").len(), 2);
+    assert!(matches!(
+        reg.resolve_region("custom.countries", "CN"),
+        Err(RegistryError::AmbiguousKey { matches: 2, .. })
+    ));
+    assert_eq!(
+        reg.resolve_region("custom.countries", "CHN").unwrap().name,
+        "China"
+    );
+
+    // OverlayStore overrides built-in dataset
+    let tmp = unique_temp_dir("overlay");
+    let override_ds = from_geojson_str(
+        r#"{"type":"Feature","properties":{"NAME":"OverrideOnly","POSTAL":"OVR"},"geometry":{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,1],[0,0]]]}}"#,
+        &IngestOptions {
+            dataset_id: "giorgi".to_string(),
+            name_field: Some("NAME".to_string()),
+            abbrev_field: Some("POSTAL".to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let pack_bytes = EncodedRegistryBundle {
+        datasets: vec![override_ds],
+    }
+    .to_zstd(3)
+    .unwrap();
+    let pack_path = tmp.join("giorgi.rmx.zst");
+    fs::write(&pack_path, pack_bytes).unwrap();
+
+    let store = OverlayStore::from_dir(&tmp);
+    let listed = store.list_datasets().unwrap();
+    assert_eq!(listed, vec!["giorgi"]);
+    let loaded = reg
+        .load_dataset_with_overlay("giorgi", Some(&store))
+        .unwrap();
+    assert_eq!(loaded.regions.len(), 1);
+    assert_eq!(loaded.regions[0].name, "OverrideOnly");
+
+    let loaded_pack = from_rmx_pack(&pack_path).unwrap();
+    assert_eq!(loaded_pack.datasets.len(), 1);
+    let single = from_rmx_pack_dataset(&pack_path, Some("giorgi")).unwrap();
+    assert_eq!(single.regions[0].abbrev, "OVR");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn pure_rust_file_and_wkb_loaders() {
+    let tmp = unique_temp_dir("loaders");
+    let gj_path = tmp.join("sample.geojson");
+    fs::write(
+        &gj_path,
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"NAME":"Box","ABBREV":"BX"},"geometry":{"type":"Polygon","coordinates":[[[10,10],[20,10],[20,20],[10,20],[10,10]]]}}]}"#,
+    )
+    .unwrap();
+
+    let ds_gj = from_geojson(
+        &gj_path,
+        &IngestOptions {
+            dataset_id: "sample.gj".to_string(),
+            name_field: Some("NAME".to_string()),
+            abbrev_field: Some("ABBREV".to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ds_gj.regions.len(), 1);
+    assert_eq!(ds_gj.regions[0].abbrev, "BX");
+
+    let wkb = build_wkb_polygon_le(&[(0.0, 0.0), (5.0, 0.0), (5.0, 5.0), (0.0, 5.0), (0.0, 0.0)]);
+    let ds_wkb = from_wkb(
+        &[WkbRegionInput {
+            number: 42,
+            name: "WkbRegion",
+            abbrev: "WKB",
+            iso_a3: None,
+            wkb: &wkb,
+        }],
+        "sample.wkb",
+        "1.0",
+        "EPSG:4326",
+        DEFAULT_QUANT_SCALE,
+    )
+    .unwrap();
+    assert_eq!(ds_wkb.regions[0].number, 42);
+    assert_eq!(ds_wkb.regions[0].name, "WkbRegion");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn global_registry_loads_all_tier1_datasets_cleanly() {
+    let t0 = std::time::Instant::now();
+    let reg = RegionRegistry::global().unwrap();
+    let elapsed = t0.elapsed();
+    let info = reg.info();
+    eprintln!(
+        "RegionRegistry::global() loaded {} datasets ({} regions, {} bytes zst) in {:.2} ms",
+        info.dataset_count,
+        info.total_regions,
+        info.embedded_bytes,
+        elapsed.as_secs_f64() * 1000.0
+    );
+
+    assert_eq!(info.dataset_count, 13);
+    assert_eq!(info.total_regions, 940);
+    assert!(info.embedded_bytes <= 1_572_864, "exceeds 1.5 MiB: {}", info.embedded_bytes);
+    assert!(elapsed.as_secs_f64() < 2.0, "slow load: {:?}", elapsed);
+
+    let expected_counts = [
+        ("giorgi", 21),
+        ("srex", 26),
+        ("prudence", 8),
+        ("ar6.all", 58),
+        ("ar6.land", 46),
+        ("ar6.ocean", 15),
+        ("natural_earth_v5_1_2.countries_110", 177),
+        ("natural_earth_v5_1_2.land_110", 1),
+        ("natural_earth_v5_1_2.countries_50", 242),
+        ("natural_earth_v5_1_2.land_50", 1),
+        ("natural_earth_v5_1_2.ocean_basins_50", 117),
+        ("natural_earth_v5_1_2.us_states_50", 51),
+        ("natural_earth_v5_0_0.countries_110", 177),
+    ];
+
+    for (ds_id, count) in expected_counts {
+        let ds = reg.get_dataset(ds_id).unwrap_or_else(|| panic!("missing {ds_id}"));
+        assert_eq!(ds.regions.len(), count, "count mismatch for {ds_id}");
+        ds.validate().unwrap();
+    }
+
+    // Verify AR6 land/ocean preserve original 0..57 numbering from ar6.all
+    let ar6_land = reg.get_dataset("ar6.land").unwrap();
+    assert_eq!(ar6_land.regions[0].number, 0);
+    assert_eq!(ar6_land.regions[0].abbrev, "GIC");
+    let ar6_ocean = reg.get_dataset("ar6.ocean").unwrap();
+    assert_eq!(ar6_ocean.regions[0].number, 8);
+
+    // Verify Natural Earth v5.1.2 -90S snapping on countries_50 & land_50
+    let ant50 = reg
+        .lookup_by_name("natural_earth_v5_1_2.countries_50", "Antarctica")
+        .unwrap();
+    assert_eq!(ant50.bbox_q[1], -90_000_000);
+    let ant_parts = &reg
+        .get_dataset("natural_earth_v5_1_2.countries_50")
+        .unwrap()
+        .parts[ant50.part_start as usize..(ant50.part_start + ant50.part_count) as usize];
+    assert!(ant_parts.iter().any(|p| p.has_pole_south()));
+
+    let land50 = reg.get_dataset("natural_earth_v5_1_2.land_50").unwrap();
+    assert_eq!(land50.regions[0].bbox_q[1], -90_000_000);
+
+    // Verify Natural Earth v5.1.2 ocean_basins_50 +180E snapping & GBR merge
+    let ob50 = reg.get_dataset("natural_earth_v5_1_2.ocean_basins_50").unwrap();
+    assert_eq!(ob50.regions.len(), 117);
+    let arctic = reg
+        .lookup_by_name("natural_earth_v5_1_2.ocean_basins_50", "Arctic Ocean")
+        .unwrap();
+    assert_eq!(arctic.bbox_q[2], 180_000_000);
+
+    // Verify US states 50 sequential numbers 0..50 and O(1) lookup
+    let ca = reg
+        .lookup_by_abbrev("natural_earth_v5_1_2.us_states_50", "CA")
+        .unwrap();
+    assert_eq!(ca.name, "California");
+    assert_eq!(reg.lookup_by_number("natural_earth_v5_1_2.us_states_50", 0).unwrap().number, 0);
+
+    // Verify ISO_A3 lookup for China and India in countries_110 & countries_50
+    assert_eq!(
+        reg.lookup_by_iso_a3("natural_earth_v5_1_2.countries_110", "CHN")
+            .unwrap()
+            .name,
+        "China"
+    );
+    assert_eq!(
+        reg.lookup_by_iso_a3("natural_earth_v5_1_2.countries_110", "IND")
+            .unwrap()
+            .name,
+        "India"
+    );
+    assert_eq!(
+        reg.lookup_by_iso_a3("natural_earth_v5_1_2.countries_50", "FRA")
+            .unwrap()
+            .name,
+        "France"
+    );
+    // Alias check
+    assert!(reg.get_dataset("ar6").is_some());
+    assert!(reg.get_dataset("natural_earth.countries_110").is_some());
+    assert!(reg.get_dataset("natural_earth_v5_0_0.land_110").is_some());
+}

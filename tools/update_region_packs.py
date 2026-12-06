@@ -1,0 +1,464 @@
+#!/usr/bin/env python3
+"""Zero-proxy upstream sync & offline RMXR v1 pack compiler for regionmaskx.
+
+Fetches official IPCC AR6 WGI v4 and Natural Earth (v5.1.2 / v5.0.0) vectors
+over direct HTTP (no proxies), compiles `builtin-regions.rmx.zst` via
+`regionmaskx-defc`, enforces the 1.5 MiB embedded size budget, and prints a
+per-dataset size & BLAKE3 digest diff report against the previous bundle.
+"""
+
+from __future__ import annotations
+
+# ruff: noqa: E402
+import sys
+
+sys.dont_write_bytecode = True
+
+import argparse
+import hashlib
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import tempfile
+import urllib.request
+import zipfile
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+DEFAULT_OUT = REPO_ROOT / "rust" / "regionmaskx-registry" / "assets" / "builtin-regions.rmx.zst"
+DEFAULT_MAX_BYTES = 1_572_864  # 1.5 MiB strict Tier 1 budget
+
+PROXY_ENV_KEYS = (
+    "http_proxy",
+    "https_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "all_proxy",
+    "ALL_PROXY",
+    "ftp_proxy",
+    "FTP_PROXY",
+)
+
+UPSTREAM_SOURCES = {
+    "ar6_v4": {
+        "url": "https://github.com/regionmask/regionmask/raw/main/data/IPCC-WGI-reference-regions-v4.zip",
+        "fname": "IPCC-WGI-reference-regions-v4.zip",
+        "sha256": "c83881a18e74912385ad578282de721cc8e866b62cbbc75446e52e7041c81cff",
+    },
+    "ne_512_countries_110": {
+        "url": "https://naturalearth.s3.amazonaws.com/5.1.2/110m_cultural/ne_110m_admin_0_countries.zip",
+        "fname": "ne_5.1.2_110m_admin_0_countries.zip",
+        "sha256": None,
+    },
+    "ne_512_land_110": {
+        "url": "https://naturalearth.s3.amazonaws.com/5.1.2/110m_physical/ne_110m_land.zip",
+        "fname": "ne_5.1.2_110m_land.zip",
+        "sha256": None,
+    },
+    "ne_512_countries_50": {
+        "url": "https://naturalearth.s3.amazonaws.com/5.1.2/50m_cultural/ne_50m_admin_0_countries.zip",
+        "fname": "ne_5.1.2_50m_admin_0_countries.zip",
+        "sha256": None,
+    },
+    "ne_512_land_50": {
+        "url": "https://naturalearth.s3.amazonaws.com/5.1.2/50m_physical/ne_50m_land.zip",
+        "fname": "ne_5.1.2_50m_land.zip",
+        "sha256": None,
+    },
+    "ne_512_ocean_basins_50": {
+        "url": "https://naturalearth.s3.amazonaws.com/5.1.2/50m_physical/ne_50m_geography_marine_polys.zip",
+        "fname": "ne_5.1.2_50m_geography_marine_polys.zip",
+        "sha256": None,
+    },
+    "ne_512_us_states_50": {
+        "url": "https://naturalearth.s3.amazonaws.com/5.1.2/50m_cultural/ne_50m_admin_1_states_provinces_lakes.zip",
+        "fname": "ne_5.1.2_50m_admin_1_states_provinces_lakes.zip",
+        "sha256": None,
+    },
+    "ne_500_countries_110": {
+        "url": "https://naturalearth.s3.amazonaws.com/5.0.0/110m_cultural/ne_110m_admin_0_countries.zip",
+        "fname": "ne_5.0.0_110m_admin_0_countries.zip",
+        "sha256": None,
+    },
+}
+
+TIER2_SOURCES = {
+    "ne_512_countries_10": {
+        "url": "https://naturalearth.s3.amazonaws.com/5.1.2/10m_cultural/ne_10m_admin_0_countries.zip",
+        "fname": "ne_5.1.2_10m_admin_0_countries.zip",
+        "sha256": None,
+    },
+    "ne_512_land_10": {
+        "url": "https://naturalearth.s3.amazonaws.com/5.1.2/10m_physical/ne_10m_land.zip",
+        "fname": "ne_5.1.2_10m_land.zip",
+        "sha256": None,
+    },
+    "ne_512_us_states_10": {
+        "url": "https://naturalearth.s3.amazonaws.com/5.1.2/10m_cultural/ne_10m_admin_1_states_provinces_lakes.zip",
+        "fname": "ne_5.1.2_10m_admin_1_states_provinces_lakes.zip",
+        "sha256": None,
+    },
+}
+
+
+def clean_proxy_env() -> dict[str, str]:
+    env = os.environ.copy()
+    for k in PROXY_ENV_KEYS:
+        env.pop(k, None)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
+def download_direct(url: str, dst: pathlib.Path, expected_sha256: str | None) -> pathlib.Path:
+    if dst.exists() and dst.stat().st_size > 0:
+        data = dst.read_bytes()
+        if expected_sha256 is None or hashlib.sha256(data).hexdigest() == expected_sha256:
+            return dst
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(url, headers={"User-Agent": "regionmaskx-updater/1.0"})
+    with opener.open(req, timeout=120) as resp:
+        data = resp.read()
+
+    if expected_sha256 is not None:
+        actual = hashlib.sha256(data).hexdigest()
+        if actual != expected_sha256:
+            raise RuntimeError(
+                f"SHA256 mismatch for {url}: expected {expected_sha256}, got {actual}"
+            )
+
+    tmp = dst.with_suffix(".tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, dst)
+    return dst
+
+
+def extract_zip_find_shp(zip_path: pathlib.Path, extract_dir: pathlib.Path) -> pathlib.Path:
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(zip_path) as zf:
+        zf.extractall(extract_dir)
+    shps = list(extract_dir.rglob("*.shp"))
+    if not shps:
+        raise FileNotFoundError(f"No .shp found in {zip_path}")
+    return shps[0]
+
+
+def run_defc(args: list[str], defc_bin: str | None, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    if defc_bin:
+        cmd = [defc_bin, *args]
+    else:
+        ramdisk = REPO_ROOT / "tools" / "with_ramdisk.sh"
+        cargo_cmd = [
+            "cargo",
+            "run",
+            "--release",
+            "-p",
+            "regionmaskx-defc",
+            "--bin",
+            "regionmaskx-defc",
+            "--",
+            *args,
+        ]
+        cmd = [str(ramdisk), *cargo_cmd] if ramdisk.exists() else cargo_cmd
+    return subprocess.run(cmd, cwd=REPO_ROOT, env=env, text=True, capture_output=True, check=True)
+
+
+def parse_inspect_output(stdout: str) -> tuple[dict[str, str], dict[str, dict[str, str]]]:
+    summary: dict[str, str] = {}
+    datasets: dict[str, dict[str, str]] = {}
+    lines = [ln.strip() for ln in stdout.splitlines() if ln.strip()]
+    if not lines:
+        return summary, datasets
+    for tok in lines[0].split():
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            summary[k] = v
+    pat = re.compile(r"^([^\s(]+)\s+\((.+)\)$")
+    for ln in lines[1:]:
+        m = pat.match(ln)
+        if not m:
+            continue
+        ds_id, meta_str = m.group(1), m.group(2)
+        meta: dict[str, str] = {}
+        for part in meta_str.split(", "):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                meta[k] = v
+        datasets[ds_id] = meta
+    return summary, datasets
+
+
+def build_tier1_manifest(
+    shp_paths: dict[str, pathlib.Path],
+    zstd_level: int,
+    max_bytes: int,
+    include_v500: bool,
+) -> dict:
+    datasets = [
+        {"kind": "giorgi"},
+        {"kind": "srex"},
+        {"kind": "prudence"},
+        {
+            "kind": "shapefile",
+            "path": str(shp_paths["ar6_v4"]),
+            "dataset_id": "ar6.all",
+            "upstream_version": "IPCC-WGI-v4",
+            "name_field": "Name",
+            "abbrev_field": "Acronym",
+        },
+        {
+            "kind": "shapefile",
+            "path": str(shp_paths["ar6_v4"]),
+            "dataset_id": "ar6.land",
+            "upstream_version": "IPCC-WGI-v4",
+            "name_field": "Name",
+            "abbrev_field": "Acronym",
+            "field_contains_filter": ["Type", "Land"],
+            "reset_index_numbers": False,
+        },
+        {
+            "kind": "shapefile",
+            "path": str(shp_paths["ar6_v4"]),
+            "dataset_id": "ar6.ocean",
+            "upstream_version": "IPCC-WGI-v4",
+            "name_field": "Name",
+            "abbrev_field": "Acronym",
+            "field_contains_filter": ["Type", "Ocean"],
+            "reset_index_numbers": False,
+        },
+        {
+            "kind": "shapefile",
+            "path": str(shp_paths["ne_512_countries_110"]),
+            "dataset_id": "natural_earth_v5_1_2.countries_110",
+            "upstream_version": "5.1.2",
+            "name_field": "NAME",
+            "abbrev_field": "POSTAL",
+            "iso_a3_field": "ISO_A3",
+            "iso_a3_fallback_field": "ISO_A3_EH",
+        },
+        {
+            "kind": "shapefile",
+            "path": str(shp_paths["ne_512_land_110"]),
+            "dataset_id": "natural_earth_v5_1_2.land_110",
+            "upstream_version": "5.1.2",
+            "combine_all": True,
+            "combine_number": 0,
+            "combine_name": "land",
+            "combine_abbrev": "lnd",
+        },
+        {
+            "kind": "shapefile",
+            "path": str(shp_paths["ne_512_countries_50"]),
+            "dataset_id": "natural_earth_v5_1_2.countries_50",
+            "upstream_version": "5.1.2",
+            "name_field": "NAME",
+            "abbrev_field": "POSTAL",
+            "iso_a3_field": "ISO_A3",
+            "iso_a3_fallback_field": "ISO_A3_EH",
+            "snap_90s_rows": [239],
+            "snap_90s_atol": 0.0011,
+        },
+        {
+            "kind": "shapefile",
+            "path": str(shp_paths["ne_512_land_50"]),
+            "dataset_id": "natural_earth_v5_1_2.land_50",
+            "upstream_version": "5.1.2",
+            "combine_all": True,
+            "combine_number": 0,
+            "combine_name": "land",
+            "combine_abbrev": "lnd",
+            "snap_90s_rows": [1378],
+            "snap_90s_atol": 0.0011,
+        },
+        {
+            "kind": "shapefile",
+            "path": str(shp_paths["ne_512_ocean_basins_50"]),
+            "dataset_id": "natural_earth_v5_1_2.ocean_basins_50",
+            "upstream_version": "5.1.2",
+            "name_field": "name",
+            "abbrev_field": "name",
+            "merge_row_pairs": [[74, 113]],
+            "snap_180e_atol": 0.000103,
+        },
+        {
+            "kind": "shapefile",
+            "path": str(shp_paths["ne_512_us_states_50"]),
+            "dataset_id": "natural_earth_v5_1_2.us_states_50",
+            "upstream_version": "5.1.2",
+            "name_field": "name",
+            "abbrev_field": "postal",
+            "field_filter": ["admin", "United States of America"],
+            "bbox_filter": [-180.0, 18.0, -45.0, 72.0],
+            "reset_index_numbers": True,
+        },
+    ]
+
+    if include_v500 and "ne_500_countries_110" in shp_paths:
+        datasets.append(
+            {
+                "kind": "shapefile",
+                "path": str(shp_paths["ne_500_countries_110"]),
+                "dataset_id": "natural_earth_v5_0_0.countries_110",
+                "upstream_version": "5.0.0",
+                "name_field": "NAME",
+                "abbrev_field": "POSTAL",
+                "iso_a3_field": "ISO_A3",
+                "iso_a3_fallback_field": "ISO_A3_EH",
+            }
+        )
+
+    return {
+        "zstd_level": zstd_level,
+        "max_bytes": max_bytes,
+        "datasets": datasets,
+    }
+
+
+def report_diff(
+    old_summary: dict[str, str],
+    old_datasets: dict[str, dict[str, str]],
+    new_summary: dict[str, str],
+    new_datasets: dict[str, dict[str, str]],
+) -> None:
+    old_bytes = int(old_summary.get("bytes", "0"))
+    new_bytes = int(new_summary.get("bytes", "0"))
+    delta = new_bytes - old_bytes
+    print(
+        f"\n=== RMXR Bundle Report ===\n"
+        f"  old: {old_bytes:,} bytes (blake3={old_summary.get('blake3', 'none')[:16]})\n"
+        f"  new: {new_bytes:,} bytes (blake3={new_summary.get('blake3', 'none')[:16]})\n"
+        f"  diff: {delta:+,} bytes | datasets: {new_summary.get('datasets', '?')} | total_regions: {new_summary.get('total_regions', '?')}"
+    )
+    print("\nPer-dataset inventory & BLAKE3 diff:")
+    all_ids = list(dict.fromkeys([*old_datasets.keys(), *new_datasets.keys()]))
+    for ds_id in all_ids:
+        o = old_datasets.get(ds_id)
+        n = new_datasets.get(ds_id)
+        if o is None and n is not None:
+            status = "ADDED"
+        elif n is None and o is not None:
+            status = "REMOVED"
+        elif o and n and o.get("blake3") == n.get("blake3"):
+            status = "UNCHANGED"
+        else:
+            status = "UPDATED"
+        meta = n or o or {}
+        print(
+            f"  [{status:9s}] {ds_id:42s} regions={meta.get('regions', '?'):>4s} "
+            f"parts={meta.get('parts', '?'):>5s} verts={meta.get('vertices', '?'):>7s} "
+            f"blake3={meta.get('blake3', '?')}"
+        )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Sync upstream vectors and compile RMXR v1 packs.")
+    parser.add_argument("--out", type=pathlib.Path, default=DEFAULT_OUT)
+    parser.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BYTES)
+    parser.add_argument("--zstd-level", type=int, default=19)
+    parser.add_argument("--no-v500", action="store_true", help="Exclude natural_earth_v5_0_0.countries_110")
+    parser.add_argument("--source-dir", type=pathlib.Path, default=None, help="Reuse/cache upstream zip dir")
+    parser.add_argument("--defc-bin", type=str, default=None, help="Prebuilt regionmaskx-defc binary")
+    parser.add_argument("--tier2-dir", type=pathlib.Path, default=None, help="Optional dir for 10m Tier 2 packs")
+    parser.add_argument("--dry-run", action="store_true", help="Compile and diff without overwriting --out")
+    args = parser.parse_args()
+
+    env = clean_proxy_env()
+    tmp_parent = os.environ.get("TMPDIR") or (
+        "/Volumes/RegionmaskxRAM/tmp" if os.path.isdir("/Volumes/RegionmaskxRAM") else None
+    )
+
+    with tempfile.TemporaryDirectory(prefix="rmx_sync_", dir=tmp_parent) as workdir_str:
+        workdir = pathlib.Path(workdir_str)
+        zip_dir = args.source_dir if args.source_dir else (workdir / "zips")
+        zip_dir.mkdir(parents=True, exist_ok=True)
+        ext_dir = workdir / "extracted"
+
+        keys_to_fetch = [k for k in UPSTREAM_SOURCES if not (args.no_v500 and k == "ne_500_countries_110")]
+        shp_paths: dict[str, pathlib.Path] = {}
+
+        for key in keys_to_fetch:
+            spec = UPSTREAM_SOURCES[key]
+            zpath = zip_dir / spec["fname"]
+            print(f"Syncing {key} -> {spec['fname']}...")
+            download_direct(spec["url"], zpath, spec["sha256"])
+            shp_paths[key] = extract_zip_find_shp(zpath, ext_dir / key)
+
+        manifest = build_tier1_manifest(
+            shp_paths=shp_paths,
+            zstd_level=args.zstd_level,
+            max_bytes=args.max_bytes,
+            include_v500=not args.no_v500,
+        )
+        manifest_path = workdir / "tier1_manifest.json"
+        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+        staged_out = workdir / "builtin-regions.rmx.zst"
+        compile_res = run_defc(
+            ["--compile-manifest", str(manifest_path), "--out", str(staged_out)],
+            args.defc_bin,
+            env,
+        )
+        print(compile_res.stdout.strip())
+
+        old_summary: dict[str, str] = {}
+        old_datasets: dict[str, dict[str, str]] = {}
+        if args.out.exists():
+            old_insp = run_defc(["--inspect", str(args.out)], args.defc_bin, env)
+            old_summary, old_datasets = parse_inspect_output(old_insp.stdout)
+
+        new_insp = run_defc(["--inspect", str(staged_out)], args.defc_bin, env)
+        new_summary, new_datasets = parse_inspect_output(new_insp.stdout)
+        run_defc(["--verify", str(staged_out)], args.defc_bin, env)
+
+        report_diff(old_summary, old_datasets, new_summary, new_datasets)
+
+        if not args.dry_run:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            tmp_dst = args.out.with_name(f".{args.out.name}.tmp.{os.getpid()}")
+            shutil.copyfile(staged_out, tmp_dst)
+            os.replace(tmp_dst, args.out)
+            print(f"\nAtomically updated {args.out} ({args.out.stat().st_size:,} bytes)")
+
+        if args.tier2_dir is not None:
+            args.tier2_dir.mkdir(parents=True, exist_ok=True)
+            tier2_specs = [
+                ("ne_512_countries_10", "natural_earth_v5_1_2.countries_10", {"name_field": "NAME", "abbrev_field": "POSTAL", "iso_a3_field": "ISO_A3", "iso_a3_fallback_field": "ISO_A3_EH"}),
+                ("ne_512_land_10", "natural_earth_v5_1_2.land_10", {"combine_all": True, "combine_number": 0, "combine_name": "land", "combine_abbrev": "lnd"}),
+                ("ne_512_us_states_10", "natural_earth_v5_1_2.us_states_10", {"name_field": "name", "abbrev_field": "postal", "field_filter": ["admin", "United States of America"], "bbox_filter": [-180.0, 18.0, -45.0, 72.0], "reset_index_numbers": True}),
+            ]
+            for key, ds_id, extra in tier2_specs:
+                spec = TIER2_SOURCES[key]
+                zpath = zip_dir / spec["fname"]
+                print(f"Syncing Tier 2 {key}...")
+                download_direct(spec["url"], zpath, spec["sha256"])
+                shp = extract_zip_find_shp(zpath, ext_dir / key)
+                t2_manifest = {
+                    "zstd_level": args.zstd_level,
+                    "datasets": [
+                        {
+                            "kind": "shapefile",
+                            "path": str(shp),
+                            "dataset_id": ds_id,
+                            "upstream_version": "5.1.2",
+                            **extra,
+                        }
+                    ],
+                }
+                mpath = workdir / f"{ds_id}.json"
+                mpath.write_text(json.dumps(t2_manifest, indent=2), encoding="utf-8")
+                out_pack = args.tier2_dir / f"{ds_id}.rmx.zst"
+                staged_t2 = workdir / f"{ds_id}.rmx.zst"
+                run_defc(["--compile-manifest", str(mpath), "--out", str(staged_t2)], args.defc_bin, env)
+                if not args.dry_run:
+                    tmp_t2 = out_pack.with_name(f".{out_pack.name}.tmp.{os.getpid()}")
+                    shutil.copyfile(staged_t2, tmp_t2)
+                    os.replace(tmp_t2, out_pack)
+                    print(f"Wrote Tier 2 pack {out_pack} ({out_pack.stat().st_size:,} bytes)")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

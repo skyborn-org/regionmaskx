@@ -1,0 +1,13 @@
+[package]
+name = "regionmaskx-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Pure-Rust high-speed geospatial region masking, analytical fractional overlap, and fused regional reduction core"
+
+[dependencies]
+thiserror = { workspace = true }
+rayon = { workspace = true }
+rstar = { workspace = true }

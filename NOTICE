@@ -1,0 +1,26 @@
+regionmaskx
+Copyright 2026 Qianye Su and Skyborn Organization
+
+Licensed under the Apache License, Version 2.0.
+
+This product includes or interoperates with compiled scientific and geographic
+region definitions derived from the following upstream datasets and projects:
+
+1. Natural Earth (v5.0.0 / v5.1.2, 110m / 50m / 10m cultural & physical vectors)
+   - Made with Natural Earth (https://www.naturalearthdata.com/)
+   - License: Public Domain
+
+2. IPCC AR6 WGI Reference Regions (v4)
+   - Iturbide, M., Gutiérrez, J. M., Alves, L. M., et al. (2020):
+     An update of IPCC climate reference regions for subcontinental analysis
+     of climate model data: definition and aggregated datasets.
+     Earth System Science Data, 12, 2959–2970.
+     (https://github.com/SantanderMetGroup/ATLAS)
+   - License: Creative Commons Attribution 4.0 International (CC BY 4.0)
+
+3. IPCC SREX Reference Regions, Giorgi Regions, and PRUDENCE Regions
+   - SREX (Seneviratne et al., 2012), Giorgi & Francisco (2000),
+     and Christensen & Christensen (2007)
+   - API conventions and reference polygon definitions aligned with `regionmask`
+     (https://github.com/regionmask/regionmask), Copyright (c) regionmask
+     developers, licensed under the MIT License.

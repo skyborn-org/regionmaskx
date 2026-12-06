@@ -1,0 +1,743 @@
+//! Geometry normalization, antimeridian unwrapping, polar-cap detection,
+//! GCJ-02/WGS-84 datum transforms, and bounding-box / cell-edge utilities.
+
+use std::f64::consts::PI;
+
+use crate::{BBox, CoreError, PoleMode, PolygonPart, RegionArena, RegionRecord, RingMeta};
+
+const KRASOVSKY_A: f64 = 6_378_245.0;
+const KRASOVSKY_EE: f64 = 0.006_693_421_622_965_943;
+
+impl BBox {
+    /// Returns the union (smallest enclosing bounding box) of `self` and `other`.
+    #[inline]
+    pub const fn union(&self, other: &Self) -> Self {
+        Self {
+            min_lon: if self.min_lon < other.min_lon {
+                self.min_lon
+            } else {
+                other.min_lon
+            },
+            min_lat: if self.min_lat < other.min_lat {
+                self.min_lat
+            } else {
+                other.min_lat
+            },
+            max_lon: if self.max_lon > other.max_lon {
+                self.max_lon
+            } else {
+                other.max_lon
+            },
+            max_lat: if self.max_lat > other.max_lat {
+                self.max_lat
+            } else {
+                other.max_lat
+            },
+        }
+    }
+
+    /// Returns `true` if `self` and `other` intersect (closed bounds).
+    #[inline]
+    pub fn intersects(&self, other: &Self) -> bool {
+        self.min_lon <= other.max_lon
+            && self.max_lon >= other.min_lon
+            && self.min_lat <= other.max_lat
+            && self.max_lat >= other.min_lat
+    }
+
+    /// Returns `true` if `(lon, lat)` lies within the closed bounding box.
+    #[inline]
+    pub fn contains_point(&self, lon: f64, lat: f64) -> bool {
+        lon >= self.min_lon && lon <= self.max_lon && lat >= self.min_lat && lat <= self.max_lat
+    }
+
+    /// Returns the planar degree-space area of the bounding box (`0.0` if degenerate).
+    #[inline]
+    pub fn area(&self) -> f64 {
+        (self.max_lon - self.min_lon).max(0.0) * (self.max_lat - self.min_lat).max(0.0)
+    }
+
+    /// Returns `self` shifted in longitude by `delta_lon`.
+    #[inline]
+    pub const fn shifted_lon(&self, delta_lon: f64) -> Self {
+        Self {
+            min_lon: self.min_lon + delta_lon,
+            min_lat: self.min_lat,
+            max_lon: self.max_lon + delta_lon,
+            max_lat: self.max_lat,
+        }
+    }
+}
+
+/// Computes the union of a non-empty sequence of bounding boxes.
+pub fn union_bboxes<'a>(bboxes: impl IntoIterator<Item = &'a BBox>) -> Option<BBox> {
+    let mut iter = bboxes.into_iter();
+    let mut acc = *iter.next()?;
+    for b in iter {
+        acc = acc.union(b);
+    }
+    Some(acc)
+}
+
+/// Normalizes a longitude into `[-180.0, 180.0]` or `[0.0, 360.0)` depending on `zero_to_360`.
+#[inline]
+pub fn normalize_lon(lon: f64, zero_to_360: bool) -> f64 {
+    if zero_to_360 {
+        let mut wrapped = lon.rem_euclid(360.0);
+        if wrapped == 360.0 {
+            wrapped = 0.0;
+        }
+        wrapped
+    } else {
+        let wrapped = (lon + 180.0).rem_euclid(360.0) - 180.0;
+        if wrapped == -180.0 && lon > 0.0 {
+            180.0
+        } else {
+            wrapped
+        }
+    }
+}
+
+/// Wraps a longitude difference into `(-180.0, 180.0]`.
+#[inline]
+pub fn wrap_delta_lon_180(dlon: f64) -> f64 {
+    let wrapped = (dlon + 180.0).rem_euclid(360.0) - 180.0;
+    if wrapped == -180.0 && dlon > 0.0 {
+        180.0
+    } else {
+        wrapped
+    }
+}
+
+/// Computes the signed planar area of a closed ring (`> 0` counter-clockwise, `< 0` clockwise).
+pub fn ring_signed_area(lons: &[f64], lats: &[f64]) -> f64 {
+    if lons.len() < 3 || lons.len() != lats.len() {
+        return 0.0;
+    }
+    let x0 = lons[0];
+    let y0 = lats[0];
+    let mut acc = 0.0;
+    for i in 0..lons.len() {
+        let j = (i + 1) % lons.len();
+        let ax = lons[i] - x0;
+        let ay = lats[i] - y0;
+        let bx = lons[j] - x0;
+        let by = lats[j] - y0;
+        acc += ax * by - bx * ay;
+    }
+    0.5 * acc
+}
+
+/// Computes the exact spherical signed area (`∮ sin(lat) dlon`, radians²) of a closed ring
+/// with linear edges in `(lon_deg, lat_deg)`.
+pub fn ring_spherical_signed_area(lons: &[f64], lats: &[f64]) -> f64 {
+    if lons.len() < 3 || lons.len() != lats.len() {
+        return 0.0;
+    }
+    let deg2rad = PI / 180.0;
+    let mut acc = 0.0;
+    for i in 0..lons.len() {
+        let j = (i + 1) % lons.len();
+        let dlon = (lons[j] - lons[i]) * deg2rad;
+        if dlon == 0.0 {
+            continue;
+        }
+        let phi0 = (lats[i].clamp(-90.0, 90.0)) * deg2rad;
+        let phi1 = (lats[j].clamp(-90.0, 90.0)) * deg2rad;
+        let mid_phi = 0.5 * (phi0 + phi1);
+        let half_dphi = 0.5 * (phi1 - phi0);
+        let sinc = if half_dphi.abs() < 1e-6 {
+            let h2 = half_dphi * half_dphi;
+            1.0 - h2 / 6.0 + (h2 * h2) / 120.0
+        } else {
+            half_dphi.sin() / half_dphi
+        };
+        acc += dlon * mid_phi.sin() * sinc;
+    }
+    acc
+}
+
+/// Computes the total unwrapped longitudinal winding (`∑ wrap_delta_lon_180(lon[i+1] - lon[i])`)
+/// of a ring. Non-polar closed rings yield `~0.0`; polar rings yield `±360.0`.
+pub fn ring_unwrapped_dlon_sum(lons: &[f64]) -> f64 {
+    if lons.len() < 2 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for i in 0..lons.len() {
+        let j = (i + 1) % lons.len();
+        let raw = lons[j] - lons[i];
+        // A full 360-degree seam jump (e.g. +180 -> -180 along a pole edge) has zero angular change.
+        let step = if (raw.abs() - 360.0).abs() < 1e-6 {
+            0.0
+        } else {
+            wrap_delta_lon_180(raw)
+        };
+        sum += step;
+    }
+    sum
+}
+
+/// Classifies polar wrap-around topology for a closed ring.
+///
+/// Detects both open polar coastline loops (`|∑ dlon| > 180°`) and explicitly closed
+/// full-`360°` polar caps touching `±90°`.
+pub fn infer_pole_mode(lons: &[f64], lats: &[f64]) -> PoleMode {
+    if lons.len() < 3 || lons.len() != lats.len() {
+        return PoleMode::None;
+    }
+    let sum_dlon = ring_unwrapped_dlon_sum(lons);
+    let mut min_lat = f64::INFINITY;
+    let mut max_lat = f64::NEG_INFINITY;
+    let mut min_lon = f64::INFINITY;
+    let mut max_lon = f64::NEG_INFINITY;
+    let mut lat_sum = 0.0;
+    for (&x, &y) in lons.iter().zip(lats.iter()) {
+        if x < min_lon {
+            min_lon = x;
+        }
+        if x > max_lon {
+            max_lon = x;
+        }
+        if y < min_lat {
+            min_lat = y;
+        }
+        if y > max_lat {
+            max_lat = y;
+        }
+        lat_sum += y;
+    }
+
+    if sum_dlon.abs() > 180.0 {
+        let mean_lat = lat_sum / (lons.len() as f64);
+        return if mean_lat >= 0.0 {
+            PoleMode::North
+        } else {
+            PoleMode::South
+        };
+    }
+
+    let full_lon_span = (max_lon - min_lon) >= 359.999;
+    if full_lon_span {
+        let touches_north = max_lat >= 89.999;
+        let touches_south = min_lat <= -89.999;
+        match (touches_north, touches_south) {
+            (true, true) => PoleMode::Both,
+            (true, false) => PoleMode::North,
+            (false, true) => PoleMode::South,
+            (false, false) => PoleMode::None,
+        }
+    } else {
+        PoleMode::None
+    }
+}
+
+/// Returns `true` if the ring has any antimeridian seam jump (`270° < |dx| < 360°`)
+/// or unwrapped coordinates extending beyond `[-180°, 180°]`.
+pub fn ring_crosses_antimeridian(lons: &[f64]) -> bool {
+    if lons.len() < 2 {
+        return false;
+    }
+    let mut min_lon = f64::INFINITY;
+    let mut max_lon = f64::NEG_INFINITY;
+    for i in 0..lons.len() {
+        let x0 = lons[i];
+        let x1 = lons[(i + 1) % lons.len()];
+        if x0 < min_lon {
+            min_lon = x0;
+        }
+        if x0 > max_lon {
+            max_lon = x0;
+        }
+        let d = (x1 - x0).abs();
+        if d > 270.0 && d < 359.999 {
+            return true;
+        }
+    }
+    min_lon < -180.0 || max_lon > 180.0
+}
+
+/// Unwraps a ring's longitudes continuously so antimeridian seam jumps (`270° < |dlon| < 360°`)
+/// become smooth steps in unwrapped `(lon, lat)` space without distorting wide prime-meridian boxes.
+pub fn unwrap_ring_lons(lons: &[f64]) -> Vec<f64> {
+    if lons.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(lons.len());
+    out.push(lons[0]);
+    let mut prev_raw = lons[0];
+    let mut prev_unwrapped = lons[0];
+    for &raw in &lons[1..] {
+        let diff = raw - prev_raw;
+        let step = if (diff.abs() - 360.0).abs() < 1e-6 {
+            diff
+        } else if diff.abs() > 270.0 {
+            wrap_delta_lon_180(diff)
+        } else {
+            diff
+        };
+        prev_unwrapped += step;
+        out.push(prev_unwrapped);
+        prev_raw = raw;
+    }
+    out
+}
+
+/// Computes the axis-aligned bounding box of coordinate slices.
+pub fn compute_bbox(lons: &[f64], lats: &[f64]) -> Option<BBox> {
+    if lons.is_empty() || lons.len() != lats.len() {
+        return None;
+    }
+    let mut min_lon = f64::INFINITY;
+    let mut min_lat = f64::INFINITY;
+    let mut max_lon = f64::NEG_INFINITY;
+    let mut max_lat = f64::NEG_INFINITY;
+    for (&x, &y) in lons.iter().zip(lats.iter()) {
+        if x < min_lon {
+            min_lon = x;
+        }
+        if x > max_lon {
+            max_lon = x;
+        }
+        if y < min_lat {
+            min_lat = y;
+        }
+        if y > max_lat {
+            max_lat = y;
+        }
+    }
+    Some(BBox::new(min_lon, min_lat, max_lon, max_lat))
+}
+
+/// Computes integer `360°` longitude shifts `k` such that `[poly_min + 360*k, poly_max + 360*k]`
+/// intersects `[grid_min, grid_max]`.
+#[inline]
+pub fn lon_wrap_shift_range(
+    poly_min: f64,
+    poly_max: f64,
+    grid_min: f64,
+    grid_max: f64,
+    wrap_lon: bool,
+) -> std::ops::RangeInclusive<i32> {
+    if !wrap_lon {
+        return 0..=0;
+    }
+    let k_start = ((grid_min - poly_max) / 360.0).ceil() as i32;
+    let k_end = ((grid_max - poly_min) / 360.0).floor() as i32;
+    k_start..=k_end
+}
+
+/// Infers ordered `(cell_min, cell_max)` bounds for a strictly monotonic 1D coordinate array
+/// (ascending or descending), optionally clamping bounds to `clamp_range`.
+pub fn infer_cell_edges(
+    coords: &[f64],
+    clamp_range: Option<(f64, f64)>,
+) -> Result<Vec<(f64, f64)>, CoreError> {
+    if coords.is_empty() {
+        return Ok(Vec::new());
+    }
+    for &c in coords {
+        if !c.is_finite() {
+            return Err(CoreError::InvalidGrid(
+                "coordinate array contains non-finite value".to_string(),
+            ));
+        }
+    }
+    let n = coords.len();
+    let mut edges = Vec::with_capacity(n);
+    if n == 1 {
+        let mut lo = coords[0] - 0.5;
+        let mut hi = coords[0] + 0.5;
+        if let Some((c_lo, c_hi)) = clamp_range {
+            lo = lo.max(c_lo);
+            hi = hi.min(c_hi);
+        }
+        edges.push((lo, hi));
+        return Ok(edges);
+    }
+
+    let ascending = coords[1] > coords[0];
+    for i in 1..n {
+        if ascending {
+            if coords[i] <= coords[i - 1] {
+                return Err(CoreError::InvalidGrid(
+                    "coordinate array is not strictly monotonic ascending".to_string(),
+                ));
+            }
+        } else if coords[i] >= coords[i - 1] {
+            return Err(CoreError::InvalidGrid(
+                "coordinate array is not strictly monotonic descending".to_string(),
+            ));
+        }
+    }
+
+    for i in 0..n {
+        let mut b0 = if i == 0 {
+            coords[0] - 0.5 * (coords[1] - coords[0])
+        } else {
+            0.5 * (coords[i - 1] + coords[i])
+        };
+        let mut b1 = if i + 1 == n {
+            coords[n - 1] + 0.5 * (coords[n - 1] - coords[n - 2])
+        } else {
+            0.5 * (coords[i] + coords[i + 1])
+        };
+        if b0 > b1 {
+            std::mem::swap(&mut b0, &mut b1);
+        }
+        if let Some((c_lo, c_hi)) = clamp_range {
+            b0 = b0.clamp(c_lo, c_hi);
+            b1 = b1.clamp(c_lo, c_hi);
+        }
+        edges.push((b0, b1));
+    }
+    Ok(edges)
+}
+
+/// Validates a 1D coordinate array for finiteness and returns `(min, max, is_ascending, is_descending)`.
+pub fn inspect_1d_coords(coords: &[f64]) -> Result<(f64, f64, bool, bool), CoreError> {
+    if coords.is_empty() {
+        return Ok((0.0, 0.0, true, true));
+    }
+    let mut min_v = f64::INFINITY;
+    let mut max_v = f64::NEG_INFINITY;
+    let mut asc = true;
+    let mut desc = true;
+    for i in 0..coords.len() {
+        let v = coords[i];
+        if !v.is_finite() {
+            return Err(CoreError::InvalidGrid(
+                "1D coordinate array contains NaN or Inf".to_string(),
+            ));
+        }
+        if v < min_v {
+            min_v = v;
+        }
+        if v > max_v {
+            max_v = v;
+        }
+        if i > 0 {
+            if v <= coords[i - 1] {
+                asc = false;
+            }
+            if v >= coords[i - 1] {
+                desc = false;
+            }
+        }
+    }
+    Ok((min_v, max_v, asc, desc))
+}
+
+#[inline]
+fn out_of_china(lon: f64, lat: f64) -> bool {
+    !(72.004..=137.8347).contains(&lon) || !(0.8293..=55.8271).contains(&lat)
+}
+
+#[inline]
+fn transform_lat(x: f64, y: f64) -> f64 {
+    let mut ret = -100.0 + 2.0 * x + 3.0 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * x.abs().sqrt();
+    ret += (20.0 * (6.0 * x * PI).sin() + 20.0 * (2.0 * x * PI).sin()) * (2.0 / 3.0);
+    ret += (20.0 * (y * PI).sin() + 40.0 * (y / 3.0 * PI).sin()) * (2.0 / 3.0);
+    ret += (160.0 * (y / 12.0 * PI).sin() + 320.0 * (y * PI / 30.0).sin()) * (2.0 / 3.0);
+    ret
+}
+
+#[inline]
+fn transform_lon(x: f64, y: f64) -> f64 {
+    let mut ret = 300.0 + x + 2.0 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * x.abs().sqrt();
+    ret += (20.0 * (6.0 * x * PI).sin() + 20.0 * (2.0 * x * PI).sin()) * (2.0 / 3.0);
+    ret += (20.0 * (x * PI).sin() + 40.0 * (x / 3.0 * PI).sin()) * (2.0 / 3.0);
+    ret += (150.0 * (x / 12.0 * PI).sin() + 300.0 * (x / 30.0 * PI).sin()) * (2.0 / 3.0);
+    ret
+}
+
+#[inline]
+fn gcj02_offset(wgs_lon: f64, wgs_lat: f64) -> (f64, f64) {
+    let x = wgs_lon - 105.0;
+    let y = wgs_lat - 35.0;
+    let dlat = transform_lat(x, y);
+    let dlon = transform_lon(x, y);
+    let rad_lat = wgs_lat * (PI / 180.0);
+    let sin_lat = rad_lat.sin();
+    let magic = 1.0 - KRASOVSKY_EE * sin_lat * sin_lat;
+    let sqrt_magic = magic.sqrt();
+    let dlat_deg = (dlat * 180.0)
+        / ((KRASOVSKY_A * (1.0 - KRASOVSKY_EE)) / (magic * sqrt_magic) * PI);
+    let dlon_deg = (dlon * 180.0) / (KRASOVSKY_A / sqrt_magic * rad_lat.cos() * PI);
+    (dlon_deg, dlat_deg)
+}
+
+/// Converts WGS-84 `(lon, lat)` degrees to GCJ-02 (Mars coordinates) in pure Rust.
+#[inline]
+pub fn wgs84_to_gcj02(lon: f64, lat: f64) -> (f64, f64) {
+    if out_of_china(lon, lat) {
+        return (lon, lat);
+    }
+    let (dlon, dlat) = gcj02_offset(lon, lat);
+    (lon + dlon, lat + dlat)
+}
+
+/// Converts GCJ-02 `(lon, lat)` degrees back to WGS-84 using high-precision fixed-point iteration
+/// (sub-millimeter accuracy).
+#[inline]
+pub fn gcj02_to_wgs84(lon: f64, lat: f64) -> (f64, f64) {
+    if out_of_china(lon, lat) {
+        return (lon, lat);
+    }
+    let mut wgs_lon = lon;
+    let mut wgs_lat = lat;
+    for _ in 0..6 {
+        let (glon, glat) = wgs84_to_gcj02(wgs_lon, wgs_lat);
+        let dlon = glon - lon;
+        let dlat = glat - lat;
+        wgs_lon -= dlon;
+        wgs_lat -= dlat;
+        if dlon.abs() < 1e-12 && dlat.abs() < 1e-12 {
+            break;
+        }
+    }
+    (wgs_lon, wgs_lat)
+}
+
+/// Converts coordinate slices from WGS-84 to GCJ-02 in place.
+pub fn wgs84_to_gcj02_in_place(lons: &mut [f64], lats: &mut [f64]) -> Result<(), CoreError> {
+    if lons.len() != lats.len() {
+        return Err(CoreError::InvalidGeometry(
+            "lon and lat slices have different lengths".to_string(),
+        ));
+    }
+    for (x, y) in lons.iter_mut().zip(lats.iter_mut()) {
+        (*x, *y) = wgs84_to_gcj02(*x, *y);
+    }
+    Ok(())
+}
+
+/// Converts coordinate slices from GCJ-02 to WGS-84 in place.
+pub fn gcj02_to_wgs84_in_place(lons: &mut [f64], lats: &mut [f64]) -> Result<(), CoreError> {
+    if lons.len() != lats.len() {
+        return Err(CoreError::InvalidGeometry(
+            "lon and lat slices have different lengths".to_string(),
+        ));
+    }
+    for (x, y) in lons.iter_mut().zip(lats.iter_mut()) {
+        (*x, *y) = gcj02_to_wgs84(*x, *y);
+    }
+    Ok(())
+}
+
+/// Polygon part input tuple: `(exterior_lons, exterior_lats, hole_rings)`.
+pub type PolygonPartInput<'a> = (&'a [f64], &'a [f64], Vec<(&'a [f64], &'a [f64])>);
+
+/// Builder helper for constructing a [`RegionArena`] from multi-part polygon rings,
+/// computing bounding boxes, antimeridian flags, pole modes, and area-weighted centroids.
+#[derive(Debug, Default)]
+pub struct RegionArenaBuilder {
+    arena: RegionArena,
+}
+
+impl RegionArenaBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Appends a logical region consisting of one or more polygon parts.
+    /// Each part is `(exterior_lons, exterior_lats, holes)`.
+    pub fn push_region<'a>(
+        &mut self,
+        number: i32,
+        name: impl Into<String>,
+        abbrev: impl Into<String>,
+        iso_a3: Option<String>,
+        parts: &[PolygonPartInput<'a>],
+    ) -> Result<u32, CoreError> {
+        if parts.is_empty() {
+            return Err(CoreError::InvalidGeometry(
+                "region must have at least one polygon part".to_string(),
+            ));
+        }
+        let region_idx = self.arena.regions.len() as u32;
+        let part_start = self.arena.parts.len() as u32;
+        let mut region_bbox: Option<BBox> = None;
+        let mut weighted_cx = 0.0;
+        let mut weighted_cy = 0.0;
+        let mut total_abs_area = 0.0;
+
+        for (ext_lons, ext_lats, holes) in parts {
+            if ext_lons.len() < 3 || ext_lons.len() != ext_lats.len() {
+                return Err(CoreError::InvalidGeometry(
+                    "exterior ring must have at least 3 valid vertices".to_string(),
+                ));
+            }
+            let ring_start = self.arena.rings.len() as u32;
+            let ext_bbox = compute_bbox(ext_lons, ext_lats).ok_or_else(|| {
+                CoreError::InvalidGeometry("failed to compute exterior ring bbox".to_string())
+            })?;
+            let pole_mode = infer_pole_mode(ext_lons, ext_lats);
+            let crosses_antimeridian = ring_crosses_antimeridian(ext_lons);
+
+            let v_start = self.arena.lons.len() as u32;
+            self.arena.lons.extend_from_slice(ext_lons);
+            self.arena.lats.extend_from_slice(ext_lats);
+            self.arena.rings.push(RingMeta {
+                vertex_start: v_start,
+                vertex_len: ext_lons.len() as u32,
+                is_hole: false,
+                bbox: ext_bbox,
+            });
+
+            let ext_area = ring_signed_area(ext_lons, ext_lats).abs();
+            let cx = ext_lons.iter().sum::<f64>() / (ext_lons.len() as f64);
+            let cy = ext_lats.iter().sum::<f64>() / (ext_lats.len() as f64);
+            let w = ext_area.max(1e-12);
+            weighted_cx += cx * w;
+            weighted_cy += cy * w;
+            total_abs_area += w;
+
+            for (h_lons, h_lats) in holes {
+                if h_lons.len() < 3 || h_lons.len() != h_lats.len() {
+                    return Err(CoreError::InvalidGeometry(
+                        "hole ring must have at least 3 valid vertices".to_string(),
+                    ));
+                }
+                let h_bbox = compute_bbox(h_lons, h_lats).ok_or_else(|| {
+                    CoreError::InvalidGeometry("failed to compute hole ring bbox".to_string())
+                })?;
+                let hv_start = self.arena.lons.len() as u32;
+                self.arena.lons.extend_from_slice(h_lons);
+                self.arena.lats.extend_from_slice(h_lats);
+                self.arena.rings.push(RingMeta {
+                    vertex_start: hv_start,
+                    vertex_len: h_lons.len() as u32,
+                    is_hole: true,
+                    bbox: h_bbox,
+                });
+            }
+
+            let ring_count = (self.arena.rings.len() as u32) - ring_start;
+            self.arena.parts.push(PolygonPart {
+                region_idx,
+                ring_start,
+                ring_count,
+                bbox: ext_bbox,
+                pole_mode,
+                crosses_antimeridian,
+            });
+            region_bbox = Some(match region_bbox {
+                Some(b) => b.union(&ext_bbox),
+                None => ext_bbox,
+            });
+        }
+
+        let bbox = region_bbox.expect("non-empty parts guarantees region_bbox");
+        let (centroid_lon, centroid_lat) = if total_abs_area > 0.0 {
+            (weighted_cx / total_abs_area, weighted_cy / total_abs_area)
+        } else {
+            (
+                0.5 * (bbox.min_lon + bbox.max_lon),
+                0.5 * (bbox.min_lat + bbox.max_lat),
+            )
+        };
+
+        self.arena.regions.push(RegionRecord {
+            number,
+            name: name.into(),
+            abbrev: abbrev.into(),
+            iso_a3,
+            part_start,
+            part_count: parts.len() as u32,
+            bbox,
+            centroid_lon,
+            centroid_lat,
+        });
+        Ok(region_idx)
+    }
+
+    /// Merges multiple existing regions in `source` by `region_indices` into a single new
+    /// union region inside `self`.
+    pub fn push_region_union(
+        &mut self,
+        source: &RegionArena,
+        region_indices: &[usize],
+        number: i32,
+        name: impl Into<String>,
+        abbrev: impl Into<String>,
+        iso_a3: Option<String>,
+    ) -> Result<u32, CoreError> {
+        if region_indices.is_empty() {
+            return Err(CoreError::InvalidGeometry(
+                "union requires at least one source region".to_string(),
+            ));
+        }
+        let new_region_idx = self.arena.regions.len() as u32;
+        let part_start = self.arena.parts.len() as u32;
+        let mut union_bbox: Option<BBox> = None;
+        let mut cx_acc = 0.0;
+        let mut cy_acc = 0.0;
+        let mut w_acc = 0.0;
+
+        for &src_idx in region_indices {
+            let rec = source.regions.get(src_idx).ok_or_else(|| {
+                CoreError::InvalidGeometry(format!("unknown source region index {src_idx}"))
+            })?;
+            let p_start = rec.part_start as usize;
+            let p_end = p_start + rec.part_count as usize;
+            for src_part in &source.parts[p_start..p_end] {
+                let r_start = self.arena.rings.len() as u32;
+                let sr_start = src_part.ring_start as usize;
+                let sr_end = sr_start + src_part.ring_count as usize;
+                for sr_idx in sr_start..sr_end {
+                    let sr_meta = source.rings[sr_idx];
+                    let (lons, lats) = source.ring_coords(sr_idx).ok_or_else(|| {
+                        CoreError::InvalidGeometry("invalid ring span in source arena".to_string())
+                    })?;
+                    let v_start = self.arena.lons.len() as u32;
+                    self.arena.lons.extend_from_slice(lons);
+                    self.arena.lats.extend_from_slice(lats);
+                    self.arena.rings.push(RingMeta {
+                        vertex_start: v_start,
+                        vertex_len: sr_meta.vertex_len,
+                        is_hole: sr_meta.is_hole,
+                        bbox: sr_meta.bbox,
+                    });
+                }
+                self.arena.parts.push(PolygonPart {
+                    region_idx: new_region_idx,
+                    ring_start: r_start,
+                    ring_count: src_part.ring_count,
+                    bbox: src_part.bbox,
+                    pole_mode: src_part.pole_mode,
+                    crosses_antimeridian: src_part.crosses_antimeridian,
+                });
+                union_bbox = Some(match union_bbox {
+                    Some(b) => b.union(&src_part.bbox),
+                    None => src_part.bbox,
+                });
+                let area_w = src_part.bbox.area().max(1e-12);
+                cx_acc += 0.5 * (src_part.bbox.min_lon + src_part.bbox.max_lon) * area_w;
+                cy_acc += 0.5 * (src_part.bbox.min_lat + src_part.bbox.max_lat) * area_w;
+                w_acc += area_w;
+            }
+        }
+
+        let bbox = union_bbox.ok_or_else(|| {
+            CoreError::InvalidGeometry("source regions contain no polygon parts".to_string())
+        })?;
+        let part_count = (self.arena.parts.len() as u32) - part_start;
+        self.arena.regions.push(RegionRecord {
+            number,
+            name: name.into(),
+            abbrev: abbrev.into(),
+            iso_a3,
+            part_start,
+            part_count,
+            bbox,
+            centroid_lon: cx_acc / w_acc,
+            centroid_lat: cy_acc / w_acc,
+        });
+        Ok(new_region_idx)
+    }
+
+    pub fn build(self) -> RegionArena {
+        self.arena
+    }
+}

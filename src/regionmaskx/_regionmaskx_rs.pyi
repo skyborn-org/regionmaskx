@@ -1,0 +1,282 @@
+from __future__ import annotations
+
+from typing import Any, Sequence, overload
+
+import numpy as np
+from numpy.typing import NDArray
+
+__version__: str
+PAR_WORK_THRESHOLD: int
+
+class SparseMask3D:
+    @property
+    def n_regions(self) -> int: ...
+    @property
+    def n_lat(self) -> int: ...
+    @property
+    def n_lon(self) -> int: ...
+    @property
+    def nnz(self) -> int: ...
+    @property
+    def is_fractional(self) -> bool: ...
+    @property
+    def indptr(self) -> NDArray[np.uintp]: ...
+    @property
+    def cell_indices(self) -> NDArray[np.uint32]: ...
+    @property
+    def weights(self) -> NDArray[np.float32] | None: ...
+    def to_dense_bool(self) -> NDArray[np.bool_]: ...
+    def to_dense_frac(self) -> NDArray[np.float32]: ...
+    def reduce(
+        self,
+        data: NDArray[np.float32] | NDArray[np.float64],
+        weights: NDArray[np.float32] | NDArray[np.float64] | None = None,
+        kind: str = "mean",
+        parallel: bool = True,
+    ) -> NDArray[np.float64]: ...
+
+class PreparedRegions:
+    def __len__(self) -> int: ...
+    @property
+    def numbers(self) -> list[int]: ...
+    @property
+    def names(self) -> list[str]: ...
+    @property
+    def abbrevs(self) -> list[str]: ...
+    @property
+    def iso_a3s(self) -> list[str | None]: ...
+    @property
+    def bboxes(self) -> list[tuple[float, float, float, float]]: ...
+    @property
+    def centroids(self) -> list[tuple[float, float]]: ...
+    def ring_coords(self, region_idx: int) -> list[list[tuple[list[float], list[float]]]]: ...
+    @classmethod
+    def from_geo_interfaces(
+        cls,
+        geoms: Sequence[Any],
+        numbers: Sequence[int],
+        names: Sequence[str],
+        abbrevs: Sequence[str],
+        iso_a3s: Sequence[str | None] | None = None,
+        gcj02: bool = False,
+    ) -> PreparedRegions: ...
+    @classmethod
+    def from_wkb(
+        cls,
+        wkb_list: Sequence[bytes],
+        numbers: Sequence[int],
+        names: Sequence[str],
+        abbrevs: Sequence[str],
+        iso_a3s: Sequence[str | None] | None = None,
+        gcj02: bool = False,
+    ) -> PreparedRegions: ...
+    @classmethod
+    def from_geojson(
+        cls,
+        geojson_str: str,
+        number_col: str | None = None,
+        name_col: str | None = None,
+        abbrev_col: str | None = None,
+        iso_col: str | None = None,
+        gcj02: bool = False,
+    ) -> tuple[PreparedRegions, dict[str, list[str | None]]]: ...
+    @classmethod
+    def from_shapefile(
+        cls,
+        path: str,
+        number_col: str | None = None,
+        name_col: str | None = None,
+        abbrev_col: str | None = None,
+        iso_col: str | None = None,
+        gcj02: bool = False,
+    ) -> tuple[PreparedRegions, dict[str, list[str | None]]]: ...
+    def subset(self, indices: Sequence[int]) -> PreparedRegions: ...
+    def union(self, other: PreparedRegions, numbers: Sequence[int]) -> PreparedRegions: ...
+    def mask_rectilinear_i16(
+        self,
+        lon: NDArray[np.float64],
+        lat: NDArray[np.float64],
+        map_numbers: bool = True,
+        fill_value: int = -1,
+        area_mode: str = "planar",
+        edge_rule: str = "regionmask",
+        wrap_lon: bool = True,
+        use_overlap_resolution: bool = True,
+        parallel: bool = True,
+    ) -> NDArray[np.int16]: ...
+    def mask_rectilinear_i32(
+        self,
+        lon: NDArray[np.float64],
+        lat: NDArray[np.float64],
+        map_numbers: bool = True,
+        fill_value: int = -1,
+        area_mode: str = "planar",
+        edge_rule: str = "regionmask",
+        wrap_lon: bool = True,
+        use_overlap_resolution: bool = True,
+        parallel: bool = True,
+    ) -> NDArray[np.int32]: ...
+    def mask_rectilinear_f64(
+        self,
+        lon: NDArray[np.float64],
+        lat: NDArray[np.float64],
+        map_numbers: bool = True,
+        area_mode: str = "planar",
+        edge_rule: str = "regionmask",
+        wrap_lon: bool = True,
+        use_overlap_resolution: bool = True,
+        parallel: bool = True,
+    ) -> NDArray[np.float64]: ...
+    def mask_rectilinear_3d_bool(
+        self,
+        lon: NDArray[np.float64],
+        lat: NDArray[np.float64],
+        area_mode: str = "planar",
+        edge_rule: str = "regionmask",
+        wrap_lon: bool = True,
+        use_overlap_resolution: bool = True,
+        parallel: bool = True,
+    ) -> NDArray[np.bool_]: ...
+    def mask_rectilinear_3d_frac(
+        self,
+        lon: NDArray[np.float64],
+        lat: NDArray[np.float64],
+        area_mode: str = "spherical",
+        edge_rule: str = "regionmask",
+        wrap_lon: bool = True,
+        use_overlap_resolution: bool = True,
+        parallel: bool = True,
+    ) -> NDArray[np.float32]: ...
+    def mask_rectilinear_3d_sparse(
+        self,
+        lon: NDArray[np.float64],
+        lat: NDArray[np.float64],
+        fractional: bool = False,
+        area_mode: str = "spherical",
+        edge_rule: str = "regionmask",
+        wrap_lon: bool = True,
+        use_overlap_resolution: bool = True,
+        parallel: bool = True,
+    ) -> SparseMask3D: ...
+    def mask_curvilinear_i16(
+        self,
+        lon: NDArray[np.float64],
+        lat: NDArray[np.float64],
+        map_numbers: bool = True,
+        fill_value: int = -1,
+        area_mode: str = "planar",
+        edge_rule: str = "regionmask",
+        wrap_lon: bool = True,
+        use_overlap_resolution: bool = True,
+        parallel: bool = True,
+    ) -> NDArray[np.int16]: ...
+    def mask_curvilinear_i32(
+        self,
+        lon: NDArray[np.float64],
+        lat: NDArray[np.float64],
+        map_numbers: bool = True,
+        fill_value: int = -1,
+        area_mode: str = "planar",
+        edge_rule: str = "regionmask",
+        wrap_lon: bool = True,
+        use_overlap_resolution: bool = True,
+        parallel: bool = True,
+    ) -> NDArray[np.int32]: ...
+    def mask_curvilinear_f64(
+        self,
+        lon: NDArray[np.float64],
+        lat: NDArray[np.float64],
+        map_numbers: bool = True,
+        area_mode: str = "planar",
+        edge_rule: str = "regionmask",
+        wrap_lon: bool = True,
+        use_overlap_resolution: bool = True,
+        parallel: bool = True,
+    ) -> NDArray[np.float64]: ...
+    def mask_unstructured_i16(
+        self,
+        lon: NDArray[np.float64],
+        lat: NDArray[np.float64],
+        map_numbers: bool = True,
+        fill_value: int = -1,
+        area_mode: str = "planar",
+        edge_rule: str = "regionmask",
+        wrap_lon: bool = True,
+        use_overlap_resolution: bool = True,
+        parallel: bool = True,
+    ) -> NDArray[np.int16]: ...
+    def mask_unstructured_i32(
+        self,
+        lon: NDArray[np.float64],
+        lat: NDArray[np.float64],
+        map_numbers: bool = True,
+        fill_value: int = -1,
+        area_mode: str = "planar",
+        edge_rule: str = "regionmask",
+        wrap_lon: bool = True,
+        use_overlap_resolution: bool = True,
+        parallel: bool = True,
+    ) -> NDArray[np.int32]: ...
+    def mask_unstructured_f64(
+        self,
+        lon: NDArray[np.float64],
+        lat: NDArray[np.float64],
+        map_numbers: bool = True,
+        area_mode: str = "planar",
+        edge_rule: str = "regionmask",
+        wrap_lon: bool = True,
+        use_overlap_resolution: bool = True,
+        parallel: bool = True,
+    ) -> NDArray[np.float64]: ...
+    def reduce_rectilinear(
+        self,
+        data: NDArray[np.float32] | NDArray[np.float64],
+        lon: NDArray[np.float64],
+        lat: NDArray[np.float64],
+        weights: NDArray[np.float32] | NDArray[np.float64] | None = None,
+        kind: str = "mean",
+        fractional: bool = False,
+        area_mode: str = "spherical",
+        edge_rule: str = "regionmask",
+        wrap_lon: bool = True,
+        use_overlap_resolution: bool = True,
+        parallel: bool = True,
+    ) -> NDArray[np.float64]: ...
+    def reduce_unstructured(
+        self,
+        data: NDArray[np.float32] | NDArray[np.float64],
+        lon: NDArray[np.float64],
+        lat: NDArray[np.float64],
+        weights: NDArray[np.float32] | NDArray[np.float64] | None = None,
+        kind: str = "mean",
+        area_mode: str = "planar",
+        edge_rule: str = "regionmask",
+        wrap_lon: bool = True,
+        use_overlap_resolution: bool = True,
+        parallel: bool = True,
+    ) -> NDArray[np.float64]: ...
+
+def registry_info() -> dict[str, Any]: ...
+def core_capabilities() -> dict[str, Any]: ...
+def list_builtin_datasets() -> list[str]: ...
+def load_builtin_dataset(dataset_id: str) -> tuple[PreparedRegions, dict[str, Any]]: ...
+def list_rmx_pack(path: str) -> list[str]: ...
+def load_rmx_pack(path: str, dataset_id: str | None = None) -> tuple[PreparedRegions, dict[str, Any]]: ...
+
+@overload
+def gcj02_to_wgs84(lon: float, lat: float) -> tuple[float, float]: ...
+@overload
+def gcj02_to_wgs84(
+    lon: NDArray[np.float64], lat: NDArray[np.float64]
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
+
+@overload
+def wgs84_to_gcj02(lon: float, lat: float) -> tuple[float, float]: ...
+@overload
+def wgs84_to_gcj02(
+    lon: NDArray[np.float64], lat: NDArray[np.float64]
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
+
+def _validate_coord_pair_stub(
+    lon: NDArray[np.float64], lat: NDArray[np.float64]
+) -> tuple[int, int]: ...
