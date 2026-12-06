@@ -2,6 +2,7 @@
 //! and non-contiguous/strided (e.g. transposed MODIS `(Time, Lon, Lat)`) arrays.
 
 use rayon::prelude::*;
+use regionmaskx_core::reduce::{reduce_cell_samples, VarAccum};
 use regionmaskx_core::{
     CoreError, MaskOptions, PreparedRegions, ReductionKind, ReductionPlan, SampleFloat,
     SparseMask3D,
@@ -144,6 +145,7 @@ fn finalize_reduction(val_acc: f64, w_acc: f64, count: usize, kind: ReductionKin
             }
         }
         ReductionKind::Count => count as f64,
+        _ => f64::NAN,
     }
 }
 
@@ -178,6 +180,79 @@ fn reduce_region_raw_strided<T: SampleFloat>(
         }
     }
     (val_acc, w_acc, count)
+}
+
+#[inline]
+fn reduce_region_kind_strided<T: SampleFloat>(
+    plan: &ReductionPlan,
+    base_ptr: SendConstPtr<T>,
+    lead_off: isize,
+    spatial_offsets: &[isize],
+    r: usize,
+    kind: ReductionKind,
+    scratch: &mut Vec<(f64, f64)>,
+) -> f64 {
+    let start = plan.indptr[r];
+    let end = plan.indptr[r + 1];
+    let sp_slice = &spatial_offsets[start..end];
+    let w_slice = &plan.weights[start..end];
+    match kind {
+        ReductionKind::Mean | ReductionKind::Sum | ReductionKind::Count => {
+            let (va, wa, cnt) =
+                reduce_region_raw_strided(plan, base_ptr, lead_off, spatial_offsets, r);
+            finalize_reduction(va, wa, cnt, kind)
+        }
+        ReductionKind::Var { ddof } | ReductionKind::Std { ddof } => {
+            let mut acc = VarAccum::default();
+            for (&sp_off, &w) in sp_slice.iter().zip(w_slice.iter()) {
+                let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
+                acc.push(x, w);
+            }
+            if matches!(kind, ReductionKind::Std { .. }) {
+                acc.finalize_std(ddof)
+            } else {
+                acc.finalize_var(ddof)
+            }
+        }
+        ReductionKind::Min => {
+            let mut best = f64::INFINITY;
+            for &sp_off in sp_slice {
+                let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
+                if x.is_finite() && x < best {
+                    best = x;
+                }
+            }
+            if best.is_finite() {
+                best
+            } else {
+                f64::NAN
+            }
+        }
+        ReductionKind::Max => {
+            let mut best = f64::NEG_INFINITY;
+            for &sp_off in sp_slice {
+                let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
+                if x.is_finite() && x > best {
+                    best = x;
+                }
+            }
+            if best.is_finite() {
+                best
+            } else {
+                f64::NAN
+            }
+        }
+        ReductionKind::Quantile { .. } => {
+            scratch.clear();
+            for (&sp_off, &w) in sp_slice.iter().zip(w_slice.iter()) {
+                let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
+                if x.is_finite() && w.is_finite() && w > 0.0 {
+                    scratch.push((x, w));
+                }
+            }
+            reduce_cell_samples(scratch, kind).unwrap_or(f64::NAN)
+        }
+    }
 }
 
 #[inline]
@@ -216,6 +291,100 @@ fn reduce_region_raw_strided_par<T: SampleFloat>(
         )
 }
 
+#[inline]
+fn reduce_region_kind_strided_par<T: SampleFloat>(
+    plan: &ReductionPlan,
+    base_ptr: SendConstPtr<T>,
+    lead_off: isize,
+    spatial_offsets: &[isize],
+    r: usize,
+    kind: ReductionKind,
+    scratch: &mut Vec<(f64, f64)>,
+) -> f64 {
+    let start = plan.indptr[r];
+    let end = plan.indptr[r + 1];
+    if end - start < INTRA_REGION_CHUNK * 2 {
+        return reduce_region_kind_strided(
+            plan,
+            base_ptr,
+            lead_off,
+            spatial_offsets,
+            r,
+            kind,
+            scratch,
+        );
+    }
+    match kind {
+        ReductionKind::Mean | ReductionKind::Sum | ReductionKind::Count => {
+            let (va, wa, cnt) =
+                reduce_region_raw_strided_par(plan, base_ptr, lead_off, spatial_offsets, r);
+            finalize_reduction(va, wa, cnt, kind)
+        }
+        ReductionKind::Var { ddof } | ReductionKind::Std { ddof } => {
+            let acc = spatial_offsets[start..end]
+                .par_chunks(INTRA_REGION_CHUNK)
+                .zip(plan.weights[start..end].par_chunks(INTRA_REGION_CHUNK))
+                .map(|(sp_c, w_c)| {
+                    let mut local = VarAccum::default();
+                    for (&sp_off, &w) in sp_c.iter().zip(w_c.iter()) {
+                        let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
+                        local.push(x, w);
+                    }
+                    local
+                })
+                .reduce(VarAccum::default, VarAccum::merge);
+            if matches!(kind, ReductionKind::Std { .. }) {
+                acc.finalize_std(ddof)
+            } else {
+                acc.finalize_var(ddof)
+            }
+        }
+        ReductionKind::Min => {
+            let best = spatial_offsets[start..end]
+                .par_chunks(INTRA_REGION_CHUNK)
+                .map(|sp_c| {
+                    let mut b = f64::INFINITY;
+                    for &sp_off in sp_c {
+                        let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
+                        if x.is_finite() && x < b {
+                            b = x;
+                        }
+                    }
+                    b
+                })
+                .reduce(|| f64::INFINITY, f64::min);
+            if best.is_finite() {
+                best
+            } else {
+                f64::NAN
+            }
+        }
+        ReductionKind::Max => {
+            let best = spatial_offsets[start..end]
+                .par_chunks(INTRA_REGION_CHUNK)
+                .map(|sp_c| {
+                    let mut b = f64::NEG_INFINITY;
+                    for &sp_off in sp_c {
+                        let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
+                        if x.is_finite() && x > b {
+                            b = x;
+                        }
+                    }
+                    b
+                })
+                .reduce(|| f64::NEG_INFINITY, f64::max);
+            if best.is_finite() {
+                best
+            } else {
+                f64::NAN
+            }
+        }
+        ReductionKind::Quantile { .. } => {
+            reduce_region_kind_strided(plan, base_ptr, lead_off, spatial_offsets, r, kind, scratch)
+        }
+    }
+}
+
 pub unsafe fn reduce_plan_strided<T: SampleFloat>(
     plan: &ReductionPlan,
     base_ptr: SendConstPtr<T>,
@@ -237,45 +406,72 @@ pub unsafe fn reduce_plan_strided<T: SampleFloat>(
     if use_par && leading_len >= threads.max(4) {
         out.par_chunks_mut(n_regions)
             .zip(leading_offsets.par_iter())
-            .for_each(|(row_out, &lead_off)| {
-                for (r, slot) in row_out.iter_mut().enumerate() {
-                    let (va, wa, cnt) =
-                        reduce_region_raw_strided(plan, base_ptr, lead_off, spatial_offsets, r);
-                    *slot = finalize_reduction(va, wa, cnt, kind);
-                }
-            });
+            .for_each_init(
+                || Vec::with_capacity(64),
+                |scratch, (row_out, &lead_off)| {
+                    for (r, slot) in row_out.iter_mut().enumerate() {
+                        *slot = reduce_region_kind_strided(
+                            plan,
+                            base_ptr,
+                            lead_off,
+                            spatial_offsets,
+                            r,
+                            kind,
+                            scratch,
+                        );
+                    }
+                },
+            );
     } else if use_par && plan.nnz() >= REDUCE_PAR_THRESHOLD {
         if n_regions >= 2 * threads {
             for (lead_idx, &lead_off) in leading_offsets.iter().enumerate() {
                 let row_out = &mut out[lead_idx * n_regions..(lead_idx + 1) * n_regions];
-                row_out.par_iter_mut().enumerate().for_each(|(r, slot)| {
-                    let (va, wa, cnt) =
-                        reduce_region_raw_strided(plan, base_ptr, lead_off, spatial_offsets, r);
-                    *slot = finalize_reduction(va, wa, cnt, kind);
-                });
+                row_out.par_iter_mut().enumerate().for_each_init(
+                    || Vec::with_capacity(64),
+                    |scratch, (r, slot)| {
+                        *slot = reduce_region_kind_strided(
+                            plan,
+                            base_ptr,
+                            lead_off,
+                            spatial_offsets,
+                            r,
+                            kind,
+                            scratch,
+                        );
+                    },
+                );
             }
         } else {
+            let mut scratch = Vec::with_capacity(64);
             for (lead_idx, &lead_off) in leading_offsets.iter().enumerate() {
                 let row_out = &mut out[lead_idx * n_regions..(lead_idx + 1) * n_regions];
                 for (r, slot) in row_out.iter_mut().enumerate() {
-                    let (va, wa, cnt) = reduce_region_raw_strided_par(
+                    *slot = reduce_region_kind_strided_par(
                         plan,
                         base_ptr,
                         lead_off,
                         spatial_offsets,
                         r,
+                        kind,
+                        &mut scratch,
                     );
-                    *slot = finalize_reduction(va, wa, cnt, kind);
                 }
             }
         }
     } else {
+        let mut scratch = Vec::with_capacity(64);
         for (lead_idx, &lead_off) in leading_offsets.iter().enumerate() {
             let row_out = &mut out[lead_idx * n_regions..(lead_idx + 1) * n_regions];
             for (r, slot) in row_out.iter_mut().enumerate() {
-                let (va, wa, cnt) =
-                    reduce_region_raw_strided(plan, base_ptr, lead_off, spatial_offsets, r);
-                *slot = finalize_reduction(va, wa, cnt, kind);
+                *slot = reduce_region_kind_strided(
+                    plan,
+                    base_ptr,
+                    lead_off,
+                    spatial_offsets,
+                    r,
+                    kind,
+                    &mut scratch,
+                );
             }
         }
     }
@@ -455,13 +651,8 @@ pub unsafe fn reduce_plan_partial_mean_strided<T: SampleFloat>(
                     });
             } else {
                 for r in 0..n_regions {
-                    let (va, wa, _) = reduce_region_raw_strided_par(
-                        plan,
-                        base_ptr,
-                        lead_off,
-                        spatial_offsets,
-                        r,
-                    );
+                    let (va, wa, _) =
+                        reduce_region_raw_strided_par(plan, base_ptr, lead_off, spatial_offsets, r);
                     vals[r] = va;
                     ws[r] = wa;
                 }

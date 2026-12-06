@@ -245,3 +245,171 @@ def add_nine_dash_line(
             va="bottom",
         )
     return lc
+
+
+def _ring_signed_area_2d(verts: np.ndarray) -> float:
+    x = verts[:, 0]
+    y = verts[:, 1]
+    return 0.5 * float(np.sum(x[:-1] * y[1:] - x[1:] * y[:-1]))
+
+
+def _build_region_clip_path(region: Any) -> Any:
+    """Build (and cache) a closed Matplotlib compound ``Path`` from a ``Regions`` or ``_OneRegion``."""
+    from matplotlib.path import Path
+
+    cache_owner = getattr(region, "_parent", region)
+    idx_key: int | None = getattr(region, "_idx", None)
+    cache = getattr(cache_owner, "_clip_path_cache", None)
+    if cache is not None and ("raw", idx_key) in cache:
+        return cache[("raw", idx_key)]
+
+    if idx_key is not None and hasattr(cache_owner, "_prepared"):
+        indices = [idx_key]
+        ring_getter = cache_owner._prepared.ring_coords
+    elif hasattr(region, "_prepared"):
+        indices = list(range(len(region)))
+        ring_getter = region._prepared.ring_coords
+    else:
+        raise TypeError(
+            f"region must be a Regions or _OneRegion instance; got {type(region).__name__}"
+        )
+
+    verts_list: list[np.ndarray] = []
+    codes_list: list[np.ndarray] = []
+    for idx in indices:
+        parts = ring_getter(idx)
+        for part in parts:
+            for ring_i, (lons, lats) in enumerate(part):
+                if len(lons) < 3:
+                    continue
+                arr = np.column_stack((lons, lats)).astype(np.float64, copy=False)
+                if not np.allclose(arr[0], arr[-1]):
+                    arr = np.vstack((arr, arr[0:1]))
+                if len(arr) < 4:
+                    continue
+                # Enforce CCW exterior / CW hole winding for Matplotlib nonzero clip rule.
+                area = _ring_signed_area_2d(arr)
+                if (ring_i == 0 and area < 0.0) or (ring_i > 0 and area > 0.0):
+                    arr = arr[::-1]
+                codes = np.full(len(arr), Path.LINETO, dtype=Path.code_type)
+                codes[0] = Path.MOVETO
+                codes[-1] = Path.CLOSEPOLY
+                verts_list.append(arr)
+                codes_list.append(codes)
+
+    if not verts_list:
+        path = Path(np.zeros((0, 2), dtype=np.float64), np.zeros(0, dtype=Path.code_type))
+    else:
+        path = Path(np.vstack(verts_list), np.concatenate(codes_list))
+
+    if hasattr(cache_owner, "_clip_path_cache"):
+        if cache is None:
+            cache = {}
+            cache_owner._clip_path_cache = cache
+        cache[("raw", idx_key)] = path
+    return path
+
+
+def _build_projected_clip_path(region: Any, proj: Any, src_crs: Any) -> Any:
+    """Project *region* polygons onto Cartopy *proj* and cache the resulting Matplotlib ``Path``."""
+    from matplotlib.path import Path
+
+    try:
+        from cartopy.mpl.path import shapely_to_path as _to_path
+    except ImportError:  # pragma: no cover
+        from cartopy.mpl.patch import geos_to_path as _geos_to_path
+
+        def _to_path(geom: Any) -> Any:
+            paths = _geos_to_path(geom)
+            return Path.make_compound_path(*paths) if paths else Path(np.zeros((0, 2)), np.zeros(0, dtype=Path.code_type))
+
+    cache_owner = getattr(region, "_parent", region)
+    idx_key: int | None = getattr(region, "_idx", None)
+    try:
+        cache_key: Any = ("proj", idx_key, proj, src_crs)
+        hash(cache_key)
+    except TypeError:
+        cache_key = ("proj", idx_key, id(proj), repr(proj), id(src_crs))
+
+    cache = getattr(cache_owner, "_clip_path_cache", None)
+    if cache is not None and cache_key in cache:
+        return cache[cache_key]
+
+    if idx_key is not None and hasattr(cache_owner, "polygons"):
+        geoms = [cache_owner.polygons[idx_key]]
+    elif hasattr(region, "polygons"):
+        geoms = list(region.polygons)
+    else:
+        raise TypeError(
+            f"region must be a Regions or _OneRegion instance; got {type(region).__name__}"
+        )
+
+    from shapely.geometry import MultiPolygon
+    from shapely.ops import unary_union
+
+    combined = geoms[0] if len(geoms) == 1 else unary_union(geoms)
+    if isinstance(combined, MultiPolygon) or hasattr(proj, "project_geometry"):
+        projected = proj.project_geometry(combined, src_crs)
+    else:  # pragma: no cover
+        projected = combined
+
+    if projected is None or getattr(projected, "is_empty", False):
+        path = Path(np.zeros((0, 2), dtype=np.float64), np.zeros(0, dtype=Path.code_type))
+    else:
+        path = _to_path(projected)
+
+    if hasattr(cache_owner, "_clip_path_cache"):
+        if cache is None:
+            cache = {}
+            cache_owner._clip_path_cache = cache
+        cache[cache_key] = path
+    return path
+
+
+def _iter_clippable_targets(artist: Any) -> list[Any]:
+    if hasattr(artist, "set_clip_path"):
+        return [artist]
+    if hasattr(artist, "collections"):
+        return list(artist.collections)
+    if isinstance(artist, Sequence) and not isinstance(artist, (str, bytes)):
+        targets: list[Any] = []
+        for item in artist:
+            targets.extend(_iter_clippable_targets(item))
+        return targets
+    raise TypeError(
+        f"artist {type(artist).__name__} does not support set_clip_path or contain clippable collections"
+    )
+
+
+def clip_by_region(artist: Any, region: Any, *, transform: Any = None) -> Any:
+    """Clip a Matplotlib/Cartopy artist (``contourf``, ``pcolormesh``, ``imshow``, ``quiver``, ``scatter``, collections) to *region*.
+
+    Uses lazy imports for Matplotlib/Cartopy and caches constructed ``Path`` geometries.
+    """
+    targets = _iter_clippable_targets(artist)
+    if not targets:
+        return artist
+
+    ax = getattr(targets[0], "axes", None)
+    if ax is None:
+        raise ValueError("artist must be attached to a Matplotlib Axes or Cartopy GeoAxes")
+
+    if hasattr(ax, "projection"):
+        import cartopy.crs as ccrs
+
+        if transform is None or isinstance(transform, ccrs.CRS):
+            src_crs = transform if transform is not None else ccrs.PlateCarree()
+            clip_path = _build_projected_clip_path(region, ax.projection, src_crs)
+            clip_transform = ax.transData
+        else:
+            clip_path = _build_region_clip_path(region)
+            clip_transform = transform
+    else:
+        clip_path = _build_region_clip_path(region)
+        clip_transform = transform if transform is not None else ax.transData
+
+    for target in targets:
+        if hasattr(target, "set_clip_on"):
+            target.set_clip_on(True)
+        target.set_clip_path(clip_path, transform=clip_transform)
+    return artist

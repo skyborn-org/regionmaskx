@@ -199,10 +199,7 @@ impl QuantizedRing {
             q_lats.push(qlat);
         }
 
-        if q_lons.len() >= 2
-            && q_lons.first() == q_lons.last()
-            && q_lats.first() == q_lats.last()
-        {
+        if q_lons.len() >= 2 && q_lons.first() == q_lons.last() && q_lats.first() == q_lats.last() {
             // Keep explicit closing point, verify at least 3 unique vertices precede it.
             if q_lons.len() < 4 {
                 return Err(FormatError::InvalidRing(
@@ -297,12 +294,7 @@ impl QuantizedRing {
     }
 
     /// Appends decoded `(lon, lat)` degree vertices into caller-provided buffers.
-    pub fn decode_coords_into(
-        &self,
-        quant_scale: f64,
-        lons: &mut Vec<f64>,
-        lats: &mut Vec<f64>,
-    ) {
+    pub fn decode_coords_into(&self, quant_scale: f64, lons: &mut Vec<f64>, lats: &mut Vec<f64>) {
         let mut cur_x = self.origin_lon_q as i64;
         let mut cur_y = self.origin_lat_q as i64;
         let inv_scale = 1.0 / quant_scale;
@@ -969,9 +961,7 @@ impl EncodedRegistryToc {
 
     /// Returns the TOC index of `dataset_id`, if present.
     pub fn index_of(&self, dataset_id: &str) -> Option<usize> {
-        self.entries
-            .iter()
-            .position(|e| e.dataset_id == dataset_id)
+        self.entries.iter().position(|e| e.dataset_id == dataset_id)
     }
 
     /// Decompresses (when v2), BLAKE3-verifies, and decodes a single dataset by TOC index.
@@ -1119,7 +1109,8 @@ impl EncodedRegistryBundle {
 
         let mut pending = Vec::with_capacity(self.datasets.len());
         let mut seen_ids = HashSet::with_capacity(self.datasets.len());
-        let mut dedup: HashMap<([u8; 32], u64), String> = HashMap::with_capacity(self.datasets.len());
+        let mut dedup: HashMap<([u8; 32], u64), String> =
+            HashMap::with_capacity(self.datasets.len());
         let mut toc_bytes_len = 0usize;
 
         for ds in &self.datasets {
@@ -1200,7 +1191,11 @@ impl EncodedRegistryBundle {
     }
 
     /// Encodes the bundle in `RMXR` v2 (default) or `RMXR` v1 depending on `format_version`.
-    pub fn to_zstd_with_version(&self, level: i32, format_version: u16) -> Result<Vec<u8>, FormatError> {
+    pub fn to_zstd_with_version(
+        &self,
+        level: i32,
+        format_version: u16,
+    ) -> Result<Vec<u8>, FormatError> {
         match format_version {
             1 => self.to_v1_zstd(level),
             FORMAT_VERSION_V2 => self.to_v2_bytes(level),

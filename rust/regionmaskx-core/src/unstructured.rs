@@ -4,9 +4,7 @@
 use rayon::prelude::*;
 
 use crate::geometry::lon_wrap_shift_range;
-use crate::scanline::{
-    compute_region_ranks, point_in_nonpolar_part_unwrapped, point_in_part,
-};
+use crate::scanline::{compute_region_ranks, point_in_nonpolar_part_unwrapped, point_in_part};
 use crate::spatial::{PreparedPart, RegionSpatialIndex};
 use crate::{BBox, CoreError, MaskOptions, PoleMode, PreparedRegions};
 
@@ -321,11 +319,12 @@ pub fn mask_curvilinear_i32(
     };
 
     if opts.parallel && total >= PAR_CELL_THRESHOLD {
-        out.par_chunks_mut(strip_elems)
-            .enumerate()
-            .for_each_init(PointScratch::default, |scratch, (strip_idx, strip_out)| {
+        out.par_chunks_mut(strip_elems).enumerate().for_each_init(
+            PointScratch::default,
+            |scratch, (strip_idx, strip_out)| {
                 process_strip(strip_idx, strip_out, scratch);
-            });
+            },
+        );
     } else {
         let mut scratch = PointScratch::default();
         for (strip_idx, strip_out) in out.chunks_mut(strip_elems).enumerate() {
@@ -488,7 +487,12 @@ pub fn mask_curvilinear_3d_bool_into(
     }
 
     let global_box = CurvilinearTileBox {
-        bbox: BBox::new(global_min_lon, global_min_lat, global_max_lon, global_max_lat),
+        bbox: BBox::new(
+            global_min_lon,
+            global_min_lat,
+            global_max_lon,
+            global_max_lat,
+        ),
         all_finite: false,
         any_finite: any_finite_grid,
         straddles_antimeridian: any_straddle,
@@ -523,18 +527,7 @@ pub fn mask_curvilinear_3d_bool_into(
                         let c1 = (c0 + TILE_DIM).min(n_lon);
                         let tile = &tile_boxes[tile_row_base + tc];
                         eval_curvilinear_3d_tile_for_region(
-                            spatial,
-                            p_start,
-                            p_end,
-                            lon,
-                            lat,
-                            n_lon,
-                            r0,
-                            r1,
-                            c0,
-                            c1,
-                            tile,
-                            opts,
+                            spatial, p_start, p_end, lon, lat, n_lon, r0, r1, c0, c1, tile, opts,
                             strip_out,
                         );
                     }
@@ -563,18 +556,7 @@ pub fn mask_curvilinear_3d_bool_into(
                         let c1 = (c0 + TILE_DIM).min(n_lon);
                         let tile = &tile_boxes[tile_row_base + tc];
                         eval_curvilinear_3d_tile_for_region(
-                            spatial,
-                            p_start,
-                            p_end,
-                            lon,
-                            lat,
-                            n_lon,
-                            r0,
-                            r1,
-                            c0,
-                            c1,
-                            tile,
-                            opts,
+                            spatial, p_start, p_end, lon, lat, n_lon, r0, r1, c0, c1, tile, opts,
                             strip_out,
                         );
                     }
@@ -598,18 +580,7 @@ pub fn mask_curvilinear_3d_bool_into(
                     let c1 = (c0 + TILE_DIM).min(n_lon);
                     let tile = &tile_boxes[tile_row_base + tc];
                     eval_curvilinear_3d_tile_for_region(
-                        spatial,
-                        p_start,
-                        p_end,
-                        lon,
-                        lat,
-                        n_lon,
-                        r0,
-                        r1,
-                        c0,
-                        c1,
-                        tile,
-                        opts,
+                        spatial, p_start, p_end, lon, lat, n_lon, r0, r1, c0, c1, tile, opts,
                         strip_out,
                     );
                 }
@@ -618,6 +589,320 @@ pub fn mask_curvilinear_3d_bool_into(
     }
 
     Ok(())
+}
+
+fn precompute_curvilinear_center_tiles(
+    lon: &[f64],
+    lat: &[f64],
+    n_lat: usize,
+    n_lon: usize,
+) -> (Vec<CurvilinearTileBox>, CurvilinearTileBox, usize, usize) {
+    let n_tile_rows = n_lat.div_ceil(TILE_DIM);
+    let n_tile_cols = n_lon.div_ceil(TILE_DIM);
+    let mut tile_boxes = Vec::with_capacity(n_tile_rows * n_tile_cols);
+    let mut global_min_lon = f64::INFINITY;
+    let mut global_max_lon = f64::NEG_INFINITY;
+    let mut global_min_lat = f64::INFINITY;
+    let mut global_max_lat = f64::NEG_INFINITY;
+    let mut any_straddle = false;
+    let mut any_finite_grid = false;
+
+    for tr in 0..n_tile_rows {
+        let r0 = tr * TILE_DIM;
+        let r1 = (r0 + TILE_DIM).min(n_lat);
+        for tc in 0..n_tile_cols {
+            let c0 = tc * TILE_DIM;
+            let c1 = (c0 + TILE_DIM).min(n_lon);
+            let tb = CurvilinearTileBox::compute(lon, lat, n_lon, r0, r1, c0, c1);
+            if tb.any_finite {
+                any_finite_grid = true;
+                global_min_lon = global_min_lon.min(tb.bbox.min_lon);
+                global_max_lon = global_max_lon.max(tb.bbox.max_lon);
+                global_min_lat = global_min_lat.min(tb.bbox.min_lat);
+                global_max_lat = global_max_lat.max(tb.bbox.max_lat);
+                any_straddle |= tb.straddles_antimeridian;
+            }
+            tile_boxes.push(tb);
+        }
+    }
+
+    let global_box = CurvilinearTileBox {
+        bbox: BBox::new(
+            global_min_lon,
+            global_min_lat,
+            global_max_lon,
+            global_max_lat,
+        ),
+        all_finite: false,
+        any_finite: any_finite_grid,
+        straddles_antimeridian: any_straddle,
+    };
+    (tile_boxes, global_box, n_tile_rows, n_tile_cols)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_curvilinear_3d_tile_local(
+    spatial: &RegionSpatialIndex,
+    p_start: usize,
+    p_end: usize,
+    lon: &[f64],
+    lat: &[f64],
+    n_lon: usize,
+    r0: usize,
+    r1: usize,
+    c0: usize,
+    c1: usize,
+    tile: &CurvilinearTileBox,
+    opts: MaskOptions,
+    local_out: &mut [u8],
+) -> bool {
+    if !tile.any_finite {
+        return false;
+    }
+    let rows_in_strip = r1 - r0;
+    let cols_in_tile = c1 - c0;
+    let local_len = rows_in_strip * cols_in_tile;
+    let parts = spatial.parts();
+    let mut any_part_intersects = false;
+    for part in &parts[p_start..p_end] {
+        if !tile.intersects_part(part, opts.wrap_lon) {
+            continue;
+        }
+        any_part_intersects = true;
+        if tile.can_fast_fill() && tile_strictly_inside_part(spatial, part, tile.bbox, opts) {
+            local_out[..local_len].fill(1);
+            return true;
+        }
+    }
+    if !any_part_intersects {
+        return false;
+    }
+
+    local_out[..local_len].fill(0);
+    let mut any_hit = false;
+    for part in &parts[p_start..p_end] {
+        if !tile.intersects_part(part, opts.wrap_lon) {
+            continue;
+        }
+        for lr in 0..rows_in_strip {
+            let g_row_base = (r0 + lr) * n_lon + c0;
+            let l_row_base = lr * cols_in_tile;
+            for lc in 0..cols_in_tile {
+                if local_out[l_row_base + lc] != 0 {
+                    continue;
+                }
+                let px = lon[g_row_base + lc];
+                let py = lat[g_row_base + lc];
+                if point_in_part(spatial, part, px, py, opts) {
+                    local_out[l_row_base + lc] = 1;
+                    any_hit = true;
+                }
+            }
+        }
+    }
+    any_hit
+}
+
+/// Computes packed 3D `(active_region, nlat, nlon)` boolean (`0`/`1` `u8`) mask over 2D curvilinear
+/// coordinates (`drop=True` native fast-path), without rebuilding R-trees or allocating planes for
+/// empty regions.
+pub fn mask_curvilinear_3d_bool_active(
+    regions: &PreparedRegions,
+    lon: &[f64],
+    lat: &[f64],
+    shape: (usize, usize),
+    opts: MaskOptions,
+) -> Result<(Vec<usize>, Vec<u8>), CoreError> {
+    let (n_lat, n_lon) = shape;
+    let plane = n_lat
+        .checked_mul(n_lon)
+        .ok_or_else(|| CoreError::InvalidGrid("curvilinear grid size overflow".to_string()))?;
+    if lon.len() != plane || lat.len() != plane {
+        return Err(CoreError::InvalidGrid(format!(
+            "curvilinear coordinate lengths ({}, {}) do not match shape ({}, {})",
+            lon.len(),
+            lat.len(),
+            n_lat,
+            n_lon
+        )));
+    }
+    let n_regions = regions.len();
+    if n_regions == 0 || plane == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let (tile_boxes, global_box, n_tile_rows, n_tile_cols) =
+        precompute_curvilinear_center_tiles(lon, lat, n_lat, n_lon);
+    if !global_box.any_finite {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let spatial = regions.spatial_index();
+    let arena = regions.arena();
+    let parts = spatial.parts();
+
+    let candidate_regions: Vec<usize> = (0..n_regions)
+        .filter(|&r| {
+            let rec = &arena.regions[r];
+            let p_start = rec.part_start as usize;
+            let p_end = p_start + rec.part_count as usize;
+            (p_start..p_end).any(|p_idx| global_box.intersects_part(&parts[p_idx], opts.wrap_lon))
+        })
+        .collect();
+    if candidate_regions.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let eval_region = |reg_idx: usize| -> Option<(usize, Vec<u8>)> {
+        let rec = &arena.regions[reg_idx];
+        let p_start = rec.part_start as usize;
+        let p_end = p_start + rec.part_count as usize;
+        let mut plane_opt: Option<Vec<u8>> = None;
+        let mut tile_buf = [0u8; TILE_DIM * TILE_DIM];
+        for tr in 0..n_tile_rows {
+            let r0 = tr * TILE_DIM;
+            let r1 = (r0 + TILE_DIM).min(n_lat);
+            let rows_in_strip = r1 - r0;
+            let tile_row_base = tr * n_tile_cols;
+            for tc in 0..n_tile_cols {
+                let c0 = tc * TILE_DIM;
+                let c1 = (c0 + TILE_DIM).min(n_lon);
+                let cols_in_tile = c1 - c0;
+                let tile = &tile_boxes[tile_row_base + tc];
+                if eval_curvilinear_3d_tile_local(
+                    spatial,
+                    p_start,
+                    p_end,
+                    lon,
+                    lat,
+                    n_lon,
+                    r0,
+                    r1,
+                    c0,
+                    c1,
+                    tile,
+                    opts,
+                    &mut tile_buf,
+                ) {
+                    let buf = plane_opt.get_or_insert_with(|| vec![0u8; plane]);
+                    for lr in 0..rows_in_strip {
+                        let dst_off = (r0 + lr) * n_lon + c0;
+                        let src_off = lr * cols_in_tile;
+                        buf[dst_off..dst_off + cols_in_tile]
+                            .copy_from_slice(&tile_buf[src_off..src_off + cols_in_tile]);
+                    }
+                }
+            }
+        }
+        plane_opt.map(|buf| (reg_idx, buf))
+    };
+
+    let active_planes: Vec<(usize, Vec<u8>)> = if opts.parallel && candidate_regions.len() >= 8 {
+        candidate_regions
+            .par_iter()
+            .filter_map(|&r| eval_region(r))
+            .collect()
+    } else if opts.parallel && plane >= PAR_CELL_THRESHOLD && rayon::current_num_threads() > 1 {
+        let mut out_planes = Vec::new();
+        let strip_elems = TILE_DIM * n_lon;
+        for &reg_idx in &candidate_regions {
+            let rec = &arena.regions[reg_idx];
+            let p_start = rec.part_start as usize;
+            let p_end = p_start + rec.part_count as usize;
+            let strip_hits: Vec<Option<Vec<u8>>> = (0..n_tile_rows)
+                .into_par_iter()
+                .map(|tr| {
+                    let r0 = tr * TILE_DIM;
+                    let r1 = (r0 + TILE_DIM).min(n_lat);
+                    let rows_in_strip = r1 - r0;
+                    let tile_row_base = tr * n_tile_cols;
+                    let mut strip_opt: Option<Vec<u8>> = None;
+                    let mut tile_buf = [0u8; TILE_DIM * TILE_DIM];
+                    for tc in 0..n_tile_cols {
+                        let c0 = tc * TILE_DIM;
+                        let c1 = (c0 + TILE_DIM).min(n_lon);
+                        let cols_in_tile = c1 - c0;
+                        let tile = &tile_boxes[tile_row_base + tc];
+                        if eval_curvilinear_3d_tile_local(
+                            spatial,
+                            p_start,
+                            p_end,
+                            lon,
+                            lat,
+                            n_lon,
+                            r0,
+                            r1,
+                            c0,
+                            c1,
+                            tile,
+                            opts,
+                            &mut tile_buf,
+                        ) {
+                            let sbuf =
+                                strip_opt.get_or_insert_with(|| vec![0u8; rows_in_strip * n_lon]);
+                            for lr in 0..rows_in_strip {
+                                let dst_off = lr * n_lon + c0;
+                                let src_off = lr * cols_in_tile;
+                                sbuf[dst_off..dst_off + cols_in_tile]
+                                    .copy_from_slice(&tile_buf[src_off..src_off + cols_in_tile]);
+                            }
+                        }
+                    }
+                    strip_opt
+                })
+                .collect();
+            if strip_hits.iter().any(|s| s.is_some()) {
+                let mut buf = vec![0u8; plane];
+                buf.par_chunks_mut(strip_elems)
+                    .zip(strip_hits.into_par_iter())
+                    .for_each(|(dst, src_opt)| {
+                        if let Some(src) = src_opt {
+                            dst.copy_from_slice(&src);
+                        }
+                    });
+                out_planes.push((reg_idx, buf));
+            }
+        }
+        out_planes
+    } else {
+        candidate_regions
+            .iter()
+            .filter_map(|&r| eval_region(r))
+            .collect()
+    };
+
+    pack_active_planes(active_planes, plane, opts.parallel)
+}
+
+fn pack_active_planes(
+    active_planes: Vec<(usize, Vec<u8>)>,
+    plane: usize,
+    parallel: bool,
+) -> Result<(Vec<usize>, Vec<u8>), CoreError> {
+    if active_planes.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    if active_planes.len() == 1 {
+        let (idx, buf) = active_planes.into_iter().next().unwrap();
+        return Ok((vec![idx], buf));
+    }
+    let active_indices: Vec<usize> = active_planes.iter().map(|(i, _)| *i).collect();
+    let total = active_planes
+        .len()
+        .checked_mul(plane)
+        .ok_or_else(|| CoreError::InvalidGrid("3D active bool mask size overflow".to_string()))?;
+    let mut packed = vec![0u8; total];
+    if parallel && total >= PAR_CELL_THRESHOLD && rayon::current_num_threads() > 1 {
+        packed
+            .par_chunks_exact_mut(plane)
+            .zip(active_planes.par_iter())
+            .for_each(|(dst, (_, src))| dst.copy_from_slice(src));
+    } else {
+        for (dst, (_, src)) in packed.chunks_exact_mut(plane).zip(active_planes.iter()) {
+            dst.copy_from_slice(src);
+        }
+    }
+    Ok((active_indices, packed))
 }
 
 /// Rasterizes a 1D `i32` region-index mask over unstructured `(ncells,)` coordinates
@@ -906,7 +1191,12 @@ pub fn mask_unstructured_3d_bool_into(
 
     let global_coherent = any_finite_grid && (global_max_lon - global_min_lon) <= 180.0;
     let global_box = UnstructuredChunkBox {
-        bbox: BBox::new(global_min_lon, global_min_lat, global_max_lon, global_max_lat),
+        bbox: BBox::new(
+            global_min_lon,
+            global_min_lat,
+            global_max_lon,
+            global_max_lat,
+        ),
         any_finite: any_finite_grid,
         coherent: global_coherent,
     };
@@ -1015,4 +1305,216 @@ pub fn mask_unstructured_3d_bool_into(
     }
 
     Ok(())
+}
+
+fn precompute_unstructured_chunks(
+    lon: &[f64],
+    lat: &[f64],
+) -> (Vec<UnstructuredChunkBox>, UnstructuredChunkBox) {
+    let n = lon.len();
+    let n_chunks = n.div_ceil(UNSTRUCTURED_CHUNK);
+    let mut chunk_boxes = Vec::with_capacity(n_chunks);
+    let mut global_min_lon = f64::INFINITY;
+    let mut global_max_lon = f64::NEG_INFINITY;
+    let mut global_min_lat = f64::INFINITY;
+    let mut global_max_lat = f64::NEG_INFINITY;
+    let mut any_finite_grid = false;
+
+    for chunk_idx in 0..n_chunks {
+        let base = chunk_idx * UNSTRUCTURED_CHUNK;
+        let end = (base + UNSTRUCTURED_CHUNK).min(n);
+        let mut min_lon = f64::INFINITY;
+        let mut max_lon = f64::NEG_INFINITY;
+        let mut min_lat = f64::INFINITY;
+        let mut max_lat = f64::NEG_INFINITY;
+        let mut any_finite = false;
+
+        for k in base..end {
+            let px = lon[k];
+            let py = lat[k];
+            if px.is_finite() && py.is_finite() {
+                any_finite = true;
+                min_lon = min_lon.min(px);
+                max_lon = max_lon.max(px);
+                min_lat = min_lat.min(py);
+                max_lat = max_lat.max(py);
+            }
+        }
+        if any_finite {
+            any_finite_grid = true;
+            global_min_lon = global_min_lon.min(min_lon);
+            global_max_lon = global_max_lon.max(max_lon);
+            global_min_lat = global_min_lat.min(min_lat);
+            global_max_lat = global_max_lat.max(max_lat);
+        }
+        let coherent = any_finite && (max_lon - min_lon) <= 45.0 && (max_lat - min_lat) <= 45.0;
+        chunk_boxes.push(UnstructuredChunkBox {
+            bbox: BBox::new(min_lon, min_lat, max_lon, max_lat),
+            any_finite,
+            coherent,
+        });
+    }
+
+    let global_coherent = any_finite_grid && (global_max_lon - global_min_lon) <= 180.0;
+    let global_box = UnstructuredChunkBox {
+        bbox: BBox::new(
+            global_min_lon,
+            global_min_lat,
+            global_max_lon,
+            global_max_lat,
+        ),
+        any_finite: any_finite_grid,
+        coherent: global_coherent,
+    };
+    (chunk_boxes, global_box)
+}
+
+/// Computes packed 2D `(active_region, ncells)` boolean (`0`/`1` `u8`) mask over 1D unstructured
+/// coordinates (`drop=True` native fast-path), without rebuilding R-trees or allocating planes for
+/// empty regions.
+pub fn mask_unstructured_3d_bool_active(
+    regions: &PreparedRegions,
+    lon: &[f64],
+    lat: &[f64],
+    opts: MaskOptions,
+) -> Result<(Vec<usize>, Vec<u8>), CoreError> {
+    if lon.len() != lat.len() {
+        return Err(CoreError::InvalidGrid(format!(
+            "unstructured lon ({}) and lat ({}) lengths differ",
+            lon.len(),
+            lat.len()
+        )));
+    }
+    let n = lon.len();
+    let n_regions = regions.len();
+    if n_regions == 0 || n == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let (chunk_boxes, global_box) = precompute_unstructured_chunks(lon, lat);
+    if !global_box.any_finite {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let spatial = regions.spatial_index();
+    let arena = regions.arena();
+    let parts = spatial.parts();
+
+    let candidate_regions: Vec<usize> = (0..n_regions)
+        .filter(|&r| {
+            let rec = &arena.regions[r];
+            let p_start = rec.part_start as usize;
+            let p_end = p_start + rec.part_count as usize;
+            (p_start..p_end).any(|p_idx| {
+                let part = &parts[p_idx];
+                if global_box.bbox.max_lat < part.bbox.min_lat
+                    || global_box.bbox.min_lat > part.bbox.max_lat
+                {
+                    return false;
+                }
+                if !global_box.coherent || part.pole_mode != PoleMode::None {
+                    return true;
+                }
+                !lon_wrap_shift_range(
+                    part.bbox.min_lon,
+                    part.bbox.max_lon,
+                    global_box.bbox.min_lon,
+                    global_box.bbox.max_lon,
+                    opts.wrap_lon,
+                )
+                .is_empty()
+            })
+        })
+        .collect();
+    if candidate_regions.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let eval_region = |reg_idx: usize| -> Option<(usize, Vec<u8>)> {
+        let rec = &arena.regions[reg_idx];
+        let p_start = rec.part_start as usize;
+        let p_end = p_start + rec.part_count as usize;
+        let mut plane_opt: Option<Vec<u8>> = None;
+        let mut chunk_buf = [0u8; UNSTRUCTURED_CHUNK];
+
+        for (chunk_idx, cb) in chunk_boxes.iter().enumerate() {
+            let base = chunk_idx * UNSTRUCTURED_CHUNK;
+            let chunk_len = (n - base).min(UNSTRUCTURED_CHUNK);
+            chunk_buf[..chunk_len].fill(0);
+            eval_unstructured_3d_chunk_for_region(
+                spatial,
+                p_start,
+                p_end,
+                lon,
+                lat,
+                base,
+                cb,
+                opts,
+                &mut chunk_buf[..chunk_len],
+            );
+            if chunk_buf[..chunk_len].iter().any(|&v| v != 0) {
+                let buf = plane_opt.get_or_insert_with(|| vec![0u8; n]);
+                buf[base..base + chunk_len].copy_from_slice(&chunk_buf[..chunk_len]);
+            }
+        }
+        plane_opt.map(|buf| (reg_idx, buf))
+    };
+
+    let active_planes: Vec<(usize, Vec<u8>)> = if opts.parallel && candidate_regions.len() >= 8 {
+        candidate_regions
+            .par_iter()
+            .filter_map(|&r| eval_region(r))
+            .collect()
+    } else if opts.parallel && n >= PAR_CELL_THRESHOLD && rayon::current_num_threads() > 1 {
+        let mut out_planes = Vec::new();
+        for &reg_idx in &candidate_regions {
+            let rec = &arena.regions[reg_idx];
+            let p_start = rec.part_start as usize;
+            let p_end = p_start + rec.part_count as usize;
+            let chunk_hits: Vec<Option<[u8; UNSTRUCTURED_CHUNK]>> = chunk_boxes
+                .par_iter()
+                .enumerate()
+                .map(|(chunk_idx, cb)| {
+                    let base = chunk_idx * UNSTRUCTURED_CHUNK;
+                    let chunk_len = (n - base).min(UNSTRUCTURED_CHUNK);
+                    let mut chunk_buf = [0u8; UNSTRUCTURED_CHUNK];
+                    eval_unstructured_3d_chunk_for_region(
+                        spatial,
+                        p_start,
+                        p_end,
+                        lon,
+                        lat,
+                        base,
+                        cb,
+                        opts,
+                        &mut chunk_buf[..chunk_len],
+                    );
+                    if chunk_buf[..chunk_len].iter().any(|&v| v != 0) {
+                        Some(chunk_buf)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if chunk_hits.iter().any(|c| c.is_some()) {
+                let mut buf = vec![0u8; n];
+                buf.par_chunks_mut(UNSTRUCTURED_CHUNK)
+                    .zip(chunk_hits.into_par_iter())
+                    .for_each(|(dst, src_opt)| {
+                        if let Some(src) = src_opt {
+                            dst.copy_from_slice(&src[..dst.len()]);
+                        }
+                    });
+                out_planes.push((reg_idx, buf));
+            }
+        }
+        out_planes
+    } else {
+        candidate_regions
+            .iter()
+            .filter_map(|&r| eval_region(r))
+            .collect()
+    };
+
+    pack_active_planes(active_planes, n, opts.parallel)
 }

@@ -1,0 +1,333 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - id: filter
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          BASE_REF="origin/${{ github.base_ref }}"
+          CHANGED=$(git diff --name-only "${BASE_REF}...HEAD" || true)
+          echo "$CHANGED"
+          RUN_RUST=$(python3 -B - <<'PY' "$CHANGED"
+          import fnmatch, sys
+          files = [l.strip() for l in sys.argv[1].splitlines() if l.strip()]
+          doc_globs = [
+              "docs/**",
+              "README.md",
+              "ARCHITECTURE.md",
+              "CHANGELOG.md",
+              "CONTRIBUTING.md",
+              "SECURITY.md",
+              ".readthedocs.yaml",
+              "LICENSE*",
+              "NOTICE",
+              ".github/PULL_REQUEST_TEMPLATE.md",
+              "*.md",
+          ]
+          if not files:
+              print("true")
+              sys.exit(0)
+          for f in files:
+              if not any(fnmatch.fnmatch(f, pat) for pat in doc_globs):
+                  print("true")
+                  sys.exit(0)
+          print("false")
+          PY
+          )
+          echo "rust=$RUN_RUST" >> "$GITHUB_OUTPUT"
+
+      - name: Single-source version & manifest guard
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import os, pathlib, re, subprocess, tomllib
+
+          cargo = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          ver = cargo["workspace"]["package"]["version"]
+          assert re.match(r"^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$", ver), f"Invalid SemVer: {ver!r}"
+
+          pyproj = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
+          assert "version" in pyproj["project"].get("dynamic", []), "pyproject.toml must use dynamic = ['version']"
+          assert "version" not in pyproj["project"], "pyproject.toml must not hardcode version"
+
+          for sub_toml in sorted(pathlib.Path("rust").glob("*/Cargo.toml")):
+              sub = tomllib.loads(sub_toml.read_text(encoding="utf-8"))
+              assert sub["package"]["version"] == {"workspace": True}, f"{sub_toml} must inherit version.workspace = true"
+
+          if os.environ.get("EVENT_NAME") == "pull_request" and os.environ.get("BASE_REF"):
+              base_ref = f"origin/{os.environ['BASE_REF']}"
+              base_raw = subprocess.check_output(["git", "show", f"{base_ref}:Cargo.toml"], text=True)
+              base_ver = tomllib.loads(base_raw)["workspace"]["package"]["version"]
+              if ver != base_ver:
+                  tags = subprocess.check_output(["git", "tag", "-l", f"v{ver}"], text=True).strip()
+                  assert not tags, f"Cargo.toml bumped to {ver}, but tag v{ver} already exists!"
+          print(f"VERSION_GUARD_OK version={ver}")
+          PY
+
+  rust-quality:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Check rustdoc without warnings
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --exclude regionmaskx-py --no-deps
+
+      - name: Check Clippy lints
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  rust-test:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Run release workspace tests
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --release --workspace
+
+  python-test:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            python-version: "3.9"
+            full-optional: "false"
+          - os: ubuntu-24.04
+            python-version: "3.10"
+            full-optional: "false"
+          - os: ubuntu-24.04
+            python-version: "3.12"
+            full-optional: "true"
+          - os: ubuntu-24.04
+            python-version: "3.14"
+            full-optional: "false"
+          - os: macos-latest
+            python-version: "3.12"
+            full-optional: "true"
+          - os: windows-latest
+            python-version: "3.12"
+            full-optional: "false"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install build & test dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m pip install --upgrade pip maturin numpy pytest
+          if [ "${{ matrix.full-optional }}" = "true" ]; then
+            python -B -m pip install xarray "dask[array]" matplotlib
+          fi
+
+      - name: Build release wheel, check size & verify zero C linkage
+        shell: bash
+        run: |
+          set -euo pipefail
+          maturin build --release --out "$RUNNER_TEMP/wheels" -i "$(command -v python)"
+          WHL=$(find "$RUNNER_TEMP/wheels" -name 'regionmaskx-*.whl' | head -n 1)
+          SIZE=$(python -B -c 'import os, sys; print(os.path.getsize(sys.argv[1]))' "$WHL")
+          echo "Wheel: $WHL ($SIZE bytes)"
+          test "$SIZE" -le 3145728
+          python -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            SO=$(python -B -c 'import regionmaskx._regionmaskx_rs as m; print(m.__file__)')
+            if ldd "$SO" | grep -iE "lib(gdal|geos|proj|sqlite|curl|zstd)"; then
+              echo "Forbidden C library linkage detected in $SO" >&2
+              exit 1
+            fi
+          elif [ "${{ runner.os }}" = "macOS" ]; then
+            SO=$(python -B -c 'import regionmaskx._regionmaskx_rs as m; print(m.__file__)')
+            if otool -L "$SO" | grep -iE "lib(gdal|geos|proj|sqlite|curl|zstd)"; then
+              echo "Forbidden C library linkage detected in $SO" >&2
+              exit 1
+            fi
+          fi
+
+      - name: Enforce strict lazy-import gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B - <<'PY'
+          import json, subprocess, sys
+          code = (
+              "import json, sys, regionmaskx; "
+              "forbidden = ['xarray', 'pandas', 'geopandas', 'shapely', 'matplotlib', 'cartopy', 'dask']; "
+              "loaded = [m for m in forbidden if m in sys.modules]; "
+              "print(json.dumps(loaded))"
+          )
+          proc = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, check=True)
+          loaded = json.loads(proc.stdout.strip())
+          assert loaded == [], f"Forbidden eager imports on `import regionmaskx`: {loaded}"
+          print("STRICT_LAZY_IMPORT_OK")
+          PY
+
+      - name: Run pytest suite (zero cache & zero bytecode)
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHONDONTWRITEBYTECODE=1 python -B -m pytest -p no:cacheprovider -v tests/
+          BAD=$(find src tests tools -name "__pycache__" -o -name "*.pyc" -o -name ".pytest_cache")
+          if [ -n "$BAD" ]; then
+            echo "Unexpected bytecode or cache artifacts found:" >&2
+            echo "$BAD" >&2
+            exit 1
+          fi
+
+  hygiene-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Lint Python with Ruff
+        uses: astral-sh/ruff-action@v3
+        with:
+          args: check src tests tools
+
+      - name: Lint GitHub Actions workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/actionlint"
+          gh release download --repo rhysd/actionlint --pattern '*_linux_amd64.tar.gz' --dir "$RUNNER_TEMP/actionlint"
+          tar -xzf "$RUNNER_TEMP/actionlint"/*_linux_amd64.tar.gz -C "$RUNNER_TEMP/actionlint" actionlint
+          "$RUNNER_TEMP/actionlint/actionlint"
+
+      - name: Verify zero __pycache__ & privacy path hygiene
+        run: |
+          python3 -B - <<'PY'
+          import pathlib
+
+          bad_cache = [
+              p for p in pathlib.Path(".").rglob("*")
+              if p.name in {"__pycache__", ".pytest_cache"} or p.suffix == ".pyc"
+          ]
+          assert not bad_cache, f"Bytecode/cache artifacts tracked in repo: {bad_cache}"
+
+          patterns = [
+              "/" + "Users/",
+              "/" + "Volumes/",
+              "gdou" + "_sugon",
+              "gdou" + "_GPU",
+              "gdou" + "_liuclei",
+              "compute" + "13",
+              "compute" + "14",
+              "qy" + "su",
+              "liuchun" + "lei",
+              "/data" + "4/",
+              "/data" + "5/",
+          ]
+          paths_to_scan = []
+          for root_name in ("rust", "src", "tests", "tools", ".github", "docs"):
+              root = pathlib.Path(root_name)
+              if root.exists():
+                  paths_to_scan.extend(sorted(p for p in root.rglob("*") if p.is_file()))
+          for fname in ("Cargo.toml", "pyproject.toml", "deny.toml", ".readthedocs.yaml"):
+              p = pathlib.Path(fname)
+              if p.is_file():
+                  paths_to_scan.append(p)
+          paths_to_scan.extend(sorted(p for p in pathlib.Path(".").glob("*.md") if p.is_file()))
+
+          leaks = []
+          for path in paths_to_scan:
+              if path.suffix.lower() in {".zst", ".mp4", ".gif", ".png", ".jpg", ".jpeg", ".webp", ".ico", ".woff2"}:
+                  continue
+              text = path.read_text(encoding="utf-8", errors="ignore")
+              for lineno, line in enumerate(text.splitlines(), 1):
+                  for pat in patterns:
+                      if pat in line:
+                          if path.name == "with_ramdisk.sh" and pat == "/" + "Volumes/":
+                              continue
+                          if path.name == "update_region_packs.py" and pat == "/" + "Volumes/":
+                              continue
+                          leaks.append(f"{path}:{lineno}: [{pat}] {line.strip()}")
+          assert not leaks, "Leaked local/private paths or hosts found:\n" + "\n".join(leaks)
+          print("HYGIENE_AND_PRIVACY_CLEAN")
+          PY

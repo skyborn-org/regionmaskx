@@ -44,6 +44,50 @@ def list_providers() -> list[str]:
     return sorted(_CUSTOM_PROVIDERS)
 
 
+def compile_pack(
+    source_path_or_regions: str | Path | Regions,
+    output_path: str | Path,
+    *,
+    dataset_id: str,
+    upstream_version: str = "1.0",
+    gcj02_to_wgs84: bool = False,
+    number_col: str | None = None,
+    name_col: str | None = None,
+    abbrev_col: str | None = None,
+    iso_col: str | None = None,
+) -> Path:
+    """Compile a Shapefile, GeoJSON, or :class:`Regions` into a pure-Rust RMXR v2 ``.rmx.zst`` pack.
+
+    Supports automatic ``adcode`` detection, duplicate key disambiguation, and
+    ``gcj02_to_wgs84`` coordinate conversion without GDAL/GeoPandas.
+    """
+    out = Path(output_path)
+    if isinstance(source_path_or_regions, Regions):
+        _rs.compile_rmx_pack_from_prepared(
+            source_path_or_regions._prepared,
+            str(out),
+            dataset_id=dataset_id,
+            upstream_version=upstream_version,
+            crs=source_path_or_regions.crs or "EPSG:4326",
+            gcj02_to_wgs84=gcj02_to_wgs84,
+        )
+    else:
+        src = Path(source_path_or_regions)
+        _rs.compile_rmx_pack_from_file(
+            str(src),
+            str(out),
+            dataset_id=dataset_id,
+            upstream_version=upstream_version,
+            gcj02_to_wgs84=gcj02_to_wgs84,
+            number_col=number_col,
+            name_col=name_col,
+            abbrev_col=abbrev_col,
+            iso_col=iso_col,
+        )
+    _CACHE.pop(f"ds:{dataset_id}", None)
+    return out
+
+
 def _load_dataset(
     dataset_ids: str | tuple[str, ...],
     *,
@@ -275,6 +319,19 @@ class _DefinedRegions:
                 res = loader()
                 _CACHE[cache_key] = res
             return _CACHE[cache_key]
+        data_dir = get_options().get("data_dir")
+        if data_dir:
+            base = Path(data_dir)
+            for fname in (f"{name}.rmx.zst", f"{name.replace('.', '_')}.rmx.zst"):
+                p = base / fname
+                if p.is_file():
+                    return Regions.from_pack(p, dataset_id=name, name=name)
+            overlay = base / "overlay.rmx.zst"
+            if overlay.is_file():
+                try:
+                    return Regions.from_pack(overlay, dataset_id=name, name=name)
+                except KeyError:
+                    pass
         raise AttributeError(
             f"'defined_regions' has no dataset or provider {name!r}; "
             f"registered providers: {list_providers()}"

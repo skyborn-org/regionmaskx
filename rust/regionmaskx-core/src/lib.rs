@@ -3,6 +3,7 @@
 
 pub mod fractional;
 pub mod geometry;
+pub mod healpix;
 pub mod reduce;
 pub mod scanline;
 pub mod spatial;
@@ -10,8 +11,10 @@ pub mod unstructured;
 
 use thiserror::Error;
 
-pub use geometry::{gcj02_to_wgs84, union_bboxes, wgs84_to_gcj02, RegionArenaBuilder};
-pub use reduce::{ReductionPlan, SampleFloat};
+pub use geometry::{
+    gcj02_to_wgs84, infer_curvilinear_bounds, union_bboxes, wgs84_to_gcj02, RegionArenaBuilder,
+};
+pub use reduce::{reduce_cell_samples, ReductionPlan, SampleFloat, VarAccum};
 
 /// Area computation mode for fractional overlap and regional reductions.
 #[repr(u8)]
@@ -53,16 +56,40 @@ pub enum PoleMode {
 }
 
 /// Statistical reduction operator for fused regional aggregation.
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum ReductionKind {
-    /// Weighted or unweighted arithmetic mean (ignoring `NaN`).
+    /// Weighted or unweighted arithmetic mean (ignoring non-finite values).
     #[default]
-    Mean = 0,
-    /// Weighted or unweighted sum (ignoring `NaN`).
-    Sum = 1,
-    /// Valid (non-`NaN`) cell count per region.
-    Count = 2,
+    Mean,
+    /// Weighted or unweighted sum (ignoring non-finite values).
+    Sum,
+    /// Valid (finite) cell count per region.
+    Count,
+    /// Weighted or unweighted standard deviation (ignoring non-finite values) with `ddof`.
+    Std { ddof: u8 },
+    /// Weighted or unweighted variance (ignoring non-finite values) with `ddof`.
+    Var { ddof: u8 },
+    /// Minimum finite value per region.
+    Min,
+    /// Maximum finite value per region.
+    Max,
+    /// Weighted or unweighted quantile (`0.0 <= q <= 1.0`, ignoring non-finite values).
+    Quantile { q: f64 },
+}
+
+impl ReductionKind {
+    /// Validates parameters of the reduction operator (e.g. `0.0 <= q <= 1.0` for `Quantile`).
+    #[inline]
+    pub fn validate(self) -> Result<(), CoreError> {
+        if let Self::Quantile { q } = self {
+            if !q.is_finite() || !(0.0..=1.0).contains(&q) {
+                return Err(CoreError::InvalidGrid(format!(
+                    "quantile q ({q}) must be finite and within [0.0, 1.0]"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Options controlling mask rasterization and regional reductions.
@@ -303,6 +330,30 @@ impl PreparedRegions {
         scanline::mask_rectilinear_3d_bool_active(self, lon, lat, opts)
     }
 
+    /// Detects active (non-empty) region indices over a 1D rectilinear `(lon, lat)` grid with
+    /// early-exit scanning and zero dense-plane allocation.
+    pub fn active_rectilinear_regions(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        opts: MaskOptions,
+    ) -> Result<Vec<usize>, CoreError> {
+        scanline::active_rectilinear_regions(self, lon, lat, opts)
+    }
+
+    /// Rasterizes only `active_indices` regions directly into caller-allocated `out` of shape
+    /// `(active_indices.len(), n_lat, n_lon)` (`0`/`1` `u8`).
+    pub fn mask_rectilinear_3d_bool_subset_into(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        opts: MaskOptions,
+        active_indices: &[usize],
+        out: &mut [u8],
+    ) -> Result<(), CoreError> {
+        scanline::mask_rectilinear_3d_bool_subset_into(self, lon, lat, opts, active_indices, out)
+    }
+
     /// Computes an analytical 3D `(region, lat, lon)` fractional overlap mask (`f32`).
     pub fn mask_rectilinear_3d_frac(
         &self,
@@ -324,6 +375,41 @@ impl PreparedRegions {
         fractional::mask_rectilinear_3d_frac_into(self, lon, lat, opts, out)
     }
 
+    /// Detects active (`f32` > 0.0 fractional overlap) region indices over a 1D rectilinear grid
+    /// with early-exit scanning and zero dense-plane allocation.
+    pub fn active_rectilinear_frac_regions(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        opts: MaskOptions,
+    ) -> Result<Vec<usize>, CoreError> {
+        fractional::active_rectilinear_frac_regions(self, lon, lat, opts)
+    }
+
+    /// Detects active (`f64` > 0.0 fractional overlap) region indices over a 1D rectilinear grid
+    /// with early-exit scanning and zero dense-plane allocation.
+    pub fn active_rectilinear_frac_f64_regions(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        opts: MaskOptions,
+    ) -> Result<Vec<usize>, CoreError> {
+        fractional::active_rectilinear_frac_f64_regions(self, lon, lat, opts)
+    }
+
+    /// Computes `f32` analytical fractional overlap weights ONLY for `active_indices` directly into
+    /// caller-allocated `out` of shape `(active_indices.len(), n_lat, n_lon)`.
+    pub fn mask_rectilinear_3d_frac_subset_into(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        opts: MaskOptions,
+        active_indices: &[usize],
+        out: &mut [f32],
+    ) -> Result<(), CoreError> {
+        fractional::mask_rectilinear_3d_frac_subset_into(self, lon, lat, opts, active_indices, out)
+    }
+
     /// Computes a packed 3D `(active_region, lat, lon)` fractional overlap mask (`drop=True` fast-path),
     /// returning `(active_region_indices, packed_planes)` without allocating dense planes for empty regions.
     pub fn mask_rectilinear_3d_frac_active(
@@ -333,6 +419,57 @@ impl PreparedRegions {
         opts: MaskOptions,
     ) -> Result<(Vec<usize>, Vec<f32>), CoreError> {
         fractional::mask_rectilinear_3d_frac_active(self, lon, lat, opts)
+    }
+
+    /// Computes a native `f64` analytical 3D `(region, lat, lon)` fractional overlap mask (`< 1e-14` conservation).
+    pub fn mask_rectilinear_3d_frac_f64(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        opts: MaskOptions,
+    ) -> Result<Vec<f64>, CoreError> {
+        fractional::mask_rectilinear_3d_frac_f64(self, lon, lat, opts)
+    }
+
+    /// Computes a native `f64` analytical 3D `(region, lat, lon)` fractional overlap mask directly into `out`.
+    pub fn mask_rectilinear_3d_frac_f64_into(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        opts: MaskOptions,
+        out: &mut [f64],
+    ) -> Result<(), CoreError> {
+        fractional::mask_rectilinear_3d_frac_f64_into(self, lon, lat, opts, out)
+    }
+
+    /// Computes native `f64` analytical fractional overlap weights ONLY for `active_indices` directly
+    /// into caller-allocated `out` of shape `(active_indices.len(), n_lat, n_lon)`.
+    pub fn mask_rectilinear_3d_frac_f64_subset_into(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        opts: MaskOptions,
+        active_indices: &[usize],
+        out: &mut [f64],
+    ) -> Result<(), CoreError> {
+        fractional::mask_rectilinear_3d_frac_f64_subset_into(
+            self,
+            lon,
+            lat,
+            opts,
+            active_indices,
+            out,
+        )
+    }
+
+    /// Computes a native `f64` packed 3D `(active_region, lat, lon)` fractional overlap mask (`drop=True` fast-path).
+    pub fn mask_rectilinear_3d_frac_f64_active(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        opts: MaskOptions,
+    ) -> Result<(Vec<usize>, Vec<f64>), CoreError> {
+        fractional::mask_rectilinear_3d_frac_f64_active(self, lon, lat, opts)
     }
 
     /// Computes a CSR sparse 3D `(region, lat, lon)` mask.
@@ -386,6 +523,104 @@ impl PreparedRegions {
         unstructured::mask_curvilinear_3d_bool_into(self, lon, lat, shape, opts, out)
     }
 
+    /// Computes a packed 3D `(active_region, nlat, nlon)` boolean (`0`/`1` `u8`) mask over 2D curvilinear
+    /// coordinates (`drop=True` native fast-path), skipping empty regions without R-tree rebuilds.
+    pub fn mask_curvilinear_3d_bool_active(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        shape: (usize, usize),
+        opts: MaskOptions,
+    ) -> Result<(Vec<usize>, Vec<u8>), CoreError> {
+        unstructured::mask_curvilinear_3d_bool_active(self, lon, lat, shape, opts)
+    }
+
+    /// Computes an analytical 3D `(region, nlat, nlon)` `f32` fractional overlap mask over 2D
+    /// curvilinear cell corner bounds `(lon_b, lat_b)` of shape `(nlat + 1, nlon + 1)`.
+    pub fn mask_curvilinear_3d_frac(
+        &self,
+        lon_b: &[f64],
+        lat_b: &[f64],
+        shape: (usize, usize),
+        opts: MaskOptions,
+    ) -> Result<Vec<f32>, CoreError> {
+        fractional::mask_curvilinear_3d_frac(self, lon_b, lat_b, shape, opts)
+    }
+
+    /// Computes an analytical 3D `(region, nlat, nlon)` `f32` fractional overlap mask over 2D
+    /// curvilinear cell corner bounds `(lon_b, lat_b)` directly into `out`.
+    pub fn mask_curvilinear_3d_frac_into(
+        &self,
+        lon_b: &[f64],
+        lat_b: &[f64],
+        shape: (usize, usize),
+        opts: MaskOptions,
+        out: &mut [f32],
+    ) -> Result<(), CoreError> {
+        fractional::mask_curvilinear_3d_frac_into(self, lon_b, lat_b, shape, opts, out)
+    }
+
+    /// Computes a native `f64` analytical 3D `(region, nlat, nlon)` fractional overlap mask over 2D
+    /// curvilinear cell corner bounds `(lon_b, lat_b)` of shape `(nlat + 1, nlon + 1)`.
+    pub fn mask_curvilinear_3d_frac_f64(
+        &self,
+        lon_b: &[f64],
+        lat_b: &[f64],
+        shape: (usize, usize),
+        opts: MaskOptions,
+    ) -> Result<Vec<f64>, CoreError> {
+        fractional::mask_curvilinear_3d_frac_f64(self, lon_b, lat_b, shape, opts)
+    }
+
+    /// Computes a native `f64` analytical 3D `(region, nlat, nlon)` fractional overlap mask over 2D
+    /// curvilinear cell corner bounds `(lon_b, lat_b)` directly into `out`.
+    pub fn mask_curvilinear_3d_frac_f64_into(
+        &self,
+        lon_b: &[f64],
+        lat_b: &[f64],
+        shape: (usize, usize),
+        opts: MaskOptions,
+        out: &mut [f64],
+    ) -> Result<(), CoreError> {
+        fractional::mask_curvilinear_3d_frac_f64_into(self, lon_b, lat_b, shape, opts, out)
+    }
+
+    /// Computes a packed `f32` 3D `(active_region, nlat, nlon)` fractional overlap mask over 2D
+    /// curvilinear cell bounds (`drop=True` fast-path).
+    pub fn mask_curvilinear_3d_frac_active(
+        &self,
+        lon_b: &[f64],
+        lat_b: &[f64],
+        shape: (usize, usize),
+        opts: MaskOptions,
+    ) -> Result<(Vec<usize>, Vec<f32>), CoreError> {
+        fractional::mask_curvilinear_3d_frac_active(self, lon_b, lat_b, shape, opts)
+    }
+
+    /// Computes a native `f64` packed 3D `(active_region, nlat, nlon)` fractional overlap mask over 2D
+    /// curvilinear cell bounds (`drop=True` fast-path).
+    pub fn mask_curvilinear_3d_frac_f64_active(
+        &self,
+        lon_b: &[f64],
+        lat_b: &[f64],
+        shape: (usize, usize),
+        opts: MaskOptions,
+    ) -> Result<(Vec<usize>, Vec<f64>), CoreError> {
+        fractional::mask_curvilinear_3d_frac_f64_active(self, lon_b, lat_b, shape, opts)
+    }
+
+    /// Computes a native `f64` analytical 2D `(region, ncells)` fractional overlap mask from explicit
+    /// quadrilateral corners `quads` (`n_cells * 8` flat `[lon0, lat0, ..., lon3, lat3]`).
+    pub fn mask_quads_3d_frac_f64_into(
+        &self,
+        quads: &[f64],
+        n_cells: usize,
+        opts: MaskOptions,
+        out: &mut [f64],
+    ) -> Result<(), CoreError> {
+        fractional::mask_quads_3d_frac_f64_into(self, quads, n_cells, opts, out)
+    }
+
     /// Computes a 1D `i32` region-index mask over unstructured `(ncells,)` coordinates.
     pub fn mask_unstructured_i32(
         &self,
@@ -417,6 +652,17 @@ impl PreparedRegions {
         out: &mut [u8],
     ) -> Result<(), CoreError> {
         unstructured::mask_unstructured_3d_bool_into(self, lon, lat, opts, out)
+    }
+
+    /// Computes a packed 2D `(active_region, ncells)` boolean (`0`/`1` `u8`) mask over 1D unstructured
+    /// coordinates (`drop=True` native fast-path), skipping empty regions without R-tree rebuilds.
+    pub fn mask_unstructured_3d_bool_active(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        opts: MaskOptions,
+    ) -> Result<(Vec<usize>, Vec<u8>), CoreError> {
+        unstructured::mask_unstructured_3d_bool_active(self, lon, lat, opts)
     }
 
     /// Executes a fused regional weighted reduction directly from raw `(leading, lat, lon)` data.
@@ -485,5 +731,105 @@ impl PreparedRegions {
         opts: MaskOptions,
     ) -> Result<ReductionPlan, CoreError> {
         ReductionPlan::build_curvilinear(self, lon, lat, shape, weights, cos_lat, opts)
+    }
+
+    /// Builds a reusable sparse analytical fractional reduction plan over 2D curvilinear
+    /// `(nlat + 1, nlon + 1)` cell bounds `(lon_b, lat_b)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_curvilinear_frac_reduction_plan(
+        &self,
+        lon_b: &[f64],
+        lat_b: &[f64],
+        shape: (usize, usize),
+        weights: Option<&[f64]>,
+        cos_lat: bool,
+        use_cell_area: bool,
+        opts: MaskOptions,
+    ) -> Result<ReductionPlan, CoreError> {
+        ReductionPlan::build_curvilinear_frac(
+            self,
+            lon_b,
+            lat_b,
+            shape,
+            weights,
+            cos_lat,
+            use_cell_area,
+            opts,
+        )
+    }
+
+    /// Computes a 1D `i32` region-index mask (`-1` sentinel) over HEALPix pixels (`nest = true|false`,
+    /// full-sky or `cell_ids` subset) without allocating full-sky `lon`/`lat` arrays.
+    pub fn mask_healpix_i32(
+        &self,
+        nside: u64,
+        nest: bool,
+        cell_ids: Option<&[u64]>,
+        opts: MaskOptions,
+    ) -> Result<Vec<i32>, CoreError> {
+        healpix::mask_healpix_i32(self, nside, nest, cell_ids, opts)
+    }
+
+    /// Computes a 1D `i32` HEALPix region-index mask directly into caller-allocated `out`.
+    pub fn mask_healpix_i32_into(
+        &self,
+        nside: u64,
+        nest: bool,
+        cell_ids: Option<&[u64]>,
+        opts: MaskOptions,
+        out: &mut [i32],
+    ) -> Result<(), CoreError> {
+        healpix::mask_healpix_i32_into(self, nside, nest, cell_ids, opts, out)
+    }
+
+    /// Computes a dense 2D `(region, ncells)` boolean (`0`/`1` `u8`) mask over HEALPix pixels,
+    /// preserving all overlapping regions without allocating full-sky `lon`/`lat` arrays.
+    pub fn mask_healpix_3d_bool(
+        &self,
+        nside: u64,
+        nest: bool,
+        cell_ids: Option<&[u64]>,
+        opts: MaskOptions,
+    ) -> Result<Vec<u8>, CoreError> {
+        healpix::mask_healpix_3d_bool(self, nside, nest, cell_ids, opts)
+    }
+
+    /// Computes a dense 2D `(region, ncells)` boolean (`0`/`1` `u8`) mask over HEALPix pixels
+    /// directly into caller-allocated `out`, preserving all overlapping regions.
+    pub fn mask_healpix_3d_bool_into(
+        &self,
+        nside: u64,
+        nest: bool,
+        cell_ids: Option<&[u64]>,
+        opts: MaskOptions,
+        out: &mut [u8],
+    ) -> Result<(), CoreError> {
+        healpix::mask_healpix_3d_bool_into(self, nside, nest, cell_ids, opts, out)
+    }
+
+    /// Computes a packed 2D `(active_region, ncells)` boolean (`0`/`1` `u8`) mask over HEALPix
+    /// pixels (`drop=True` fast-path).
+    pub fn mask_healpix_3d_bool_active(
+        &self,
+        nside: u64,
+        nest: bool,
+        cell_ids: Option<&[u64]>,
+        opts: MaskOptions,
+    ) -> Result<(Vec<usize>, Vec<u8>), CoreError> {
+        healpix::mask_healpix_3d_bool_active(self, nside, nest, cell_ids, opts)
+    }
+
+    /// Builds a reusable sparse reduction plan over HEALPix pixels (`nest = true|false`,
+    /// full-sky or `cell_ids` subset) without allocating full-sky `lon`/`lat` arrays.
+    pub fn build_healpix_reduction_plan(
+        &self,
+        nside: u64,
+        nest: bool,
+        cell_ids: Option<&[u64]>,
+        weights: Option<&[f64]>,
+        cos_lat: bool,
+        opts: MaskOptions,
+    ) -> Result<ReductionPlan, CoreError> {
+        ReductionPlan::build_healpix(self, nside, nest, cell_ids, weights, cos_lat, opts)
     }
 }

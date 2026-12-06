@@ -1,7 +1,7 @@
 //! Pure-Rust geometry ingestion into `regionmaskx_core::RegionArena`:
 //! `__geo_interface__`, WKB, GeoJSON, Shapefile, `RMXR` datasets, subset, and union.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use geojson::{Feature, GeoJson, GeometryValue, JsonObject};
@@ -361,7 +361,11 @@ pub fn arena_subset(src: &RegionArena, indices: &[usize]) -> Result<RegionArena,
 }
 
 /// Combines two `RegionArena`s into a single `RegionArena` (preserving all regions).
-pub fn arena_union(a: &RegionArena, b: &RegionArena, numbers: &[i32]) -> Result<RegionArena, String> {
+pub fn arena_union(
+    a: &RegionArena,
+    b: &RegionArena,
+    numbers: &[i32],
+) -> Result<RegionArena, String> {
     let total = a.len() + b.len();
     if numbers.len() != total {
         return Err(format!(
@@ -820,8 +824,37 @@ fn json_val_to_string(v: &serde_json::Value) -> Option<String> {
 
 fn json_val_to_i32(v: &serde_json::Value) -> Option<i32> {
     match v {
-        serde_json::Value::Number(n) => n.as_i64().and_then(|x| i32::try_from(x).ok()),
-        serde_json::Value::String(s) => s.trim().parse::<i32>().ok(),
+        serde_json::Value::Number(n) => {
+            n.as_i64().and_then(|x| i32::try_from(x).ok()).or_else(|| {
+                n.as_f64().and_then(|f| {
+                    if f.is_finite()
+                        && f.fract() == 0.0
+                        && f >= (i32::MIN as f64)
+                        && f <= (i32::MAX as f64)
+                    {
+                        Some(f as i32)
+                    } else {
+                        None
+                    }
+                })
+            })
+        }
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            trimmed.parse::<i32>().ok().or_else(|| {
+                trimmed.parse::<f64>().ok().and_then(|f| {
+                    if f.is_finite()
+                        && f.fract() == 0.0
+                        && f >= (i32::MIN as f64)
+                        && f <= (i32::MAX as f64)
+                    {
+                        Some(f as i32)
+                    } else {
+                        None
+                    }
+                })
+            })
+        }
         _ => None,
     }
 }
@@ -845,12 +878,105 @@ fn pick_prop_i32(props: Option<&JsonObject>, key: Option<&str>) -> Option<i32> {
     if let Some(k) = key {
         return map.get(k).and_then(json_val_to_i32);
     }
-    for k in ["number", "id", "adcode", "OBJECTID", "FID"] {
+    for k in [
+        "number", "id", "adcode", "ADCODE", "code", "CODE", "OBJECTID", "FID",
+    ] {
         if let Some(v) = map.get(k).and_then(json_val_to_i32) {
             return Some(v);
         }
     }
     None
+}
+
+/// Ensures unique `number` and `abbrev` keys when compiling packs with duplicate/missing codes.
+pub fn disambiguate_arena_keys(arena: &mut RegionArena) {
+    let mut used_numbers: HashSet<i32> = HashSet::with_capacity(arena.regions.len());
+    let mut used_abbrevs: HashSet<String> = HashSet::with_capacity(arena.regions.len());
+    let mut next_free = arena
+        .regions
+        .iter()
+        .map(|r| r.number)
+        .max()
+        .unwrap_or(-1)
+        .saturating_add(1);
+
+    for (idx, rec) in arena.regions.iter_mut().enumerate() {
+        if !used_numbers.insert(rec.number) {
+            while used_numbers.contains(&next_free) {
+                next_free = next_free.saturating_add(1);
+            }
+            rec.number = next_free;
+            used_numbers.insert(next_free);
+            next_free = next_free.saturating_add(1);
+        }
+        if !used_abbrevs.insert(rec.abbrev.clone()) {
+            let mut cand = format!("{}_{}", rec.abbrev, rec.number);
+            if !used_abbrevs.insert(cand.clone()) {
+                cand = format!("{}_{}_{}", rec.abbrev, rec.number, idx);
+                while !used_abbrevs.insert(cand.clone()) {
+                    cand.push('_');
+                }
+            }
+            rec.abbrev = cand;
+        }
+    }
+}
+
+/// Converts a `RegionArena` into `regionmaskx_defc::RawRegion` records (optionally applying GCJ-02 -> WGS-84).
+pub fn arena_to_raw_regions(
+    arena: &RegionArena,
+    convert_gcj02: bool,
+) -> Result<Vec<regionmaskx_defc::RawRegion>, String> {
+    use regionmaskx_defc::{RawPolygonPart, RawRegion, RawRing};
+
+    let mut out = Vec::with_capacity(arena.regions.len());
+    for rec in &arena.regions {
+        let p_start = rec.part_start as usize;
+        let p_end = p_start + rec.part_count as usize;
+        let mut raw_parts = Vec::with_capacity(rec.part_count as usize);
+        for part in &arena.parts[p_start..p_end] {
+            let rg_start = part.ring_start as usize;
+            let rg_end = rg_start + part.ring_count as usize;
+            if rg_start >= rg_end {
+                continue;
+            }
+            let mut ext: Option<RawRing> = None;
+            let mut holes = Vec::with_capacity(part.ring_count.saturating_sub(1) as usize);
+            for (local_i, rg_idx) in (rg_start..rg_end).enumerate() {
+                let meta = &arena.rings[rg_idx];
+                let (lons_s, lats_s) = arena
+                    .ring_coords(rg_idx)
+                    .ok_or_else(|| "corrupt ring span in RegionArena".to_string())?;
+                let mut lons = lons_s.to_vec();
+                let mut lats = lats_s.to_vec();
+                if convert_gcj02 {
+                    apply_gcj02_transform(&mut lons, &mut lats);
+                }
+                ensure_closed_ring(&mut lons, &mut lats);
+                let ring = RawRing {
+                    lons,
+                    lats,
+                    is_hole: local_i > 0 || meta.is_hole,
+                };
+                if local_i == 0 && !meta.is_hole && ext.is_none() {
+                    ext = Some(ring);
+                } else {
+                    holes.push(ring);
+                }
+            }
+            if let Some(exterior) = ext {
+                raw_parts.push(RawPolygonPart { exterior, holes });
+            }
+        }
+        out.push(RawRegion {
+            number: rec.number,
+            name: rec.name.clone(),
+            abbrev: rec.abbrev.clone(),
+            iso_a3: rec.iso_a3.clone(),
+            parts: raw_parts,
+        });
+    }
+    Ok(out)
 }
 
 pub fn arena_from_geojson(
@@ -908,7 +1034,17 @@ pub fn arena_from_geojson(
             Some(col) => pick_prop_str(props, &[col]),
             None => pick_prop_str(
                 props,
-                &["name", "NAME", "Name", "ADMIN", "region_name", "省", "市"],
+                &[
+                    "name",
+                    "NAME",
+                    "Name",
+                    "ADMIN",
+                    "region_name",
+                    "省",
+                    "市",
+                    "县",
+                    "区",
+                ],
             ),
         }
         .unwrap_or_else(|| format!("Region{row_idx}"));
@@ -947,6 +1083,8 @@ pub fn arena_from_geojson(
         let _ = idx;
     }
 
+    disambiguate_arena_keys(&mut arena);
+
     let final_len = arena.len();
     for vec in metadata.values_mut() {
         while vec.len() < final_len {
@@ -957,7 +1095,10 @@ pub fn arena_from_geojson(
     Ok((arena, metadata))
 }
 
-fn shapefile_rings_to_parts<P>(rings: &[PolygonRing<P>], xy: impl Fn(&P) -> (f64, f64)) -> Vec<RawPart> {
+fn shapefile_rings_to_parts<P>(
+    rings: &[PolygonRing<P>],
+    xy: impl Fn(&P) -> (f64, f64),
+) -> Vec<RawPart> {
     let mut parts: Vec<RawPart> = Vec::new();
     for ring in rings {
         let pts = ring.points();
@@ -1008,7 +1149,10 @@ fn shape_to_parts(shape: Shape) -> Result<Vec<RawPart>, String> {
 fn dbase_val_to_string(v: &shapefile::dbase::FieldValue) -> Option<String> {
     use shapefile::dbase::FieldValue;
     match v {
-        FieldValue::Character(s) => s.as_ref().map(|x| x.trim().to_string()).filter(|x| !x.is_empty()),
+        FieldValue::Character(s) => s
+            .as_ref()
+            .map(|x| x.trim().to_string())
+            .filter(|x| !x.is_empty()),
         FieldValue::Numeric(n) => n.map(|x| {
             if (x.fract()).abs() == 0.0 && x.abs() < 1e15 {
                 format!("{}", x as i64)
@@ -1021,7 +1165,9 @@ fn dbase_val_to_string(v: &shapefile::dbase::FieldValue) -> Option<String> {
         FieldValue::Double(n) => Some(n.to_string()),
         FieldValue::Currency(n) => Some(n.to_string()),
         FieldValue::Logical(b) => b.map(|x| x.to_string()),
-        FieldValue::Date(d) => d.map(|x| format!("{:04}-{:02}-{:02}", x.year(), x.month(), x.day())),
+        FieldValue::Date(d) => {
+            d.map(|x| format!("{:04}-{:02}-{:02}", x.year(), x.month(), x.day()))
+        }
         FieldValue::DateTime(dt) => Some(format!("{dt:?}")),
         FieldValue::Memo(s) => Some(s.trim().to_string()).filter(|x| !x.is_empty()),
     }
@@ -1143,6 +1289,8 @@ pub fn arena_from_shapefile(
             )?;
         }
     }
+
+    disambiguate_arena_keys(&mut arena);
 
     Ok((arena, metadata))
 }

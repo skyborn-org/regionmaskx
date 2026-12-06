@@ -400,6 +400,213 @@ pub fn infer_cell_edges(
     Ok(edges)
 }
 
+/// Infers `(n_lat + 1, n_lon + 1)` cell corner boundaries `(lon_b, lat_b)` from 2D curvilinear
+/// `(n_lat, n_lon)` cell center coordinates, unwrapping longitudes across the antimeridian
+/// and clamping latitudes to `[-90.0, 90.0]`.
+pub fn infer_curvilinear_bounds(
+    lon: &[f64],
+    lat: &[f64],
+    shape: (usize, usize),
+) -> Result<(Vec<f64>, Vec<f64>), CoreError> {
+    let (n_lat, n_lon) = shape;
+    let n_cells = n_lat
+        .checked_mul(n_lon)
+        .ok_or_else(|| CoreError::InvalidGrid("curvilinear shape overflow".to_string()))?;
+    if lon.len() != n_cells || lat.len() != n_cells {
+        return Err(CoreError::InvalidGrid(format!(
+            "curvilinear lon/lat lengths ({}, {}) do not match shape ({}, {})",
+            lon.len(),
+            lat.len(),
+            n_lat,
+            n_lon
+        )));
+    }
+    if n_lat == 0 || n_lon == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let b_rows = n_lat + 1;
+    let b_cols = n_lon + 1;
+    let b_len = b_rows
+        .checked_mul(b_cols)
+        .ok_or_else(|| CoreError::InvalidGrid("curvilinear bounds shape overflow".to_string()))?;
+    let mut lon_b = vec![f64::NAN; b_len];
+    let mut lat_b = vec![f64::NAN; b_len];
+
+    let cell = |r: usize, c: usize| -> (f64, f64) {
+        let idx = r * n_lon + c;
+        (lon[idx], lat[idx])
+    };
+
+    #[inline]
+    fn avg_finite(pts: &[(f64, f64)]) -> (f64, f64) {
+        let mut x0 = 0.0;
+        let mut dx_sum = 0.0;
+        let mut y_sum = 0.0;
+        let mut cnt = 0usize;
+        for &(x, y) in pts {
+            if x.is_finite() && y.is_finite() {
+                if cnt == 0 {
+                    x0 = x;
+                } else {
+                    dx_sum += wrap_delta_lon_180(x - x0);
+                }
+                y_sum += y;
+                cnt += 1;
+            }
+        }
+        if cnt == 0 {
+            (f64::NAN, f64::NAN)
+        } else {
+            let k = cnt as f64;
+            (x0 + dx_sum / k, y_sum / k)
+        }
+    }
+
+    #[inline]
+    fn extrap(near: (f64, f64), far: (f64, f64)) -> (f64, f64) {
+        if !near.0.is_finite() || !near.1.is_finite() || !far.0.is_finite() || !far.1.is_finite() {
+            return (f64::NAN, f64::NAN);
+        }
+        let dlon = wrap_delta_lon_180(far.0 - near.0);
+        let dlat = far.1 - near.1;
+        (near.0 - 0.5 * dlon, near.1 - 0.5 * dlat)
+    }
+
+    if n_lat == 1 && n_lon == 1 {
+        let (x, y) = cell(0, 0);
+        if x.is_finite() && y.is_finite() {
+            lon_b = vec![x - 0.5, x + 0.5, x - 0.5, x + 0.5];
+            lat_b = vec![
+                (y - 0.5).clamp(-90.0, 90.0),
+                (y - 0.5).clamp(-90.0, 90.0),
+                (y + 0.5).clamp(-90.0, 90.0),
+                (y + 0.5).clamp(-90.0, 90.0),
+            ];
+        }
+        return Ok((lon_b, lat_b));
+    }
+
+    if n_lat == 1 {
+        for bc in 0..b_cols {
+            let (mx, my) = if bc == 0 {
+                extrap(cell(0, 0), cell(0, 1))
+            } else if bc == n_lon {
+                extrap(cell(0, n_lon - 1), cell(0, n_lon - 2))
+            } else {
+                avg_finite(&[cell(0, bc - 1), cell(0, bc)])
+            };
+            if mx.is_finite() && my.is_finite() {
+                lon_b[bc] = mx;
+                lon_b[b_cols + bc] = mx;
+                lat_b[bc] = (my - 0.5).clamp(-90.0, 90.0);
+                lat_b[b_cols + bc] = (my + 0.5).clamp(-90.0, 90.0);
+            }
+        }
+        return Ok((lon_b, lat_b));
+    }
+
+    if n_lon == 1 {
+        for br in 0..b_rows {
+            let (mx, my) = if br == 0 {
+                extrap(cell(0, 0), cell(1, 0))
+            } else if br == n_lat {
+                extrap(cell(n_lat - 1, 0), cell(n_lat - 2, 0))
+            } else {
+                avg_finite(&[cell(br - 1, 0), cell(br, 0)])
+            };
+            if mx.is_finite() && my.is_finite() {
+                let row_off = br * b_cols;
+                lon_b[row_off] = mx - 0.5;
+                lon_b[row_off + 1] = mx + 0.5;
+                let cy = my.clamp(-90.0, 90.0);
+                lat_b[row_off] = cy;
+                lat_b[row_off + 1] = cy;
+            }
+        }
+        return Ok((lon_b, lat_b));
+    }
+
+    // General 2D case: n_lat >= 2 && n_lon >= 2
+    for r in 1..n_lat {
+        for c in 1..n_lon {
+            let (bx, by) = avg_finite(&[
+                cell(r - 1, c - 1),
+                cell(r - 1, c),
+                cell(r, c - 1),
+                cell(r, c),
+            ]);
+            let idx = r * b_cols + c;
+            lon_b[idx] = bx;
+            lat_b[idx] = by;
+        }
+    }
+
+    for c in 1..n_lon {
+        let m0 = avg_finite(&[cell(0, c - 1), cell(0, c)]);
+        let m1 = avg_finite(&[cell(1, c - 1), cell(1, c)]);
+        let (bx, by) = extrap(m0, m1);
+        lon_b[c] = bx;
+        lat_b[c] = by;
+
+        let mt0 = avg_finite(&[cell(n_lat - 1, c - 1), cell(n_lat - 1, c)]);
+        let mt1 = avg_finite(&[cell(n_lat - 2, c - 1), cell(n_lat - 2, c)]);
+        let (tx, ty) = extrap(mt0, mt1);
+        let top_idx = n_lat * b_cols + c;
+        lon_b[top_idx] = tx;
+        lat_b[top_idx] = ty;
+    }
+
+    for r in 1..n_lat {
+        let m0 = avg_finite(&[cell(r - 1, 0), cell(r, 0)]);
+        let m1 = avg_finite(&[cell(r - 1, 1), cell(r, 1)]);
+        let (lx, ly) = extrap(m0, m1);
+        let l_idx = r * b_cols;
+        lon_b[l_idx] = lx;
+        lat_b[l_idx] = ly;
+
+        let mr0 = avg_finite(&[cell(r - 1, n_lon - 1), cell(r, n_lon - 1)]);
+        let mr1 = avg_finite(&[cell(r - 1, n_lon - 2), cell(r, n_lon - 2)]);
+        let (rx, ry) = extrap(mr0, mr1);
+        let r_idx = r * b_cols + n_lon;
+        lon_b[r_idx] = rx;
+        lat_b[r_idx] = ry;
+    }
+
+    let corners = [
+        (0, 0, 1, 1),
+        (0, n_lon, 1, n_lon - 1),
+        (n_lat, 0, n_lat - 1, 1),
+        (n_lat, n_lon, n_lat - 1, n_lon - 1),
+    ];
+    for (br, bc, ar, ac) in corners {
+        let p_row = (lon_b[br * b_cols + ac], lat_b[br * b_cols + ac]);
+        let p_col = (lon_b[ar * b_cols + bc], lat_b[ar * b_cols + bc]);
+        let p_diag = (lon_b[ar * b_cols + ac], lat_b[ar * b_cols + ac]);
+        let dst = br * b_cols + bc;
+        if p_row.0.is_finite()
+            && p_row.1.is_finite()
+            && p_col.0.is_finite()
+            && p_col.1.is_finite()
+            && p_diag.0.is_finite()
+            && p_diag.1.is_finite()
+        {
+            lon_b[dst] = p_diag.0
+                + wrap_delta_lon_180(p_row.0 - p_diag.0)
+                + wrap_delta_lon_180(p_col.0 - p_diag.0);
+            lat_b[dst] = p_row.1 + p_col.1 - p_diag.1;
+        }
+    }
+
+    for y in &mut lat_b {
+        if y.is_finite() {
+            *y = y.clamp(-90.0, 90.0);
+        }
+    }
+
+    Ok((lon_b, lat_b))
+}
+
 /// Validates a 1D coordinate array for finiteness and returns `(min, max, is_ascending, is_descending)`.
 pub fn inspect_1d_coords(coords: &[f64]) -> Result<(f64, f64, bool, bool), CoreError> {
     if coords.is_empty() {
@@ -467,8 +674,8 @@ fn gcj02_offset(wgs_lon: f64, wgs_lat: f64) -> (f64, f64) {
     let sin_lat = rad_lat.sin();
     let magic = 1.0 - KRASOVSKY_EE * sin_lat * sin_lat;
     let sqrt_magic = magic.sqrt();
-    let dlat_deg = (dlat * 180.0)
-        / ((KRASOVSKY_A * (1.0 - KRASOVSKY_EE)) / (magic * sqrt_magic) * PI);
+    let dlat_deg =
+        (dlat * 180.0) / ((KRASOVSKY_A * (1.0 - KRASOVSKY_EE)) / (magic * sqrt_magic) * PI);
     let dlon_deg = (dlon * 180.0) / (KRASOVSKY_A / sqrt_magic * rad_lat.cos() * PI);
     (dlon_deg, dlat_deg)
 }

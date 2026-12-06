@@ -1,11 +1,16 @@
 use std::f64::consts::PI;
 
 use regionmaskx_core::geometry::{
-    infer_cell_edges, infer_pole_mode, ring_spherical_signed_area, union_bboxes,
+    infer_cell_edges, infer_pole_mode, ring_signed_area, ring_spherical_signed_area, union_bboxes,
+};
+use regionmaskx_core::healpix::{
+    healpix_centers, max_pixel_radius_deg, nest2ring, npix, pix2ang_nest, pix2ang_ring,
+    pixel_corners_nest, pixel_corners_ring, ring2nest, MAX_NSIDE,
 };
 use regionmaskx_core::{
-    gcj02_to_wgs84, wgs84_to_gcj02, AreaMode, BBox, EdgeRule, MaskOptions, PoleMode, PolygonPart,
-    PreparedRegions, ReductionKind, RegionArena, RegionArenaBuilder, RegionRecord, RingMeta,
+    gcj02_to_wgs84, infer_curvilinear_bounds, reduce_cell_samples, wgs84_to_gcj02, AreaMode, BBox,
+    EdgeRule, MaskOptions, PoleMode, PolygonPart, PreparedRegions, ReductionKind, ReductionPlan,
+    RegionArena, RegionArenaBuilder, RegionRecord, RingMeta,
 };
 
 fn build_box_regions(boxes: &[(i32, &str, BBox)]) -> PreparedRegions {
@@ -68,7 +73,9 @@ fn test_exact_half_open_edge_rule_no_float_offset_f32_and_f64() {
         edge_rule: EdgeRule::Inclusive,
         ..Default::default()
     };
-    let inc3d = regions.mask_rectilinear_3d_bool(&lon, &lat, inc_opts).unwrap();
+    let inc3d = regions
+        .mask_rectilinear_3d_bool(&lon, &lat, inc_opts)
+        .unwrap();
     // (0, 0) is inside BL
     assert_eq!(inc3d[0], 1);
     // (10, 10) is on boundary of all three regions -> 1 in all three
@@ -374,12 +381,28 @@ fn test_fused_reduction_plan_f32_f64_cos_lat_and_nan() {
     // Two timesteps (leading_len = 2), f32 data with NaNs
     let data_f32: Vec<f32> = vec![
         // t = 0: lat=10 -> [10, 20, 100, NaN], lat=50 -> [30, NaN, 200, 300]
-        10.0, 20.0, 100.0, f32::NAN, 30.0, f32::NAN, 200.0, 300.0,
+        10.0,
+        20.0,
+        100.0,
+        f32::NAN,
+        30.0,
+        f32::NAN,
+        200.0,
+        300.0,
         // t = 1: all NaN in A, valid in B
-        f32::NAN, f32::NAN, 4.0, 6.0, f32::NAN, f32::NAN, 8.0, 10.0,
+        f32::NAN,
+        f32::NAN,
+        4.0,
+        6.0,
+        f32::NAN,
+        f32::NAN,
+        8.0,
+        10.0,
     ];
 
-    let means = plan.reduce_f32(&data_f32, 2, ReductionKind::Mean, false).unwrap();
+    let means = plan
+        .reduce_f32(&data_f32, 2, ReductionKind::Mean, false)
+        .unwrap();
     let w10 = (10.0_f64 * PI / 180.0).cos();
     let w50 = (50.0_f64 * PI / 180.0).cos();
 
@@ -392,7 +415,9 @@ fn test_fused_reduction_plan_f32_f64_cos_lat_and_nan() {
     assert!(means[2].is_nan());
     assert!((means[3] - expected_b_t1).abs() < 1e-12);
 
-    let counts = plan.reduce_f32(&data_f32, 2, ReductionKind::Count, true).unwrap();
+    let counts = plan
+        .reduce_f32(&data_f32, 2, ReductionKind::Count, true)
+        .unwrap();
     assert_eq!(counts, vec![3.0, 3.0, 0.0, 4.0]);
 
     // Test frozen reduce_rectilinear_f64 with 1D lat weights
@@ -429,8 +454,11 @@ fn test_gcj02_roundtrip_and_bbox_union() {
     assert_eq!(wgs84_to_gcj02(-74.0, 40.7), (-74.0, 40.7));
     assert_eq!(gcj02_to_wgs84(-74.0, 40.7), (-74.0, 40.7));
 
-    let u = union_bboxes(&[BBox::new(0.0, 10.0, 5.0, 20.0), BBox::new(3.0, 5.0, 12.0, 15.0)])
-        .unwrap();
+    let u = union_bboxes(&[
+        BBox::new(0.0, 10.0, 5.0, 20.0),
+        BBox::new(3.0, 5.0, 12.0, 15.0),
+    ])
+    .unwrap();
     assert_eq!(u, BBox::new(0.0, 5.0, 12.0, 20.0));
 }
 
@@ -618,14 +646,18 @@ fn test_into_apis_and_single_timestep_large_nnz_parallel_reduce() {
     let data: Vec<f64> = (0..lon.len() * lat.len())
         .map(|i| ((i % 97) as f64) * 0.5)
         .collect();
-    let par_mean = plan.reduce_f64(&data, 1, ReductionKind::Mean, true).unwrap();
+    let par_mean = plan
+        .reduce_f64(&data, 1, ReductionKind::Mean, true)
+        .unwrap();
     let seq_mean = plan
         .reduce_f64(&data, 1, ReductionKind::Mean, false)
         .unwrap();
     assert!((par_mean[0] - seq_mean[0]).abs() < 1e-12);
 
     let par_sum = plan.reduce_f64(&data, 1, ReductionKind::Sum, true).unwrap();
-    let seq_sum = plan.reduce_f64(&data, 1, ReductionKind::Sum, false).unwrap();
+    let seq_sum = plan
+        .reduce_f64(&data, 1, ReductionKind::Sum, false)
+        .unwrap();
     assert!((par_sum[0] - seq_sum[0]).abs() < 1e-8);
 
     let par_cnt = plan
@@ -642,17 +674,56 @@ fn test_rectilinear_3d_bool_and_frac_active_drop_parity() {
     // 10 regions: some active, some bbox-disjoint, some bbox-overlapping yet hitting 0 grid points.
     let mut b = RegionArenaBuilder::new();
     // 0: Disjoint far west
-    b.push_region(0, "FarWest", "FW", None, &[(&[-100.0, -90.0, -90.0, -100.0], &[0.0, 0.0, 10.0, 10.0], vec![])]).unwrap();
+    b.push_region(
+        0,
+        "FarWest",
+        "FW",
+        None,
+        &[(
+            &[-100.0, -90.0, -90.0, -100.0],
+            &[0.0, 0.0, 10.0, 10.0],
+            vec![],
+        )],
+    )
+    .unwrap();
     // 1: Active box in [0, 20] x [0, 20]
-    b.push_region(1, "Active1", "A1", None, &[(&[0.0, 20.0, 20.0, 0.0], &[0.0, 0.0, 20.0, 20.0], vec![])]).unwrap();
+    b.push_region(
+        1,
+        "Active1",
+        "A1",
+        None,
+        &[(&[0.0, 20.0, 20.0, 0.0], &[0.0, 0.0, 20.0, 20.0], vec![])],
+    )
+    .unwrap();
     // 2: BBox overlaps grid [0..40], yet tiny island strictly between grid points (5.2..5.4)
-    b.push_region(2, "BetweenGrid", "BG", None, &[(&[5.2, 5.4, 5.4, 5.2], &[5.2, 5.2, 5.4, 5.4], vec![])]).unwrap();
+    b.push_region(
+        2,
+        "BetweenGrid",
+        "BG",
+        None,
+        &[(&[5.2, 5.4, 5.4, 5.2], &[5.2, 5.2, 5.4, 5.4], vec![])],
+    )
+    .unwrap();
     // 3: Active diagonal triangle
-    b.push_region(3, "ActiveTri", "A3", None, &[(&[15.0, 35.0, 25.0], &[10.0, 10.0, 30.0], vec![])]).unwrap();
+    b.push_region(
+        3,
+        "ActiveTri",
+        "A3",
+        None,
+        &[(&[15.0, 35.0, 25.0], &[10.0, 10.0, 30.0], vec![])],
+    )
+    .unwrap();
     // 4..9: Disjoint regions to exercise parallel n_regions >= 8 paths
     for idx in 4..10 {
         let x0 = 100.0 + (idx as f64) * 5.0;
-        b.push_region(idx, format!("Empty{idx}"), format!("E{idx}"), None, &[(&[x0, x0 + 2.0, x0 + 2.0, x0], &[0.0, 0.0, 2.0, 2.0], vec![])]).unwrap();
+        b.push_region(
+            idx,
+            format!("Empty{idx}"),
+            format!("E{idx}"),
+            None,
+            &[(&[x0, x0 + 2.0, x0 + 2.0, x0], &[0.0, 0.0, 2.0, 2.0], vec![])],
+        )
+        .unwrap();
     }
     let regions = PreparedRegions::new(b.build()).unwrap();
 
@@ -661,7 +732,11 @@ fn test_rectilinear_3d_bool_and_frac_active_drop_parity() {
     let plane = lat.len() * lon.len();
 
     for parallel in [false, true] {
-        for rule in [EdgeRule::Regionmask, EdgeRule::Inclusive, EdgeRule::AllTouched] {
+        for rule in [
+            EdgeRule::Regionmask,
+            EdgeRule::Inclusive,
+            EdgeRule::AllTouched,
+        ] {
             let opts = MaskOptions {
                 edge_rule: rule,
                 area_mode: AreaMode::Spherical,
@@ -670,12 +745,21 @@ fn test_rectilinear_3d_bool_and_frac_active_drop_parity() {
             };
 
             let dense_bool = regions.mask_rectilinear_3d_bool(&lon, &lat, opts).unwrap();
-            let (active_b, packed_b) = regions.mask_rectilinear_3d_bool_active(&lon, &lat, opts).unwrap();
+            let (active_b, packed_b) = regions
+                .mask_rectilinear_3d_bool_active(&lon, &lat, opts)
+                .unwrap();
 
             let expected_active_b: Vec<usize> = (0..regions.len())
-                .filter(|&r| dense_bool[r * plane..(r + 1) * plane].iter().any(|&v| v != 0))
+                .filter(|&r| {
+                    dense_bool[r * plane..(r + 1) * plane]
+                        .iter()
+                        .any(|&v| v != 0)
+                })
                 .collect();
-            assert_eq!(active_b, expected_active_b, "bool active mismatch for {rule:?}");
+            assert_eq!(
+                active_b, expected_active_b,
+                "bool active mismatch for {rule:?}"
+            );
             assert_eq!(packed_b.len(), active_b.len() * plane);
             for (k, &r) in active_b.iter().enumerate() {
                 assert_eq!(
@@ -685,11 +769,20 @@ fn test_rectilinear_3d_bool_and_frac_active_drop_parity() {
             }
 
             let dense_frac = regions.mask_rectilinear_3d_frac(&lon, &lat, opts).unwrap();
-            let (active_f, packed_f) = regions.mask_rectilinear_3d_frac_active(&lon, &lat, opts).unwrap();
+            let (active_f, packed_f) = regions
+                .mask_rectilinear_3d_frac_active(&lon, &lat, opts)
+                .unwrap();
             let expected_active_f: Vec<usize> = (0..regions.len())
-                .filter(|&r| dense_frac[r * plane..(r + 1) * plane].iter().any(|&v| v > 0.0))
+                .filter(|&r| {
+                    dense_frac[r * plane..(r + 1) * plane]
+                        .iter()
+                        .any(|&v| v > 0.0)
+                })
                 .collect();
-            assert_eq!(active_f, expected_active_f, "frac active mismatch for {rule:?}");
+            assert_eq!(
+                active_f, expected_active_f,
+                "frac active mismatch for {rule:?}"
+            );
             assert_eq!(packed_f.len(), active_f.len() * plane);
             for (k, &r) in active_f.iter().enumerate() {
                 assert_eq!(
@@ -711,14 +804,22 @@ fn test_rectilinear_3d_bool_and_frac_active_drop_parity() {
         ..Default::default()
     };
     let mut dirty_b = vec![255u8; big_plane];
-    single.mask_rectilinear_3d_bool_into(&big_lon, &big_lat, opts, &mut dirty_b).unwrap();
-    let (act_s_b, pack_s_b) = single.mask_rectilinear_3d_bool_active(&big_lon, &big_lat, opts).unwrap();
+    single
+        .mask_rectilinear_3d_bool_into(&big_lon, &big_lat, opts, &mut dirty_b)
+        .unwrap();
+    let (act_s_b, pack_s_b) = single
+        .mask_rectilinear_3d_bool_active(&big_lon, &big_lat, opts)
+        .unwrap();
     assert_eq!(act_s_b, vec![0]);
     assert_eq!(dirty_b, pack_s_b);
 
     let mut dirty_f = vec![99.0f32; big_plane];
-    single.mask_rectilinear_3d_frac_into(&big_lon, &big_lat, opts, &mut dirty_f).unwrap();
-    let (act_s_f, pack_s_f) = single.mask_rectilinear_3d_frac_active(&big_lon, &big_lat, opts).unwrap();
+    single
+        .mask_rectilinear_3d_frac_into(&big_lon, &big_lat, opts, &mut dirty_f)
+        .unwrap();
+    let (act_s_f, pack_s_f) = single
+        .mask_rectilinear_3d_frac_active(&big_lon, &big_lat, opts)
+        .unwrap();
     assert_eq!(act_s_f, vec![0]);
     assert_eq!(dirty_f, pack_s_f);
 }
@@ -736,11 +837,19 @@ fn test_curvilinear_8x8_arbitrary_polygon_fast_fill_and_3d_overlaps() {
     let oct_y = [0.0, 0.0, 10.0, 30.0, 40.0, 40.0, 30.0, 10.0];
     let hole_x = [15.0, 25.0, 25.0, 15.0];
     let hole_y = [15.0, 15.0, 25.0, 25.0];
-    b.push_region(0, "OctHole", "OH", None, &[(&oct_x, &oct_y, vec![(&hole_x, &hole_y)])]).unwrap();
+    b.push_region(
+        0,
+        "OctHole",
+        "OH",
+        None,
+        &[(&oct_x, &oct_y, vec![(&hole_x, &hole_y)])],
+    )
+    .unwrap();
     // Region 1: Smaller rotated diamond overlapping inside [5..20] x [5..20]
     let dia_x = [12.5, 20.0, 12.5, 5.0];
     let dia_y = [5.0, 12.5, 20.0, 12.5];
-    b.push_region(1, "Diamond", "DM", None, &[(&dia_x, &dia_y, vec![])]).unwrap();
+    b.push_region(1, "Diamond", "DM", None, &[(&dia_x, &dia_y, vec![])])
+        .unwrap();
     let regions = PreparedRegions::new(b.build()).unwrap();
 
     // 72x72 curvilinear grid (>= 4096 cells -> exercises parallel path as well)
@@ -763,12 +872,21 @@ fn test_curvilinear_8x8_arbitrary_polygon_fast_fill_and_3d_overlaps() {
                 parallel,
                 ..Default::default()
             };
-            let curvi_i32 = regions.mask_curvilinear_i32(&lon2d, &lat2d, (n_lat, n_lon), opts).unwrap();
+            let curvi_i32 = regions
+                .mask_curvilinear_i32(&lon2d, &lat2d, (n_lat, n_lon), opts)
+                .unwrap();
             let unstr_i32 = regions.mask_unstructured_i32(&lon2d, &lat2d, opts).unwrap();
-            assert_eq!(curvi_i32, unstr_i32, "2D curvi vs unstr mismatch (use_ov={use_ov})");
+            assert_eq!(
+                curvi_i32, unstr_i32,
+                "2D curvi vs unstr mismatch (use_ov={use_ov})"
+            );
 
-            let curvi_3d = regions.mask_curvilinear_3d_bool(&lon2d, &lat2d, (n_lat, n_lon), opts).unwrap();
-            let unstr_3d = regions.mask_unstructured_3d_bool(&lon2d, &lat2d, opts).unwrap();
+            let curvi_3d = regions
+                .mask_curvilinear_3d_bool(&lon2d, &lat2d, (n_lat, n_lon), opts)
+                .unwrap();
+            let unstr_3d = regions
+                .mask_unstructured_3d_bool(&lon2d, &lat2d, opts)
+                .unwrap();
             assert_eq!(curvi_3d, unstr_3d, "3D curvi vs unstr mismatch");
 
             // Check overlap preservation at points inside both OctHole and Diamond (e.g. around (10, 12))
@@ -790,7 +908,14 @@ fn test_curvilinear_8x8_arbitrary_polygon_fast_fill_and_3d_overlaps() {
     let opts = MaskOptions::default();
     let weights: Vec<f64> = (0..total).map(|i| 1.0 + ((i % 7) as f64) * 0.1).collect();
     let plan_c = regions
-        .build_curvilinear_reduction_plan(&lon2d, &lat2d, (n_lat, n_lon), Some(&weights), true, opts)
+        .build_curvilinear_reduction_plan(
+            &lon2d,
+            &lat2d,
+            (n_lat, n_lon),
+            Some(&weights),
+            true,
+            opts,
+        )
         .unwrap();
     let plan_u = regions
         .build_unstructured_reduction_plan(&lon2d, &lat2d, Some(&weights), true, opts)
@@ -798,10 +923,20 @@ fn test_curvilinear_8x8_arbitrary_polygon_fast_fill_and_3d_overlaps() {
     assert_eq!(plan_c, plan_u);
 
     let data_f32: Vec<f32> = (0..2 * total)
-        .map(|i| if i % 19 == 0 { f32::NAN } else { (i % 41) as f32 * 0.25 })
+        .map(|i| {
+            if i % 19 == 0 {
+                f32::NAN
+            } else {
+                (i % 41) as f32 * 0.25
+            }
+        })
         .collect();
     let data_f64: Vec<f64> = data_f32.iter().map(|&v| v as f64).collect();
-    for kind in [ReductionKind::Mean, ReductionKind::Sum, ReductionKind::Count] {
+    for kind in [
+        ReductionKind::Mean,
+        ReductionKind::Sum,
+        ReductionKind::Count,
+    ] {
         let rc = plan_c.reduce_f32(&data_f32, 2, kind, true).unwrap();
         let ru = plan_u.reduce_f64(&data_f64, 2, kind, false).unwrap();
         for (a, b) in rc.iter().zip(ru.iter()) {
@@ -821,7 +956,11 @@ fn test_shared_boundaries_collinear_vertices_and_overlap_tie_breaking() {
         "BL",
         "BL",
         None,
-        &[(&[0.0, 10.0, 10.0, 10.0, 5.0, 0.0], &[0.0, 0.0, 5.0, 10.0, 10.0, 10.0], vec![])],
+        &[(
+            &[0.0, 10.0, 10.0, 10.0, 5.0, 0.0],
+            &[0.0, 0.0, 5.0, 10.0, 10.0, 10.0],
+            vec![],
+        )],
     )
     .unwrap();
     // Region 1 (BR-lower): triangle (10, 0) -> (20, 0) -> (20, 10) -> (10, 0)? Wait:
@@ -850,7 +989,11 @@ fn test_shared_boundaries_collinear_vertices_and_overlap_tie_breaking() {
         "Top",
         "TP",
         None,
-        &[(&[0.0, 5.0, 10.0, 20.0, 20.0, 0.0], &[10.0, 10.0, 10.0, 10.0, 20.0, 20.0], vec![])],
+        &[(
+            &[0.0, 5.0, 10.0, 20.0, 20.0, 0.0],
+            &[10.0, 10.0, 10.0, 10.0, 20.0, 20.0],
+            vec![],
+        )],
     )
     .unwrap();
     let part_reg = PreparedRegions::new(b.build()).unwrap();
@@ -874,8 +1017,12 @@ fn test_shared_boundaries_collinear_vertices_and_overlap_tie_breaking() {
             g_lat.push(y);
         }
     }
-    let u2d = part_reg.mask_unstructured_i32(&g_lon, &g_lat, opts).unwrap();
-    let c2d = part_reg.mask_curvilinear_i32(&g_lon, &g_lat, (lat.len(), lon.len()), opts).unwrap();
+    let u2d = part_reg
+        .mask_unstructured_i32(&g_lon, &g_lat, opts)
+        .unwrap();
+    let c2d = part_reg
+        .mask_curvilinear_i32(&g_lon, &g_lat, (lat.len(), lon.len()), opts)
+        .unwrap();
     assert_eq!(m2d, u2d);
     assert_eq!(m2d, c2d);
 
@@ -902,8 +1049,26 @@ fn test_shared_boundaries_collinear_vertices_and_overlap_tie_breaking() {
 
     // 2) Explicit 4-vertex 360° polar cap boxes without intermediate vertices
     let mut pb = RegionArenaBuilder::new();
-    pb.push_region(0, "SouthBox", "SB", None, &[(&[-180.0, 180.0, 180.0, -180.0], &[-90.0, -90.0, -70.0, -70.0], vec![])]).unwrap();
-    pb.push_region(1, "NorthBox", "NB", None, &[(&[0.0, 360.0, 360.0, 0.0], &[70.0, 70.0, 90.0, 90.0], vec![])]).unwrap();
+    pb.push_region(
+        0,
+        "SouthBox",
+        "SB",
+        None,
+        &[(
+            &[-180.0, 180.0, 180.0, -180.0],
+            &[-90.0, -90.0, -70.0, -70.0],
+            vec![],
+        )],
+    )
+    .unwrap();
+    pb.push_region(
+        1,
+        "NorthBox",
+        "NB",
+        None,
+        &[(&[0.0, 360.0, 360.0, 0.0], &[70.0, 70.0, 90.0, 90.0], vec![])],
+    )
+    .unwrap();
     let polar_reg = PreparedRegions::new(pb.build()).unwrap();
     let p_lon_180 = [-180.0, -45.0, 0.0, 90.0, 180.0];
     let p_lon_360 = [0.0, 90.0, 180.0, 270.0, 360.0];
@@ -922,7 +1087,18 @@ fn test_shared_boundaries_collinear_vertices_and_overlap_tie_breaking() {
 
     // 3) Non-polar antimeridian ring with explicit +180 -> -180 seam vertices
     let mut ab = RegionArenaBuilder::new();
-    ab.push_region(0, "Seam", "SM", None, &[(&[175.0, 180.0, -180.0, -175.0, -175.0, 175.0], &[-10.0, -10.0, -10.0, -10.0, 10.0, 10.0], vec![])]).unwrap();
+    ab.push_region(
+        0,
+        "Seam",
+        "SM",
+        None,
+        &[(
+            &[175.0, 180.0, -180.0, -175.0, -175.0, 175.0],
+            &[-10.0, -10.0, -10.0, -10.0, 10.0, 10.0],
+            vec![],
+        )],
+    )
+    .unwrap();
     let seam_reg = PreparedRegions::new(ab.build()).unwrap();
     let s_lon = [-180.0, -176.0, 0.0, 176.0, 180.0];
     let s_lat = [0.0];
@@ -960,4 +1136,1010 @@ fn test_shared_boundaries_collinear_vertices_and_overlap_tie_breaking() {
     // (10, 10) is in both Outer and Inner: true -> Inner (1, smaller bbox), false -> Outer (0, first index)
     assert_eq!(m_res_true, vec![0, 0, 0, 1]);
     assert_eq!(m_res_false, vec![0, 0, 0, 0]);
+}
+
+#[test]
+fn test_extended_reductions_std_var_min_max_quantile_and_edge_cases() {
+    // 3 regions:
+    // 0: 4 cells [10, 20, 30, 40] (with NaN testing across slices)
+    // 1: 2 cells [10, 20] with non-uniform weights
+    // 2: empty region (disjoint from grid)
+    let regions = build_box_regions(&[
+        (0, "R0", BBox::new(0.0, 0.0, 40.0, 10.0)),
+        (1, "R1", BBox::new(40.0, 0.0, 60.0, 10.0)),
+        (2, "Empty", BBox::new(120.0, 0.0, 130.0, 10.0)),
+    ]);
+    let lon = [5.0, 15.0, 25.0, 35.0, 45.0, 55.0];
+    let lat = [5.0];
+    let n_cells = lon.len();
+
+    // Unweighted plan
+    let plan = regions
+        .build_rectilinear_reduction_plan(&lon, &lat, None, false, false, MaskOptions::default())
+        .unwrap();
+
+    // 4 leading slices -> exercises parallel leading_len >= 4 path as well
+    let data: Vec<f64> = vec![
+        // t=0: R0=[10, 20, 30, 40], R1=[100, 200]
+        10.0,
+        20.0,
+        30.0,
+        40.0,
+        100.0,
+        200.0,
+        // t=1: R0=[1e9+1, 1e9+2, 1e9+3, NaN], R1=[7.0, NaN] (single finite cell)
+        1e9 + 1.0,
+        1e9 + 2.0,
+        1e9 + 3.0,
+        f64::NAN,
+        7.0,
+        f64::NAN,
+        // t=2: all NaN in R0 and R1
+        f64::NAN,
+        f64::NAN,
+        f64::NAN,
+        f64::NAN,
+        f64::NAN,
+        f64::NAN,
+        // t=3: identical values [5, 5, 5, 5], R1=[-3, -1]
+        5.0,
+        5.0,
+        5.0,
+        5.0,
+        -3.0,
+        -1.0,
+    ];
+
+    for parallel in [false, true] {
+        let mut var0 = vec![0.0; 4 * 3];
+        plan.reduce_ext_f64_into(
+            &data,
+            4,
+            ReductionKind::Var { ddof: 0 },
+            &mut var0,
+            parallel,
+        )
+        .unwrap();
+        let var1 = plan
+            .reduce_f64(&data, 4, ReductionKind::Var { ddof: 1 }, parallel)
+            .unwrap();
+        let std1 = plan
+            .reduce_f64(&data, 4, ReductionKind::Std { ddof: 1 }, parallel)
+            .unwrap();
+        let mins = plan
+            .reduce_f64(&data, 4, ReductionKind::Min, parallel)
+            .unwrap();
+        let maxs = plan
+            .reduce_f64(&data, 4, ReductionKind::Max, parallel)
+            .unwrap();
+        let q50 = plan
+            .reduce_f64(&data, 4, ReductionKind::Quantile { q: 0.5 }, parallel)
+            .unwrap();
+        let q25 = plan
+            .reduce_f64(&data, 4, ReductionKind::Quantile { q: 0.25 }, parallel)
+            .unwrap();
+
+        // t=0, R0 = [10,20,30,40]: mean=25, var0=125, var1=500/3, std1=sqrt(500/3)
+        assert!((var0[0] - 125.0).abs() < 1e-12);
+        assert!((var1[0] - 500.0 / 3.0).abs() < 1e-12);
+        assert!((std1[0] - (500.0_f64 / 3.0).sqrt()).abs() < 1e-12);
+        assert_eq!(mins[0], 10.0);
+        assert_eq!(maxs[0], 40.0);
+        assert!((q50[0] - 25.0).abs() < 1e-12);
+        assert!((q25[0] - 17.5).abs() < 1e-12);
+
+        // t=1, R0 = [1e9+1, 1e9+2, 1e9+3]: numerical stability -> var0 = 2/3, var1 = 1.0
+        assert!((var0[3] - 2.0 / 3.0).abs() < 1e-12);
+        assert!((var1[3] - 1.0).abs() < 1e-12);
+        assert!((std1[3] - 1.0).abs() < 1e-12);
+
+        // t=1, R1 = [7.0]: single cell -> var0=0.0, var1=NaN, std1=NaN, min=max=q50=7.0
+        assert_eq!(var0[4], 0.0);
+        assert!(var1[4].is_nan());
+        assert!(std1[4].is_nan());
+        assert_eq!(mins[4], 7.0);
+        assert_eq!(maxs[4], 7.0);
+        assert_eq!(q50[4], 7.0);
+
+        // t=2: all NaN -> NaN for Var/Std/Min/Max/Quantile
+        assert!(var0[6].is_nan());
+        assert!(var1[6].is_nan());
+        assert!(std1[6].is_nan());
+        assert!(mins[6].is_nan());
+        assert!(maxs[6].is_nan());
+        assert!(q50[6].is_nan());
+
+        // Empty region (idx=2): NaN for Var/Std/Min/Max/Quantile, 0.0 for Sum/Count
+        assert!(var0[2].is_nan());
+        assert!(std1[2].is_nan());
+        assert!(mins[2].is_nan());
+        assert!(maxs[2].is_nan());
+        assert!(q50[2].is_nan());
+
+        // t=3: R0 constant [5,5,5,5] -> var0=0, var1=0, std1=0
+        assert_eq!(var0[9], 0.0);
+        assert_eq!(var1[9], 0.0);
+        assert_eq!(std1[9], 0.0);
+        // R1=[-3, -1]
+        assert_eq!(mins[10], -3.0);
+        assert_eq!(maxs[10], -1.0);
+        assert_eq!(q50[10], -2.0);
+    }
+
+    // f32 input via reduce_ext_f32_into
+    let data_f32: Vec<f32> = data.iter().map(|&v| v as f32).collect();
+    let mut out_f32 = vec![0.0_f64; 4 * 3];
+    plan.reduce_ext_f32_into(
+        &data_f32,
+        4,
+        ReductionKind::Quantile { q: 0.9 },
+        &mut out_f32,
+        true,
+    )
+    .unwrap();
+    // [10,20,30,40] at q=0.9: pos = 2.7 -> 30 + 0.7*10 = 37.0 (in f32 precision)
+    assert!((out_f32[0] - 37.0).abs() < 1e-5);
+
+    // Weighted variance & quantile
+    let w = [1.0, 2.0, 3.0, 4.0, 1.0, 9.0];
+    let w_plan = regions
+        .build_rectilinear_reduction_plan(
+            &lon,
+            &lat,
+            Some(&w),
+            false,
+            false,
+            MaskOptions::default(),
+        )
+        .unwrap();
+    let w_slice = &data[..n_cells];
+    let w_var0 = w_plan
+        .reduce_f64(w_slice, 1, ReductionKind::Var { ddof: 0 }, false)
+        .unwrap();
+    let w_var1 = w_plan
+        .reduce_f64(w_slice, 1, ReductionKind::Var { ddof: 1 }, false)
+        .unwrap();
+    // R0: x=[10,20,30,40], w=[1,2,3,4], W1=10, W2=30, mu=30, M2=1*400 + 2*100 + 3*0 + 4*100 = 1000
+    let exp_w_var0 = 100.0;
+    let exp_w_var1 = (10.0 / (100.0 - 30.0)) * 1000.0;
+    assert!((w_var0[0] - exp_w_var0).abs() < 1e-12);
+    assert!((w_var1[0] - exp_w_var1).abs() < 1e-12);
+
+    // Weighted quantile for R1: x=[100, 200], w=[1, 9], cdf=[0.5, 5.5] / 10 -> q=0.5 -> 190.0
+    let w_q50 = w_plan
+        .reduce_f64(w_slice, 1, ReductionKind::Quantile { q: 0.5 }, false)
+        .unwrap();
+    assert!((w_q50[1] - 190.0).abs() < 1e-12);
+
+    // Degenerate weights where sum(w)^2 <= sum(w^2) -> NaN for ddof >= 1
+    let mut bad_samples = vec![(10.0, 1.0), (20.0, 1e-20)];
+    assert!(
+        reduce_cell_samples(&mut bad_samples, ReductionKind::Var { ddof: 1 })
+            .unwrap()
+            .is_nan()
+    );
+    assert!(
+        reduce_cell_samples(&mut bad_samples, ReductionKind::Std { ddof: 1 })
+            .unwrap()
+            .is_nan()
+    );
+    // But ddof=0 is still valid (0.0)
+    assert!(
+        reduce_cell_samples(&mut bad_samples, ReductionKind::Var { ddof: 0 })
+            .unwrap()
+            .is_finite()
+    );
+
+    // Invalid quantile q must error
+    assert!(plan
+        .reduce_f64(w_slice, 1, ReductionKind::Quantile { q: -0.01 }, false)
+        .is_err());
+    assert!(plan
+        .reduce_f64(w_slice, 1, ReductionKind::Quantile { q: 1.01 }, false)
+        .is_err());
+    assert!(plan
+        .reduce_f64(w_slice, 1, ReductionKind::Quantile { q: f64::NAN }, false)
+        .is_err());
+
+    // Large single-timestep region (nnz >= 16_384) parallel vs sequential for Var/Std/Min/Max/Quantile
+    let big_reg = build_box_regions(&[(0, "Big", BBox::new(-100.0, -50.0, 100.0, 50.0))]);
+    let big_lon: Vec<f64> = (0..360).map(|c| -179.5 + (c as f64)).collect();
+    let big_lat: Vec<f64> = (0..180).map(|r| -89.5 + (r as f64)).collect();
+    let big_plan = big_reg
+        .build_rectilinear_reduction_plan(
+            &big_lon,
+            &big_lat,
+            None,
+            false,
+            true,
+            MaskOptions::default(),
+        )
+        .unwrap();
+    assert!(big_plan.nnz() >= 16_384);
+    let big_data: Vec<f64> = (0..big_lon.len() * big_lat.len())
+        .map(|i| {
+            if i % 23 == 0 {
+                f64::NAN
+            } else {
+                ((i % 101) as f64) * 0.3 - 10.0
+            }
+        })
+        .collect();
+    for kind in [
+        ReductionKind::Var { ddof: 0 },
+        ReductionKind::Var { ddof: 1 },
+        ReductionKind::Std { ddof: 1 },
+        ReductionKind::Min,
+        ReductionKind::Max,
+        ReductionKind::Quantile { q: 0.75 },
+    ] {
+        let p_out = big_plan.reduce_f64(&big_data, 1, kind, true).unwrap();
+        let s_out = big_plan.reduce_f64(&big_data, 1, kind, false).unwrap();
+        assert!((p_out[0] - s_out[0]).abs() < 1e-12, "mismatch for {kind:?}");
+    }
+}
+
+#[test]
+fn test_native_f64_rectilinear_frac_conservation_and_active_into() {
+    let mut builder = RegionArenaBuilder::new();
+    let ext_x = [2.0, 38.0, 19.0];
+    let ext_y = [3.0, 5.0, 57.0];
+    let hole_x = [14.0, 24.0, 22.0, 15.0];
+    let hole_y = [12.0, 14.0, 25.0, 23.0];
+    builder
+        .push_region(
+            0,
+            "TriHole",
+            "TH",
+            None,
+            &[(&ext_x, &ext_y, vec![(&hole_x, &hole_y)])],
+        )
+        .unwrap();
+    builder
+        .push_region(
+            1,
+            "Disjoint",
+            "DJ",
+            None,
+            &[(
+                &[100.0, 110.0, 110.0, 100.0],
+                &[0.0, 0.0, 10.0, 10.0],
+                vec![],
+            )],
+        )
+        .unwrap();
+    let regions = PreparedRegions::new(builder.build()).unwrap();
+
+    let lon: Vec<f64> = (0..24).map(|i| -9.0 + (i as f64) * 2.5).collect();
+    let lat: Vec<f64> = (0..32).map(|i| -9.0 + (i as f64) * 2.5).collect();
+    let lon_edges = infer_cell_edges(&lon, None).unwrap();
+    let lat_edges = infer_cell_edges(&lat, Some((-90.0, 90.0))).unwrap();
+    let plane = lon.len() * lat.len();
+
+    for mode in [AreaMode::Planar, AreaMode::Spherical] {
+        let opts = MaskOptions {
+            area_mode: mode,
+            parallel: true,
+            ..Default::default()
+        };
+        let dense = regions
+            .mask_rectilinear_3d_frac_f64(&lon, &lat, opts)
+            .unwrap();
+        let mut into_buf = vec![99.0_f64; regions.len() * plane];
+        regions
+            .mask_rectilinear_3d_frac_f64_into(&lon, &lat, opts, &mut into_buf)
+            .unwrap();
+        assert_eq!(dense, into_buf);
+
+        let (active_idx, packed) = regions
+            .mask_rectilinear_3d_frac_f64_active(&lon, &lat, opts)
+            .unwrap();
+        assert_eq!(active_idx, vec![0]);
+        assert_eq!(packed, dense[..plane]);
+
+        let deg2rad = PI / 180.0;
+        let mut total_area = 0.0_f64;
+        for (r, &(cy0, cy1)) in lat_edges.iter().enumerate() {
+            for (c, &(cx0, cx1)) in lon_edges.iter().enumerate() {
+                let f = packed[r * lon.len() + c];
+                assert!((0.0..=1.0).contains(&f));
+                let c_area = match mode {
+                    AreaMode::Planar => (cx1 - cx0) * (cy1 - cy0),
+                    AreaMode::Spherical => {
+                        (cx1 - cx0) * deg2rad * ((cy1 * deg2rad).sin() - (cy0 * deg2rad).sin())
+                    }
+                };
+                total_area += f * c_area;
+            }
+        }
+        let expected = match mode {
+            AreaMode::Planar => {
+                ring_signed_area(&ext_x, &ext_y).abs() - ring_signed_area(&hole_x, &hole_y).abs()
+            }
+            AreaMode::Spherical => {
+                ring_spherical_signed_area(&ext_x, &ext_y).abs()
+                    - ring_spherical_signed_area(&hole_x, &hole_y).abs()
+            }
+        };
+        assert!(
+            (total_area - expected).abs() < 1e-14 * expected.max(1.0),
+            "native f64 conservation mismatch for {mode:?}: got {total_area}, expected {expected}"
+        );
+    }
+}
+
+#[test]
+fn test_curvilinear_bounds_inference_and_quad_fractional_conservation() {
+    // 1) infer_curvilinear_bounds on rectilinear grid must match infer_cell_edges
+    let lon_1d = [10.0, 20.0, 30.0];
+    let lat_1d = [0.0, 15.0];
+    let mut lon_rect = Vec::new();
+    let mut lat_rect = Vec::new();
+    for &y in &lat_1d {
+        for &x in &lon_1d {
+            lon_rect.push(x);
+            lat_rect.push(y);
+        }
+    }
+    let (lb, yb) = infer_curvilinear_bounds(&lon_rect, &lat_rect, (2, 3)).unwrap();
+    assert_eq!(lb.len(), 3 * 4);
+    assert_eq!(yb.len(), 3 * 4);
+    let le = infer_cell_edges(&lon_1d, None).unwrap();
+    let ye = infer_cell_edges(&lat_1d, Some((-90.0, 90.0))).unwrap();
+    for r in 0..=2 {
+        let expected_y = if r < 2 { ye[r].0 } else { ye[1].1 };
+        for c in 0..=3 {
+            let expected_x = if c < 3 { le[c].0 } else { le[2].1 };
+            assert!((lb[r * 4 + c] - expected_x).abs() < 1e-12);
+            assert!((yb[r * 4 + c] - expected_y).abs() < 1e-12);
+        }
+    }
+
+    // 2) infer_curvilinear_bounds across antimeridian (178, 179.5, -179, -177.5)
+    let am_lon = [178.0, 179.5, -179.0, -177.5, 178.0, 179.5, -179.0, -177.5];
+    let am_lat = [10.0, 10.0, 10.0, 10.0, 12.0, 12.0, 12.0, 12.0];
+    let (am_lb, _) = infer_curvilinear_bounds(&am_lon, &am_lat, (2, 4)).unwrap();
+    // Boundary between col 1 (179.5) and col 2 (-179.0) must be 180.25 (or -179.75), NEVER ~0.25!
+    let seam_x = am_lb[2];
+    assert!(
+        seam_x > 179.0 || seam_x < -179.0,
+        "unexpected seam corner {seam_x}"
+    );
+
+    // 3) 2D warped curvilinear grid (16x16) with rotated triangle + hole -> exact conservation < 1e-14
+    let mut builder = RegionArenaBuilder::new();
+    let ext_x = [6.0, 26.0, 15.0];
+    let ext_y = [6.0, 8.0, 27.0];
+    let hole_x = [13.0, 19.0, 17.0];
+    let hole_y = [12.0, 13.0, 19.0];
+    builder
+        .push_region(
+            0,
+            "Poly",
+            "PL",
+            None,
+            &[(&ext_x, &ext_y, vec![(&hole_x, &hole_y)])],
+        )
+        .unwrap();
+    builder
+        .push_region(
+            1,
+            "Far",
+            "FR",
+            None,
+            &[(&[80.0, 90.0, 90.0, 80.0], &[0.0, 0.0, 10.0, 10.0], vec![])],
+        )
+        .unwrap();
+    let regions = PreparedRegions::new(builder.build()).unwrap();
+
+    let n_lat = 16usize;
+    let n_lon = 16usize;
+    let b_cols = n_lon + 1;
+    let mut lon_b = Vec::with_capacity((n_lat + 1) * b_cols);
+    let mut lat_b = Vec::with_capacity((n_lat + 1) * b_cols);
+    for r in 0..=n_lat {
+        for c in 0..=n_lon {
+            let u = c as f64;
+            let v = r as f64;
+            // Smooth nonlinear warped curvilinear grid covering [0..36] x [0..36]
+            let x = 2.0 * u + 0.15 * v + 0.3 * (0.2 * v).sin();
+            let y = 2.0 * v - 0.12 * u + 0.25 * (0.2 * u).cos();
+            lon_b.push(x);
+            lat_b.push(y);
+        }
+    }
+
+    let deg2rad = PI / 180.0;
+    for mode in [AreaMode::Planar, AreaMode::Spherical] {
+        let opts = MaskOptions {
+            area_mode: mode,
+            parallel: true,
+            ..Default::default()
+        };
+        let frac64 = regions
+            .mask_curvilinear_3d_frac_f64(&lon_b, &lat_b, (n_lat, n_lon), opts)
+            .unwrap();
+        let (act, packed) = regions
+            .mask_curvilinear_3d_frac_f64_active(&lon_b, &lat_b, (n_lat, n_lon), opts)
+            .unwrap();
+        assert_eq!(act, vec![0]);
+        assert_eq!(packed, frac64[..n_lat * n_lon]);
+
+        let frac32 = regions
+            .mask_curvilinear_3d_frac(&lon_b, &lat_b, (n_lat, n_lon), opts)
+            .unwrap();
+        for (a, b) in frac64.iter().zip(frac32.iter()) {
+            assert!((*a as f32 - *b).abs() <= 1e-6);
+        }
+
+        // Compute exact area of each quad via 2 triangles and sum frac * quad_area
+        let mut sum_area = 0.0_f64;
+        let mut cell_areas = Vec::with_capacity(n_lat * n_lon);
+        for r in 0..n_lat {
+            for c in 0..n_lon {
+                let p0 = (lon_b[r * b_cols + c], lat_b[r * b_cols + c]);
+                let p1 = (lon_b[r * b_cols + c + 1], lat_b[r * b_cols + c + 1]);
+                let p2 = (
+                    lon_b[(r + 1) * b_cols + c + 1],
+                    lat_b[(r + 1) * b_cols + c + 1],
+                );
+                let p3 = (lon_b[(r + 1) * b_cols + c], lat_b[(r + 1) * b_cols + c]);
+                let q_area = match mode {
+                    AreaMode::Planar => {
+                        ring_signed_area(&[p0.0, p1.0, p2.0, p3.0], &[p0.1, p1.1, p2.1, p3.1]).abs()
+                    }
+                    AreaMode::Spherical => ring_spherical_signed_area(
+                        &[p0.0, p1.0, p2.0, p3.0],
+                        &[p0.1, p1.1, p2.1, p3.1],
+                    )
+                    .abs(),
+                };
+                cell_areas.push(q_area);
+                let f = packed[r * n_lon + c];
+                assert!((0.0..=1.0).contains(&f));
+                sum_area += f * q_area;
+            }
+        }
+        let expected = match mode {
+            AreaMode::Planar => {
+                ring_signed_area(&ext_x, &ext_y).abs() - ring_signed_area(&hole_x, &hole_y).abs()
+            }
+            AreaMode::Spherical => {
+                ring_spherical_signed_area(&ext_x, &ext_y).abs()
+                    - ring_spherical_signed_area(&hole_x, &hole_y).abs()
+            }
+        };
+        assert!(
+            (sum_area - expected).abs() < 1e-14 * expected.max(1.0),
+            "curvilinear quad conservation mismatch for {mode:?}: got {sum_area}, expected {expected}"
+        );
+
+        // Verify build_curvilinear_frac_reduction_plan with use_cell_area=true
+        let plan_area = regions
+            .build_curvilinear_frac_reduction_plan(
+                &lon_b,
+                &lat_b,
+                (n_lat, n_lon),
+                None,
+                false,
+                true,
+                opts,
+            )
+            .unwrap();
+        let data: Vec<f64> = (0..n_lat * n_lon).map(|i| (i as f64) * 0.5 + 1.0).collect();
+        let res = plan_area
+            .reduce_f64(&data, 1, ReductionKind::Mean, false)
+            .unwrap();
+        let mut ref_num = 0.0_f64;
+        let mut ref_den = 0.0_f64;
+        for i in 0..n_lat * n_lon {
+            let w = packed[i] * cell_areas[i];
+            ref_num += data[i] * w;
+            ref_den += w;
+        }
+        assert!((res[0] - ref_num / ref_den).abs() < 1e-12);
+        assert!(res[1].is_nan());
+    }
+
+    // 4) Non-convex (arrowhead) quad via mask_quads_3d_frac_f64_into covering [0, 20] x [0, 20]
+    let full_box = build_box_regions(&[(0, "Box", BBox::new(0.0, 0.0, 20.0, 20.0))]);
+    // Arrowhead concave at v2=(10, 10): (0,0)->(20,0)->(10,10)->(0,20)
+    let quads = [0.0, 0.0, 20.0, 0.0, 10.0, 10.0, 0.0, 20.0];
+    let mut q_out = [0.0_f64; 1];
+    full_box
+        .mask_quads_3d_frac_f64_into(&quads, 1, MaskOptions::default(), &mut q_out)
+        .unwrap();
+    assert!((q_out[0] - 1.0).abs() < 1e-14);
+    // Half-covered by [0, 10] x [0, 20] (note symmetric across x=y -> wait: x in [0, 10] covers left half!)
+    let left_box = build_box_regions(&[(0, "Left", BBox::new(0.0, 0.0, 10.0, 20.0))]);
+    left_box
+        .mask_quads_3d_frac_f64_into(&quads, 1, MaskOptions::default(), &mut q_out)
+        .unwrap();
+    // Area of left half (0,0)-(10,0)-(10,10)-(0,20) = 0.5*10*(20+10)=150; total quad area = 200 -> 0.75!
+    assert!((q_out[0] - 0.75).abs() < 1e-14);
+    let _ = deg2rad;
+}
+
+#[test]
+fn test_healpix_gorski_roundtrips_and_geometry() {
+    for &nside in &[1u64, 2, 4, 8, 16] {
+        let total = npix(nside).unwrap();
+        assert_eq!(total, 12 * nside * nside);
+        let max_r = max_pixel_radius_deg(nside).unwrap();
+        assert!(max_r > 0.0 && max_r < 90.0);
+
+        for ipix in 0..total {
+            let r = nest2ring(nside, ipix).unwrap();
+            let rt = ring2nest(nside, r).unwrap();
+            assert_eq!(
+                rt, ipix,
+                "nest->ring->nest failed at nside={nside}, ipix={ipix}"
+            );
+
+            let (lon_n, lat_n) = pix2ang_nest(nside, ipix).unwrap();
+            let (lon_r, lat_r) = pix2ang_ring(nside, r).unwrap();
+            assert!(
+                lon_n == lon_r && lat_n == lat_r,
+                "pix2ang mismatch at nside={nside}, ipix={ipix}: ({lon_n},{lat_n}) vs ({lon_r},{lat_r})"
+            );
+            assert!((-180.0..180.0).contains(&lon_n));
+            assert!((-90.0..=90.0).contains(&lat_n));
+
+            let corners_n = pixel_corners_nest(nside, ipix).unwrap();
+            let corners_r = pixel_corners_ring(nside, r).unwrap();
+            assert_eq!(corners_n, corners_r);
+        }
+    }
+
+    // High zoom = 29 (MAX_NSIDE = 2^29) roundtrip without u64/f64 precision loss
+    let total_29 = npix(MAX_NSIDE).unwrap();
+    let samples = [
+        0u64,
+        1,
+        MAX_NSIDE * MAX_NSIDE - 1,
+        total_29 / 2,
+        total_29 - 1,
+        1_234_567_890_123_456,
+    ];
+    for &p in &samples {
+        let r = nest2ring(MAX_NSIDE, p).unwrap();
+        assert_eq!(ring2nest(MAX_NSIDE, r).unwrap(), p);
+        let (ln, lt) = pix2ang_nest(MAX_NSIDE, p).unwrap();
+        let (lr, ltr) = pix2ang_ring(MAX_NSIDE, r).unwrap();
+        assert_eq!((ln, lt), (lr, ltr));
+    }
+    let rad_29 = max_pixel_radius_deg(MAX_NSIDE).unwrap();
+    assert!(rad_29 > 0.0 && rad_29 < 1e-6);
+
+    // Invalid nside / out-of-range pixel ID checks
+    assert!(npix(0).is_err());
+    assert!(pix2ang_nest(3, 0).is_err());
+    assert!(pix2ang_nest(4, 12 * 16).is_err());
+    assert!(pix2ang_ring(4, 12 * 16).is_err());
+}
+
+#[test]
+fn test_healpix_mask_and_reduction_plan_zero_diffs_vs_unstructured() {
+    let mut b = RegionArenaBuilder::new();
+    // 0: Octagon with hole
+    let oct_x = [10.0, 30.0, 40.0, 40.0, 30.0, 10.0, 0.0, 0.0];
+    let oct_y = [0.0, 0.0, 10.0, 30.0, 40.0, 40.0, 30.0, 10.0];
+    let hole_x = [15.0, 25.0, 25.0, 15.0];
+    let hole_y = [15.0, 15.0, 25.0, 25.0];
+    b.push_region(
+        0,
+        "OctHole",
+        "OH",
+        None,
+        &[(&oct_x, &oct_y, vec![(&hole_x, &hole_y)])],
+    )
+    .unwrap();
+    // 1: Overlapping smaller diamond
+    b.push_region(
+        1,
+        "Diamond",
+        "DM",
+        None,
+        &[(&[12.5, 20.0, 12.5, 5.0], &[5.0, 12.5, 20.0, 12.5], vec![])],
+    )
+    .unwrap();
+    // 2: Antimeridian polygon
+    b.push_region(
+        2,
+        "Fiji",
+        "FJ",
+        None,
+        &[(
+            &[170.0, -170.0, -170.0, 170.0],
+            &[-25.0, -25.0, -5.0, -5.0],
+            vec![],
+        )],
+    )
+    .unwrap();
+    // 3: South polar cap
+    b.push_region(
+        3,
+        "Antarctica",
+        "AQ",
+        None,
+        &[(
+            &[-180.0, -90.0, 0.0, 90.0, 170.0],
+            &[-70.0, -70.0, -70.0, -70.0, -70.0],
+            vec![],
+        )],
+    )
+    .unwrap();
+    // 4: Disjoint tiny island
+    b.push_region(
+        4,
+        "Tiny",
+        "TN",
+        None,
+        &[(
+            &[-60.1, -60.05, -60.05, -60.1],
+            &[-60.1, -60.1, -60.05, -60.05],
+            vec![],
+        )],
+    )
+    .unwrap();
+    let regions = PreparedRegions::new(b.build()).unwrap();
+
+    for &nside in &[1u64, 4, 16, 32] {
+        for nest in [true, false] {
+            let (c_lon, c_lat) = healpix_centers(nside, nest, None).unwrap();
+            for use_ov in [true, false] {
+                for parallel in [false, true] {
+                    for wrap_lon in [true, false] {
+                        let opts = MaskOptions {
+                            use_overlap_resolution: use_ov,
+                            parallel,
+                            wrap_lon,
+                            edge_rule: EdgeRule::Regionmask,
+                            ..Default::default()
+                        };
+                        let hp_i32 = regions.mask_healpix_i32(nside, nest, None, opts).unwrap();
+                        let un_i32 = regions.mask_unstructured_i32(&c_lon, &c_lat, opts).unwrap();
+                        assert_eq!(
+                            hp_i32, un_i32,
+                            "0-diff violation for i32 nside={nside} nest={nest} ov={use_ov} par={parallel} wrap={wrap_lon}"
+                        );
+
+                        let hp_3d = regions
+                            .mask_healpix_3d_bool(nside, nest, None, opts)
+                            .unwrap();
+                        let un_3d = regions
+                            .mask_unstructured_3d_bool(&c_lon, &c_lat, opts)
+                            .unwrap();
+                        assert_eq!(
+                            hp_3d, un_3d,
+                            "0-diff violation for 3d_bool nside={nside} nest={nest}"
+                        );
+                    }
+                }
+            }
+
+            // Active drop=True check
+            let opts = MaskOptions::default();
+            let (act, packed) = regions
+                .mask_healpix_3d_bool_active(nside, nest, None, opts)
+                .unwrap();
+            let dense = regions
+                .mask_healpix_3d_bool(nside, nest, None, opts)
+                .unwrap();
+            let n_cells = c_lon.len();
+            let expected_act: Vec<usize> = (0..regions.len())
+                .filter(|&r| {
+                    dense[r * n_cells..(r + 1) * n_cells]
+                        .iter()
+                        .any(|&v| v != 0)
+                })
+                .collect();
+            assert_eq!(act, expected_act);
+            assert_eq!(packed.len(), act.len() * n_cells);
+
+            // Subset cell_ids parity (unsorted subset)
+            let subset: Vec<u64> = (0..n_cells).step_by(7).rev().map(|i| i as u64).collect();
+            let (sub_lon, sub_lat) = healpix_centers(nside, nest, Some(&subset)).unwrap();
+            let hp_sub_i32 = regions
+                .mask_healpix_i32(nside, nest, Some(&subset), opts)
+                .unwrap();
+            let un_sub_i32 = regions
+                .mask_unstructured_i32(&sub_lon, &sub_lat, opts)
+                .unwrap();
+            assert_eq!(hp_sub_i32, un_sub_i32);
+
+            let hp_sub_3d = regions
+                .mask_healpix_3d_bool(nside, nest, Some(&subset), opts)
+                .unwrap();
+            let un_sub_3d = regions
+                .mask_unstructured_3d_bool(&sub_lon, &sub_lat, opts)
+                .unwrap();
+            assert_eq!(hp_sub_3d, un_sub_3d);
+
+            // ReductionPlan::build_healpix parity with build_unstructured_reduction_plan
+            let weights: Vec<f64> = (0..n_cells)
+                .map(|i| 1.0 + ((i % 5) as f64) * 0.25)
+                .collect();
+            let plan_hp = regions
+                .build_healpix_reduction_plan(nside, nest, None, Some(&weights), true, opts)
+                .unwrap();
+            let plan_un = regions
+                .build_unstructured_reduction_plan(&c_lon, &c_lat, Some(&weights), true, opts)
+                .unwrap();
+            // Note: cell order per region for RING/NESTED full-sky is sorted by cell index,
+            // verify exact reduction parity across operators
+            let data: Vec<f64> = (0..n_cells).map(|i| ((i % 37) as f64) - 5.0).collect();
+            for kind in [
+                ReductionKind::Mean,
+                ReductionKind::Sum,
+                ReductionKind::Count,
+                ReductionKind::Std { ddof: 1 },
+                ReductionKind::Quantile { q: 0.5 },
+            ] {
+                let r_hp = plan_hp.reduce_f64(&data, 1, kind, true).unwrap();
+                let r_un = plan_un.reduce_f64(&data, 1, kind, false).unwrap();
+                for (a, b) in r_hp.iter().zip(r_un.iter()) {
+                    if a.is_nan() && b.is_nan() {
+                        continue;
+                    }
+                    assert!(
+                        (a - b).abs() < 1e-11,
+                        "healpix plan mismatch for {kind:?}: {a} vs {b}"
+                    );
+                }
+            }
+
+            let plan_sub_hp = ReductionPlan::build_healpix(
+                &regions,
+                nside,
+                nest,
+                Some(&subset),
+                None,
+                true,
+                opts,
+            )
+            .unwrap();
+            let plan_sub_un = regions
+                .build_unstructured_reduction_plan(&sub_lon, &sub_lat, None, true, opts)
+                .unwrap();
+            assert_eq!(plan_sub_hp, plan_sub_un);
+        }
+    }
+
+    // Medium-large zoom=7 (nside=128, 196,608 cells) full-sky zero-lon/lat-alloc fast-path check
+    let opts = MaskOptions::default();
+    let m128_nest = regions.mask_healpix_i32(128, true, None, opts).unwrap();
+    let m128_ring = regions.mask_healpix_i32(128, false, None, opts).unwrap();
+    assert_eq!(m128_nest.len(), 12 * 128 * 128);
+    assert_eq!(m128_ring.len(), 12 * 128 * 128);
+    // Spot-check nest2ring equivalence on every 100th pixel
+    for p in (0..m128_nest.len() as u64).step_by(100) {
+        let r = nest2ring(128, p).unwrap() as usize;
+        assert_eq!(m128_nest[p as usize], m128_ring[r]);
+    }
+}
+
+#[test]
+fn test_curvilinear_and_unstructured_3d_bool_active_drop_parity() {
+    let mut b = RegionArenaBuilder::new();
+    // 0: Disjoint far west
+    b.push_region(
+        0,
+        "FarWest",
+        "FW",
+        None,
+        &[(
+            &[-100.0, -90.0, -90.0, -100.0],
+            &[0.0, 0.0, 10.0, 10.0],
+            vec![],
+        )],
+    )
+    .unwrap();
+    // 1: Active box overlapping grid
+    b.push_region(
+        1,
+        "Active1",
+        "A1",
+        None,
+        &[(&[0.0, 20.0, 20.0, 0.0], &[0.0, 0.0, 20.0, 20.0], vec![])],
+    )
+    .unwrap();
+    // 2: BBox overlaps grid [0..40], yet tiny island strictly between grid points
+    b.push_region(
+        2,
+        "BetweenGrid",
+        "BG",
+        None,
+        &[(&[5.2, 5.4, 5.4, 5.2], &[5.2, 5.2, 5.4, 5.4], vec![])],
+    )
+    .unwrap();
+    // 3: Overlapping triangle
+    b.push_region(
+        3,
+        "ActiveTri",
+        "A3",
+        None,
+        &[(&[10.0, 30.0, 20.0], &[5.0, 5.0, 25.0], vec![])],
+    )
+    .unwrap();
+    // 4..9: Disjoint regions to exercise >= 8 regions parallel path
+    for idx in 4..10 {
+        let x0 = 100.0 + (idx as f64) * 5.0;
+        b.push_region(
+            idx,
+            format!("Empty{idx}"),
+            format!("E{idx}"),
+            None,
+            &[(&[x0, x0 + 2.0, x0 + 2.0, x0], &[0.0, 0.0, 2.0, 2.0], vec![])],
+        )
+        .unwrap();
+    }
+    let regions = PreparedRegions::new(b.build()).unwrap();
+
+    // 72x72 curvilinear grid (>= 4096 cells)
+    let n_lat = 72usize;
+    let n_lon = 72usize;
+    let plane = n_lat * n_lon;
+    let mut lon2d = Vec::with_capacity(plane);
+    let mut lat2d = Vec::with_capacity(plane);
+    for r in 0..n_lat {
+        for c in 0..n_lon {
+            lon2d.push((c as f64) * 0.6 + (r as f64) * 0.02);
+            lat2d.push((r as f64) * 0.6 - (c as f64) * 0.01);
+        }
+    }
+
+    for parallel in [false, true] {
+        let opts = MaskOptions {
+            parallel,
+            ..Default::default()
+        };
+        let dense_c = regions
+            .mask_curvilinear_3d_bool(&lon2d, &lat2d, (n_lat, n_lon), opts)
+            .unwrap();
+        let (act_c, pack_c) = regions
+            .mask_curvilinear_3d_bool_active(&lon2d, &lat2d, (n_lat, n_lon), opts)
+            .unwrap();
+        assert_eq!(act_c, vec![1, 3]);
+        assert_eq!(pack_c.len(), 2 * plane);
+        assert_eq!(&pack_c[..plane], &dense_c[plane..2 * plane]);
+        assert_eq!(&pack_c[plane..], &dense_c[3 * plane..4 * plane]);
+
+        let dense_u = regions
+            .mask_unstructured_3d_bool(&lon2d, &lat2d, opts)
+            .unwrap();
+        let (act_u, pack_u) = regions
+            .mask_unstructured_3d_bool_active(&lon2d, &lat2d, opts)
+            .unwrap();
+        assert_eq!(act_u, vec![1, 3]);
+        assert_eq!(pack_u, pack_c);
+        assert_eq!(dense_u, dense_c);
+    }
+
+    // Also test single active region (< 8 regions path with parallel strip/chunk assembly)
+    let single = build_box_regions(&[(0, "Only", BBox::new(5.0, 5.0, 15.0, 15.0))]);
+    let opts = MaskOptions {
+        parallel: true,
+        ..Default::default()
+    };
+    let (sa_c, sp_c) = single
+        .mask_curvilinear_3d_bool_active(&lon2d, &lat2d, (n_lat, n_lon), opts)
+        .unwrap();
+    let sd_c = single
+        .mask_curvilinear_3d_bool(&lon2d, &lat2d, (n_lat, n_lon), opts)
+        .unwrap();
+    assert_eq!(sa_c, vec![0]);
+    assert_eq!(sp_c, sd_c);
+
+    let (sa_u, sp_u) = single
+        .mask_unstructured_3d_bool_active(&lon2d, &lat2d, opts)
+        .unwrap();
+    assert_eq!(sa_u, vec![0]);
+    assert_eq!(sp_u, sd_c);
+}
+
+#[test]
+fn test_rectilinear_active_regions_and_subset_into_apis() {
+    let mut b = RegionArenaBuilder::new();
+    // 0: Disjoint west
+    b.push_region(
+        0,
+        "West",
+        "W",
+        None,
+        &[(
+            &[-100.0, -90.0, -90.0, -100.0],
+            &[0.0, 0.0, 10.0, 10.0],
+            vec![],
+        )],
+    )
+    .unwrap();
+    // 1: Tiny polygon strictly between grid points (5.2..5.4): active ONLY under AllTouched and fractional!
+    b.push_region(
+        1,
+        "Between",
+        "BG",
+        None,
+        &[(&[5.2, 5.4, 5.4, 5.2], &[5.2, 5.2, 5.4, 5.4], vec![])],
+    )
+    .unwrap();
+    // 2..11: 10 active boxes inside [0..40] x [0..36]
+    for idx in 2..12 {
+        let x0 = (idx as f64) * 2.0;
+        b.push_region(
+            idx,
+            format!("Box{idx}"),
+            format!("B{idx}"),
+            None,
+            &[(
+                &[x0, x0 + 5.0, x0 + 5.0, x0],
+                &[10.0, 10.0, 25.0, 25.0],
+                vec![],
+            )],
+        )
+        .unwrap();
+    }
+    let regions = PreparedRegions::new(b.build()).unwrap();
+    let lon: Vec<f64> = (0..40).map(|i| 0.5 + (i as f64)).collect();
+    let lat: Vec<f64> = (0..36).map(|i| 0.5 + (i as f64)).collect();
+    let plane = lon.len() * lat.len();
+
+    for rule in [
+        EdgeRule::Regionmask,
+        EdgeRule::Inclusive,
+        EdgeRule::AllTouched,
+    ] {
+        for parallel in [false, true] {
+            let opts = MaskOptions {
+                edge_rule: rule,
+                area_mode: AreaMode::Spherical,
+                parallel,
+                ..Default::default()
+            };
+            let act_b = regions
+                .active_rectilinear_regions(&lon, &lat, opts)
+                .unwrap();
+            let mut sub_b = vec![255u8; act_b.len() * plane];
+            regions
+                .mask_rectilinear_3d_bool_subset_into(&lon, &lat, opts, &act_b, &mut sub_b)
+                .unwrap();
+            let (exp_b, exp_pack_b) = regions
+                .mask_rectilinear_3d_bool_active(&lon, &lat, opts)
+                .unwrap();
+            assert_eq!(act_b, exp_b);
+            assert_eq!(sub_b, exp_pack_b);
+            if rule == EdgeRule::AllTouched {
+                assert!(act_b.contains(&1));
+            } else {
+                assert!(!act_b.contains(&1));
+            }
+
+            let act_f32 = regions
+                .active_rectilinear_frac_regions(&lon, &lat, opts)
+                .unwrap();
+            let mut sub_f32 = vec![9.0f32; act_f32.len() * plane];
+            regions
+                .mask_rectilinear_3d_frac_subset_into(&lon, &lat, opts, &act_f32, &mut sub_f32)
+                .unwrap();
+            let (exp_f32, exp_pack_f32) = regions
+                .mask_rectilinear_3d_frac_active(&lon, &lat, opts)
+                .unwrap();
+            assert_eq!(act_f32, exp_f32);
+            assert_eq!(sub_f32, exp_pack_f32);
+            assert!(act_f32.contains(&1));
+
+            let act_f64 = regions
+                .active_rectilinear_frac_f64_regions(&lon, &lat, opts)
+                .unwrap();
+            let mut sub_f64 = vec![9.0f64; act_f64.len() * plane];
+            regions
+                .mask_rectilinear_3d_frac_f64_subset_into(&lon, &lat, opts, &act_f64, &mut sub_f64)
+                .unwrap();
+            let (exp_f64, exp_pack_f64) = regions
+                .mask_rectilinear_3d_frac_f64_active(&lon, &lat, opts)
+                .unwrap();
+            assert_eq!(act_f64, exp_f64);
+            assert_eq!(sub_f64, exp_pack_f64);
+        }
+    }
 }

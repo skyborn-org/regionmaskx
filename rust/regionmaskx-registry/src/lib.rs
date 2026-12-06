@@ -92,15 +92,36 @@ fn build_default_aliases(by_id: &HashMap<String, usize>) -> HashMap<String, usiz
     let mut aliases = HashMap::new();
     let alias_pairs = [
         ("ar6", "ar6.all"),
-        ("natural_earth.countries_110", "natural_earth_v5_1_2.countries_110"),
+        (
+            "natural_earth.countries_110",
+            "natural_earth_v5_1_2.countries_110",
+        ),
         ("natural_earth.land_110", "natural_earth_v5_1_2.land_110"),
-        ("natural_earth.countries_50", "natural_earth_v5_1_2.countries_50"),
+        (
+            "natural_earth.countries_50",
+            "natural_earth_v5_1_2.countries_50",
+        ),
         ("natural_earth.land_50", "natural_earth_v5_1_2.land_50"),
-        ("natural_earth.ocean_basins_50", "natural_earth_v5_1_2.ocean_basins_50"),
-        ("natural_earth.us_states_50", "natural_earth_v5_1_2.us_states_50"),
-        ("natural_earth_v5_1_2.countries_110m", "natural_earth_v5_1_2.countries_110"),
-        ("natural_earth_v5_1_2.countries_50m", "natural_earth_v5_1_2.countries_50"),
-        ("natural_earth_v5_0_0.land_110", "natural_earth_v5_1_2.land_110"),
+        (
+            "natural_earth.ocean_basins_50",
+            "natural_earth_v5_1_2.ocean_basins_50",
+        ),
+        (
+            "natural_earth.us_states_50",
+            "natural_earth_v5_1_2.us_states_50",
+        ),
+        (
+            "natural_earth_v5_1_2.countries_110m",
+            "natural_earth_v5_1_2.countries_110",
+        ),
+        (
+            "natural_earth_v5_1_2.countries_50m",
+            "natural_earth_v5_1_2.countries_50",
+        ),
+        (
+            "natural_earth_v5_0_0.land_110",
+            "natural_earth_v5_1_2.land_110",
+        ),
     ];
     for (alias, target) in alias_pairs {
         if let Some(&idx) = by_id.get(target) {
@@ -482,11 +503,7 @@ impl RegionRegistry {
     pub fn info(&self) -> RegistryInfo {
         RegistryInfo {
             dataset_count: self.slots.len(),
-            total_regions: self
-                .slots
-                .iter()
-                .map(|s| s.toc.region_count as usize)
-                .sum(),
+            total_regions: self.slots.iter().map(|s| s.toc.region_count as usize).sum(),
             embedded_bytes: EMBEDDED_ZST.len(),
         }
     }
@@ -631,10 +648,7 @@ pub fn from_geojson(
 }
 
 /// Pure-Rust loader for an in-memory GeoJSON string.
-pub fn from_geojson_str(
-    json: &str,
-    opts: &IngestOptions,
-) -> Result<EncodedDataset, RegistryError> {
+pub fn from_geojson_str(json: &str, opts: &IngestOptions) -> Result<EncodedDataset, RegistryError> {
     Ok(compile_geojson_str(json, opts)?)
 }
 

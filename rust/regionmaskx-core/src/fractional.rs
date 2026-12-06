@@ -5,12 +5,53 @@ use std::f64::consts::PI;
 
 use rayon::prelude::*;
 
-use crate::geometry::{infer_cell_edges, lon_wrap_shift_range};
+use crate::geometry::{infer_cell_edges, lon_wrap_shift_range, wrap_delta_lon_180};
 use crate::scanline::{
-    overlapping_cell_range, region_may_intersect_grid, should_parallelize_work, PAR_WORK_THRESHOLD,
+    overlapping_cell_range, point_in_nonpolar_part_unwrapped, region_may_intersect_grid,
+    should_parallelize_work, PAR_WORK_THRESHOLD,
 };
 use crate::spatial::PreparedPart;
-use crate::{AreaMode, CoreError, MaskOptions, PoleMode, PreparedRegions, SparseMask3D};
+use crate::unstructured::{tile_strictly_inside_part, CurvilinearTileBox, TILE_DIM};
+use crate::{
+    AreaMode, BBox, CoreError, EdgeRule, MaskOptions, PoleMode, PreparedRegions, SparseMask3D,
+};
+
+/// Output scalar trait (`f32` or `f64`) for generic zero-duplication fractional mask kernels.
+pub trait FracFloat: Copy + Default + Send + Sync {
+    fn from_f64(v: f64) -> Self;
+    fn zero() -> Self;
+    fn is_pos(self) -> bool;
+}
+
+impl FracFloat for f32 {
+    #[inline]
+    fn from_f64(v: f64) -> Self {
+        v as f32
+    }
+    #[inline]
+    fn zero() -> Self {
+        0.0
+    }
+    #[inline]
+    fn is_pos(self) -> bool {
+        self > 0.0
+    }
+}
+
+impl FracFloat for f64 {
+    #[inline]
+    fn from_f64(v: f64) -> Self {
+        v
+    }
+    #[inline]
+    fn zero() -> Self {
+        0.0
+    }
+    #[inline]
+    fn is_pos(self) -> bool {
+        self > 0.0
+    }
+}
 
 const DEG2RAD: f64 = PI / 180.0;
 
@@ -323,12 +364,8 @@ fn eval_part_row_frac(
             };
             for k in shifts.clone() {
                 let delta = (k as f64) * 360.0;
-                let (c0, c1) = overlapping_cell_range(
-                    lon_edges,
-                    sx_min + delta,
-                    sx_max + delta,
-                    lon_asc,
-                );
+                let (c0, c1) =
+                    overlapping_cell_range(lon_edges, sx_min + delta, sx_max + delta, lon_asc);
                 scratch.col_touched[c0..c1].fill(1);
             }
         }
@@ -449,13 +486,139 @@ fn eval_part_row_frac(
     }
 }
 
-/// Computes dense 3D `(region, lat, lon)` analytical fractional overlap weights in `[0.0, 1.0]`.
+/// Computes dense 3D `(region, lat, lon)` analytical fractional overlap weights (`f32`) in `[0.0, 1.0]`.
 pub fn mask_rectilinear_3d_frac(
     regions: &PreparedRegions,
     lon: &[f64],
     lat: &[f64],
     opts: MaskOptions,
 ) -> Result<Vec<f32>, CoreError> {
+    mask_rectilinear_3d_frac_generic::<f32>(regions, lon, lat, opts)
+}
+
+/// Computes dense 3D `(region, lat, lon)` analytical fractional overlap weights (`f32`) directly into `out`.
+pub fn mask_rectilinear_3d_frac_into(
+    regions: &PreparedRegions,
+    lon: &[f64],
+    lat: &[f64],
+    opts: MaskOptions,
+    out: &mut [f32],
+) -> Result<(), CoreError> {
+    mask_rectilinear_3d_frac_planes_into_generic::<f32>(regions, lon, lat, opts, None, out)
+}
+
+/// Computes `f32` analytical fractional overlap weights ONLY for `active_indices`, writing directly
+/// into caller-allocated `out` of shape `(active_indices.len(), n_lat, n_lon)`.
+pub fn mask_rectilinear_3d_frac_subset_into(
+    regions: &PreparedRegions,
+    lon: &[f64],
+    lat: &[f64],
+    opts: MaskOptions,
+    active_indices: &[usize],
+    out: &mut [f32],
+) -> Result<(), CoreError> {
+    mask_rectilinear_3d_frac_planes_into_generic::<f32>(
+        regions,
+        lon,
+        lat,
+        opts,
+        Some(active_indices),
+        out,
+    )
+}
+
+/// Fast early-exit detection of active (non-zero `f32` fractional overlap) region indices over a
+/// 1D rectilinear `(lon, lat)` grid with zero dense-plane allocation.
+pub fn active_rectilinear_frac_regions(
+    regions: &PreparedRegions,
+    lon: &[f64],
+    lat: &[f64],
+    opts: MaskOptions,
+) -> Result<Vec<usize>, CoreError> {
+    active_rectilinear_frac_regions_generic::<f32>(regions, lon, lat, opts)
+}
+
+/// Fast early-exit detection of active (non-zero `f64` fractional overlap) region indices over a
+/// 1D rectilinear `(lon, lat)` grid with zero dense-plane allocation.
+pub fn active_rectilinear_frac_f64_regions(
+    regions: &PreparedRegions,
+    lon: &[f64],
+    lat: &[f64],
+    opts: MaskOptions,
+) -> Result<Vec<usize>, CoreError> {
+    active_rectilinear_frac_regions_generic::<f64>(regions, lon, lat, opts)
+}
+
+/// Computes analytical 3D `(active_region, lat, lon)` fractional overlap weights (`f32`) for non-empty
+/// regions (`drop=True` native fast-path), returning `(active_region_indices, packed_planes)`.
+pub fn mask_rectilinear_3d_frac_active(
+    regions: &PreparedRegions,
+    lon: &[f64],
+    lat: &[f64],
+    opts: MaskOptions,
+) -> Result<(Vec<usize>, Vec<f32>), CoreError> {
+    mask_rectilinear_3d_frac_active_generic::<f32>(regions, lon, lat, opts)
+}
+
+/// Computes native `f64` dense 3D `(region, lat, lon)` analytical fractional overlap weights in `[0.0, 1.0]`
+/// without `f32` truncation (`< 1e-14` area conservation).
+pub fn mask_rectilinear_3d_frac_f64(
+    regions: &PreparedRegions,
+    lon: &[f64],
+    lat: &[f64],
+    opts: MaskOptions,
+) -> Result<Vec<f64>, CoreError> {
+    mask_rectilinear_3d_frac_generic::<f64>(regions, lon, lat, opts)
+}
+
+/// Computes native `f64` dense 3D `(region, lat, lon)` analytical fractional overlap weights directly into `out`.
+pub fn mask_rectilinear_3d_frac_f64_into(
+    regions: &PreparedRegions,
+    lon: &[f64],
+    lat: &[f64],
+    opts: MaskOptions,
+    out: &mut [f64],
+) -> Result<(), CoreError> {
+    mask_rectilinear_3d_frac_planes_into_generic::<f64>(regions, lon, lat, opts, None, out)
+}
+
+/// Computes native `f64` analytical fractional overlap weights ONLY for `active_indices`, writing
+/// directly into caller-allocated `out` of shape `(active_indices.len(), n_lat, n_lon)`.
+pub fn mask_rectilinear_3d_frac_f64_subset_into(
+    regions: &PreparedRegions,
+    lon: &[f64],
+    lat: &[f64],
+    opts: MaskOptions,
+    active_indices: &[usize],
+    out: &mut [f64],
+) -> Result<(), CoreError> {
+    mask_rectilinear_3d_frac_planes_into_generic::<f64>(
+        regions,
+        lon,
+        lat,
+        opts,
+        Some(active_indices),
+        out,
+    )
+}
+
+/// Computes native `f64` analytical 3D `(active_region, lat, lon)` fractional overlap weights
+/// (`drop=True` fast-path), returning `(active_region_indices, packed_planes)`.
+pub fn mask_rectilinear_3d_frac_f64_active(
+    regions: &PreparedRegions,
+    lon: &[f64],
+    lat: &[f64],
+    opts: MaskOptions,
+) -> Result<(Vec<usize>, Vec<f64>), CoreError> {
+    mask_rectilinear_3d_frac_active_generic::<f64>(regions, lon, lat, opts)
+}
+
+fn mask_rectilinear_3d_frac_generic<T: FracFloat>(
+    regions: &PreparedRegions,
+    lon: &[f64],
+    lat: &[f64],
+    opts: MaskOptions,
+) -> Result<Vec<T>, CoreError> {
     let plane = lat
         .len()
         .checked_mul(lon.len())
@@ -464,31 +627,41 @@ pub fn mask_rectilinear_3d_frac(
         .len()
         .checked_mul(plane)
         .ok_or_else(|| CoreError::InvalidGrid("3D fractional mask size overflow".to_string()))?;
-    let mut out = vec![0.0f32; total];
-    mask_rectilinear_3d_frac_into(regions, lon, lat, opts, &mut out)?;
+    let mut out = vec![T::zero(); total];
+    mask_rectilinear_3d_frac_planes_into_generic::<T>(regions, lon, lat, opts, None, &mut out)?;
     Ok(out)
 }
 
-/// Computes dense 3D `(region, lat, lon)` analytical fractional overlap weights directly into caller `out`.
-pub fn mask_rectilinear_3d_frac_into(
+fn mask_rectilinear_3d_frac_planes_into_generic<T: FracFloat>(
     regions: &PreparedRegions,
     lon: &[f64],
     lat: &[f64],
     opts: MaskOptions,
-    out: &mut [f32],
+    subset: Option<&[usize]>,
+    out: &mut [T],
 ) -> Result<(), CoreError> {
-    let n_regions = regions.len();
+    let n_total_regions = regions.len();
+    if let Some(indices) = subset {
+        for &r in indices {
+            if r >= n_total_regions {
+                return Err(CoreError::InvalidGrid(format!(
+                    "region index {r} out of bounds for {n_total_regions} regions"
+                )));
+            }
+        }
+    }
+    let out_regions = subset.map_or(n_total_regions, |s| s.len());
     let n_lat = lat.len();
     let n_lon = lon.len();
     let plane = n_lat
         .checked_mul(n_lon)
         .ok_or_else(|| CoreError::InvalidGrid("grid plane size overflow".to_string()))?;
-    let total = n_regions
+    let total = out_regions
         .checked_mul(plane)
         .ok_or_else(|| CoreError::InvalidGrid("3D fractional mask size overflow".to_string()))?;
     if out.len() != total {
         return Err(CoreError::InvalidGrid(format!(
-            "output slice length ({}) does not match n_regions * n_lat * n_lon ({})",
+            "output slice length ({}) does not match out_regions * n_lat * n_lon ({})",
             out.len(),
             total
         )));
@@ -516,11 +689,13 @@ pub fn mask_rectilinear_3d_frac_into(
 
     let spatial = regions.spatial_index();
     let arena = regions.arena();
+    let region_at = |plane_idx: usize| -> usize { subset.map_or(plane_idx, |s| s[plane_idx]) };
 
-    if opts.parallel && n_regions >= 8 {
-        out.par_chunks_exact_mut(plane)
-            .enumerate()
-            .for_each_init(FracScratch::default, |scratch, (reg_idx, plane_out)| {
+    if opts.parallel && out_regions >= 8 {
+        out.par_chunks_exact_mut(plane).enumerate().for_each_init(
+            FracScratch::default,
+            |scratch, (plane_idx, plane_out)| {
+                let reg_idx = region_at(plane_idx);
                 if !region_may_intersect_grid(
                     regions,
                     reg_idx,
@@ -530,7 +705,7 @@ pub fn mask_rectilinear_3d_frac_into(
                     grid_lat_max,
                     opts.wrap_lon,
                 ) {
-                    plane_out.fill(0.0);
+                    plane_out.fill(T::zero());
                     return;
                 }
                 let rec = &arena.regions[reg_idx];
@@ -543,7 +718,7 @@ pub fn mask_rectilinear_3d_frac_into(
                         part.bbox.max_lat >= cy0 && part.bbox.min_lat <= cy1
                     });
                     if !row_hits_any_part {
-                        row_out.fill(0.0);
+                        row_out.fill(T::zero());
                         continue;
                     }
                     scratch.region_frac.resize(n_lon, 0.0);
@@ -564,12 +739,14 @@ pub fn mask_rectilinear_3d_frac_into(
                         );
                     }
                     for (dst, &val) in row_out.iter_mut().zip(scratch.region_frac.iter()) {
-                        *dst = val as f32;
+                        *dst = T::from_f64(val);
                     }
                 }
-            });
+            },
+        );
     } else if should_parallelize_work(n_lat, plane, opts) {
-        for (reg_idx, plane_out) in out.chunks_exact_mut(plane).enumerate() {
+        for (plane_idx, plane_out) in out.chunks_exact_mut(plane).enumerate() {
+            let reg_idx = region_at(plane_idx);
             if !region_may_intersect_grid(
                 regions,
                 reg_idx,
@@ -580,7 +757,9 @@ pub fn mask_rectilinear_3d_frac_into(
                 opts.wrap_lon,
             ) {
                 let chunk = n_lon.max(4096);
-                plane_out.par_chunks_mut(chunk).for_each(|c| c.fill(0.0));
+                plane_out
+                    .par_chunks_mut(chunk)
+                    .for_each(|c| c.fill(T::zero()));
                 continue;
             }
             let rec = &arena.regions[reg_idx];
@@ -596,7 +775,7 @@ pub fn mask_rectilinear_3d_frac_into(
                         part.bbox.max_lat >= cy0 && part.bbox.min_lat <= cy1
                     });
                     if !row_hits_any_part {
-                        row_out.fill(0.0);
+                        row_out.fill(T::zero());
                         return;
                     }
                     scratch.region_frac.resize(n_lon, 0.0);
@@ -617,13 +796,14 @@ pub fn mask_rectilinear_3d_frac_into(
                         );
                     }
                     for (dst, &val) in row_out.iter_mut().zip(scratch.region_frac.iter()) {
-                        *dst = val as f32;
+                        *dst = T::from_f64(val);
                     }
                 });
         }
     } else {
         let mut scratch = FracScratch::default();
-        for (reg_idx, plane_out) in out.chunks_exact_mut(plane).enumerate() {
+        for (plane_idx, plane_out) in out.chunks_exact_mut(plane).enumerate() {
+            let reg_idx = region_at(plane_idx);
             if !region_may_intersect_grid(
                 regions,
                 reg_idx,
@@ -633,7 +813,7 @@ pub fn mask_rectilinear_3d_frac_into(
                 grid_lat_max,
                 opts.wrap_lon,
             ) {
-                plane_out.fill(0.0);
+                plane_out.fill(T::zero());
                 continue;
             }
             let rec = &arena.regions[reg_idx];
@@ -646,7 +826,7 @@ pub fn mask_rectilinear_3d_frac_into(
                     part.bbox.max_lat >= cy0 && part.bbox.min_lat <= cy1
                 });
                 if !row_hits_any_part {
-                    row_out.fill(0.0);
+                    row_out.fill(T::zero());
                     continue;
                 }
                 scratch.region_frac.resize(n_lon, 0.0);
@@ -667,7 +847,7 @@ pub fn mask_rectilinear_3d_frac_into(
                     );
                 }
                 for (dst, &val) in row_out.iter_mut().zip(scratch.region_frac.iter()) {
-                    *dst = val as f32;
+                    *dst = T::from_f64(val);
                 }
             }
         }
@@ -676,80 +856,12 @@ pub fn mask_rectilinear_3d_frac_into(
     Ok(())
 }
 
-/// Evaluates a single region into a lazily allocated `(n_lat, n_lon)` `f32` fractional plane,
-/// returning `None` without allocating any dense plane when every cell has `val <= 0.0f32`.
-#[allow(clippy::too_many_arguments)]
-fn eval_active_frac_region(
-    regions: &PreparedRegions,
-    reg_idx: usize,
-    lat_edges: &[(f64, f64)],
-    lon_edges: &[(f64, f64)],
-    lon_asc: bool,
-    grid_lon_min: f64,
-    grid_lon_max: f64,
-    plane: usize,
-    opts: MaskOptions,
-    scratch: &mut FracScratch,
-) -> Option<(usize, Vec<f32>)> {
-    let spatial = regions.spatial_index();
-    let rec = &regions.arena().regions[reg_idx];
-    let p_start = rec.part_start as usize;
-    let p_end = p_start + rec.part_count as usize;
-    let n_lon = lon_edges.len();
-    let mut plane_opt: Option<Vec<f32>> = None;
-
-    for (row_idx, &(cy0, cy1)) in lat_edges.iter().enumerate() {
-        let row_hits_any_part = (p_start..p_end).any(|p_idx| {
-            let part = &spatial.parts()[p_idx];
-            part.bbox.max_lat >= cy0 && part.bbox.min_lat <= cy1
-        });
-        if !row_hits_any_part {
-            continue;
-        }
-        scratch.region_frac.resize(n_lon, 0.0);
-        scratch.region_frac.fill(0.0);
-        for p_idx in p_start..p_end {
-            let part = &spatial.parts()[p_idx];
-            eval_part_row_frac(
-                regions,
-                part,
-                cy0,
-                cy1,
-                lon_edges,
-                lon_asc,
-                grid_lon_min,
-                grid_lon_max,
-                opts,
-                scratch,
-            );
-        }
-        if let Some(ref mut buf) = plane_opt {
-            let row_out = &mut buf[row_idx * n_lon..(row_idx + 1) * n_lon];
-            for (dst, &val) in row_out.iter_mut().zip(scratch.region_frac.iter()) {
-                *dst = val as f32;
-            }
-        } else if scratch.region_frac.iter().any(|&v| (v as f32) > 0.0) {
-            let mut buf = vec![0.0f32; plane];
-            let row_out = &mut buf[row_idx * n_lon..(row_idx + 1) * n_lon];
-            for (dst, &val) in row_out.iter_mut().zip(scratch.region_frac.iter()) {
-                *dst = val as f32;
-            }
-            plane_opt = Some(buf);
-        }
-    }
-
-    plane_opt.map(|buf| (reg_idx, buf))
-}
-
-/// Computes analytical 3D `(active_region, lat, lon)` fractional overlap weights for non-empty
-/// regions (`drop=True` native fast-path), returning `(active_region_indices, packed_planes)`
-/// without allocating dense planes for empty regions.
-pub fn mask_rectilinear_3d_frac_active(
+fn active_rectilinear_frac_regions_generic<T: FracFloat>(
     regions: &PreparedRegions,
     lon: &[f64],
     lat: &[f64],
     opts: MaskOptions,
-) -> Result<(Vec<usize>, Vec<f32>), CoreError> {
+) -> Result<Vec<usize>, CoreError> {
     let n_regions = regions.len();
     let n_lat = lat.len();
     let n_lon = lon.len();
@@ -761,7 +873,7 @@ pub fn mask_rectilinear_3d_frac_active(
     let lat_edges = infer_cell_edges(lat, Some((-90.0, 90.0)))?;
 
     if n_regions == 0 || plane == 0 {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(Vec::new());
     }
 
     let lon_asc = n_lon < 2 || lon[1] > lon[0];
@@ -790,135 +902,117 @@ pub fn mask_rectilinear_3d_frac_active(
             )
         })
         .collect();
-
     if candidate_regions.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(Vec::new());
     }
 
     let spatial = regions.spatial_index();
     let arena = regions.arena();
 
-    let active_planes: Vec<(usize, Vec<f32>)> = if opts.parallel && candidate_regions.len() >= 8 {
-        candidate_regions
-            .par_iter()
-            .map_init(FracScratch::default, |scratch, &reg_idx| {
-                eval_active_frac_region(
+    let eval_row_hits =
+        |p_start: usize, p_end: usize, row_idx: usize, scratch: &mut FracScratch| -> bool {
+            let (cy0, cy1) = lat_edges[row_idx];
+            let row_hits_any_part = (p_start..p_end).any(|p_idx| {
+                let part = &spatial.parts()[p_idx];
+                part.bbox.max_lat >= cy0 && part.bbox.min_lat <= cy1
+            });
+            if !row_hits_any_part {
+                return false;
+            }
+            scratch.region_frac.resize(n_lon, 0.0);
+            scratch.region_frac.fill(0.0);
+            for p_idx in p_start..p_end {
+                let part = &spatial.parts()[p_idx];
+                eval_part_row_frac(
                     regions,
-                    reg_idx,
-                    &lat_edges,
+                    part,
+                    cy0,
+                    cy1,
                     &lon_edges,
                     lon_asc,
                     grid_lon_min,
                     grid_lon_max,
-                    plane,
                     opts,
                     scratch,
-                )
-            })
-            .flatten()
-            .collect()
-    } else if should_parallelize_work(n_lat, plane, opts) {
-        let mut out_planes = Vec::new();
-        for &reg_idx in &candidate_regions {
-            let rec = &arena.regions[reg_idx];
-            let p_start = rec.part_start as usize;
-            let p_end = p_start + rec.part_count as usize;
-            let row_hits: Vec<Option<Vec<f32>>> = (0..n_lat)
-                .into_par_iter()
-                .map_init(FracScratch::default, |scratch, row_idx| {
-                    let (cy0, cy1) = lat_edges[row_idx];
-                    let row_hits_any_part = (p_start..p_end).any(|p_idx| {
-                        let part = &spatial.parts()[p_idx];
-                        part.bbox.max_lat >= cy0 && part.bbox.min_lat <= cy1
-                    });
-                    if !row_hits_any_part {
-                        return None;
+                );
+            }
+            scratch.region_frac.iter().any(|&v| T::from_f64(v).is_pos())
+        };
+
+    let is_region_active = |reg_idx: usize, scratch: &mut FracScratch| -> bool {
+        let rec = &arena.regions[reg_idx];
+        let p_start = rec.part_start as usize;
+        let p_end = p_start + rec.part_count as usize;
+        for p_idx in p_start..p_end {
+            let part = &spatial.parts()[p_idx];
+            let (r0, r1) =
+                overlapping_cell_range(&lat_edges, part.bbox.min_lat, part.bbox.max_lat, lat_asc);
+            if r0 < r1 {
+                let mid = r0 + (r1 - r0) / 2;
+                if eval_row_hits(p_start, p_end, mid, scratch) {
+                    return true;
+                }
+                for row_idx in r0..r1 {
+                    if row_idx == mid {
+                        continue;
                     }
-                    scratch.region_frac.resize(n_lon, 0.0);
-                    scratch.region_frac.fill(0.0);
-                    for p_idx in p_start..p_end {
-                        let part = &spatial.parts()[p_idx];
-                        eval_part_row_frac(
-                            regions,
-                            part,
-                            cy0,
-                            cy1,
-                            &lon_edges,
-                            lon_asc,
-                            grid_lon_min,
-                            grid_lon_max,
-                            opts,
-                            scratch,
-                        );
+                    if eval_row_hits(p_start, p_end, row_idx, scratch) {
+                        return true;
                     }
-                    if scratch.region_frac.iter().any(|&v| (v as f32) > 0.0) {
-                        Some(scratch.region_frac.iter().map(|&v| v as f32).collect())
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            if row_hits.iter().any(|r| r.is_some()) {
-                let mut buf = vec![0.0f32; plane];
-                buf.par_chunks_exact_mut(n_lon)
-                    .zip(row_hits.into_par_iter())
-                    .for_each(|(dst, src_opt)| {
-                        if let Some(src) = src_opt {
-                            dst.copy_from_slice(&src);
-                        } else {
-                            dst.fill(0.0);
-                        }
-                    });
-                out_planes.push((reg_idx, buf));
+                }
             }
         }
-        out_planes
-    } else {
-        let mut scratch = FracScratch::default();
-        candidate_regions
-            .iter()
-            .filter_map(|&reg_idx| {
-                eval_active_frac_region(
-                    regions,
-                    reg_idx,
-                    &lat_edges,
-                    &lon_edges,
-                    lon_asc,
-                    grid_lon_min,
-                    grid_lon_max,
-                    plane,
-                    opts,
-                    &mut scratch,
-                )
-            })
-            .collect()
+        false
     };
 
-    if active_planes.is_empty() {
+    if opts.parallel && candidate_regions.len() >= 8 {
+        Ok(candidate_regions
+            .par_iter()
+            .map_init(FracScratch::default, |scratch, &reg_idx| {
+                if is_region_active(reg_idx, scratch) {
+                    Some(reg_idx)
+                } else {
+                    None
+                }
+            })
+            .flatten()
+            .collect())
+    } else {
+        let mut scratch = FracScratch::default();
+        Ok(candidate_regions
+            .into_iter()
+            .filter(|&reg_idx| is_region_active(reg_idx, &mut scratch))
+            .collect())
+    }
+}
+
+fn mask_rectilinear_3d_frac_active_generic<T: FracFloat>(
+    regions: &PreparedRegions,
+    lon: &[f64],
+    lat: &[f64],
+    opts: MaskOptions,
+) -> Result<(Vec<usize>, Vec<T>), CoreError> {
+    let active = active_rectilinear_frac_regions_generic::<T>(regions, lon, lat, opts)?;
+    if active.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
-    if active_planes.len() == 1 {
-        let (idx, buf) = active_planes.into_iter().next().unwrap();
-        return Ok((vec![idx], buf));
-    }
-
-    let active_indices: Vec<usize> = active_planes.iter().map(|(i, _)| *i).collect();
-    let total = active_planes
+    let plane = lat
         .len()
-        .checked_mul(plane)
-        .ok_or_else(|| CoreError::InvalidGrid("3D active fractional mask size overflow".to_string()))?;
-    let mut packed = vec![0.0f32; total];
-    if opts.parallel && total >= PAR_WORK_THRESHOLD && rayon::current_num_threads() > 1 {
-        packed
-            .par_chunks_exact_mut(plane)
-            .zip(active_planes.par_iter())
-            .for_each(|(dst, (_, src))| dst.copy_from_slice(src));
-    } else {
-        for (dst, (_, src)) in packed.chunks_exact_mut(plane).zip(active_planes.iter()) {
-            dst.copy_from_slice(src);
-        }
-    }
-    Ok((active_indices, packed))
+        .checked_mul(lon.len())
+        .ok_or_else(|| CoreError::InvalidGrid("grid plane size overflow".to_string()))?;
+    let total = active.len().checked_mul(plane).ok_or_else(|| {
+        CoreError::InvalidGrid("3D active fractional mask size overflow".to_string())
+    })?;
+    let mut out = vec![T::zero(); total];
+    mask_rectilinear_3d_frac_planes_into_generic::<T>(
+        regions,
+        lon,
+        lat,
+        opts,
+        Some(&active),
+        &mut out,
+    )?;
+    Ok((active, out))
 }
 
 /// Computes CSR sparse 3D analytical fractional overlap weights.
@@ -1027,4 +1121,903 @@ pub fn mask_rectilinear_3d_sparse_frac(
         cell_indices,
         weights: Some(weights),
     })
+}
+
+/// Prepared quadrilateral cell decomposed into 2 CCW triangles for exact clipping.
+#[derive(Clone, Copy)]
+pub(crate) struct PreparedQuad {
+    pub bbox: BBox,
+    pub tri_a: [(f64, f64); 3],
+    pub tri_b: [(f64, f64); 3],
+    pub tri_a_bbox: BBox,
+    pub tri_b_bbox: BBox,
+    pub area_a: f64,
+    pub area_b: f64,
+    pub total_area: f64,
+    pub interior_pt: (f64, f64),
+    pub center_lat: f64,
+}
+
+#[inline]
+fn tri_cross(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 {
+    (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+}
+
+#[inline]
+fn orient_ccw(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> [(f64, f64); 3] {
+    if tri_cross(a, b, c) < 0.0 {
+        [a, c, b]
+    } else {
+        [a, b, c]
+    }
+}
+
+#[inline]
+fn tri_bbox(t: [(f64, f64); 3]) -> BBox {
+    BBox::new(
+        t[0].0.min(t[1].0).min(t[2].0),
+        t[0].1.min(t[1].1).min(t[2].1),
+        t[0].0.max(t[1].0).max(t[2].0),
+        t[0].1.max(t[1].1).max(t[2].1),
+    )
+}
+
+#[inline]
+pub(crate) fn prepare_quad(v: [(f64, f64); 4], mode: AreaMode) -> Option<PreparedQuad> {
+    for &(x, y) in &v {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+    }
+    let x0 = v[0].0;
+    let y0 = v[0].1;
+    let x1 = x0 + wrap_delta_lon_180(v[1].0 - x0);
+    let y1 = v[1].1;
+    let x2 = x0 + wrap_delta_lon_180(v[2].0 - x0);
+    let y2 = v[2].1;
+    let x3 = x0 + wrap_delta_lon_180(v[3].0 - x0);
+    let y3 = v[3].1;
+
+    let p0 = (x0, y0);
+    let p1 = (x1, y1);
+    let p2 = (x2, y2);
+    let p3 = (x3, y3);
+
+    let c1 = tri_cross(p0, p1, p2);
+    let c2 = tri_cross(p0, p2, p3);
+    let (tri_a, tri_b) = if c1 * c2 >= 0.0 {
+        (orient_ccw(p0, p1, p2), orient_ccw(p0, p2, p3))
+    } else {
+        (orient_ccw(p1, p2, p3), orient_ccw(p1, p3, p0))
+    };
+
+    let area_a = clipped_poly_area(&tri_a, mode);
+    let area_b = clipped_poly_area(&tri_b, mode);
+    let total_area = area_a + area_b;
+    if !total_area.is_finite() || total_area <= 0.0 {
+        return None;
+    }
+
+    let interior_pt = if area_a >= area_b {
+        (
+            (tri_a[0].0 + tri_a[1].0 + tri_a[2].0) / 3.0,
+            (tri_a[0].1 + tri_a[1].1 + tri_a[2].1) / 3.0,
+        )
+    } else {
+        (
+            (tri_b[0].0 + tri_b[1].0 + tri_b[2].0) / 3.0,
+            (tri_b[0].1 + tri_b[1].1 + tri_b[2].1) / 3.0,
+        )
+    };
+
+    let bbox = BBox::new(
+        x0.min(x1).min(x2).min(x3),
+        y0.min(y1).min(y2).min(y3),
+        x0.max(x1).max(x2).max(x3),
+        y0.max(y1).max(y2).max(y3),
+    );
+
+    Some(PreparedQuad {
+        bbox,
+        tri_a,
+        tri_b,
+        tri_a_bbox: tri_bbox(tri_a),
+        tri_b_bbox: tri_bbox(tri_b),
+        area_a,
+        area_b,
+        total_area,
+        interior_pt,
+        center_lat: 0.25 * (y0 + y1 + y2 + y3),
+    })
+}
+
+#[inline]
+pub(crate) fn curvi_quad_vertices(
+    lon_b: &[f64],
+    lat_b: &[f64],
+    b_cols: usize,
+    r: usize,
+    c: usize,
+) -> [(f64, f64); 4] {
+    let i00 = r * b_cols + c;
+    let i01 = i00 + 1;
+    let i10 = (r + 1) * b_cols + c;
+    let i11 = i10 + 1;
+    [
+        (lon_b[i00], lat_b[i00]),
+        (lon_b[i01], lat_b[i01]),
+        (lon_b[i11], lat_b[i11]),
+        (lon_b[i10], lat_b[i10]),
+    ]
+}
+
+#[inline]
+fn clip_ring_half_plane_raw(
+    r_lons: &[f64],
+    r_lats: &[f64],
+    e0: (f64, f64),
+    e1: (f64, f64),
+    output: &mut Vec<(f64, f64)>,
+) {
+    output.clear();
+    let n = r_lons.len();
+    if n < 3 {
+        return;
+    }
+    let dx = e1.0 - e0.0;
+    let dy = e1.1 - e0.1;
+    let mut prev = (r_lons[n - 1], r_lats[n - 1]);
+    let mut f_prev = dx * (prev.1 - e0.1) - dy * (prev.0 - e0.0);
+    for i in 0..n {
+        let curr = (r_lons[i], r_lats[i]);
+        let f_curr = dx * (curr.1 - e0.1) - dy * (curr.0 - e0.0);
+        if f_curr >= 0.0 {
+            if f_prev < 0.0 {
+                let t = (f_prev / (f_prev - f_curr)).clamp(0.0, 1.0);
+                output.push((
+                    prev.0 + t * (curr.0 - prev.0),
+                    prev.1 + t * (curr.1 - prev.1),
+                ));
+            }
+            output.push(curr);
+        } else if f_prev >= 0.0 {
+            let t = (f_prev / (f_prev - f_curr)).clamp(0.0, 1.0);
+            output.push((
+                prev.0 + t * (curr.0 - prev.0),
+                prev.1 + t * (curr.1 - prev.1),
+            ));
+        }
+        prev = curr;
+        f_prev = f_curr;
+    }
+}
+
+#[inline]
+fn clip_buf_half_plane(
+    input: &[(f64, f64)],
+    e0: (f64, f64),
+    e1: (f64, f64),
+    output: &mut Vec<(f64, f64)>,
+) {
+    output.clear();
+    let n = input.len();
+    if n < 3 {
+        return;
+    }
+    let dx = e1.0 - e0.0;
+    let dy = e1.1 - e0.1;
+    let mut prev = input[n - 1];
+    let mut f_prev = dx * (prev.1 - e0.1) - dy * (prev.0 - e0.0);
+    for &curr in input {
+        let f_curr = dx * (curr.1 - e0.1) - dy * (curr.0 - e0.0);
+        if f_curr >= 0.0 {
+            if f_prev < 0.0 {
+                let t = (f_prev / (f_prev - f_curr)).clamp(0.0, 1.0);
+                output.push((
+                    prev.0 + t * (curr.0 - prev.0),
+                    prev.1 + t * (curr.1 - prev.1),
+                ));
+            }
+            output.push(curr);
+        } else if f_prev >= 0.0 {
+            let t = (f_prev / (f_prev - f_curr)).clamp(0.0, 1.0);
+            output.push((
+                prev.0 + t * (curr.0 - prev.0),
+                prev.1 + t * (curr.1 - prev.1),
+            ));
+        }
+        prev = curr;
+        f_prev = f_curr;
+    }
+}
+
+#[inline]
+fn clip_ring_against_triangle<'a>(
+    r_lons: &[f64],
+    r_lats: &[f64],
+    tri: [(f64, f64); 3],
+    delta_x: f64,
+    buf_a: &'a mut Vec<(f64, f64)>,
+    buf_b: &'a mut Vec<(f64, f64)>,
+) -> &'a [(f64, f64)] {
+    let t0 = (tri[0].0 - delta_x, tri[0].1);
+    let t1 = (tri[1].0 - delta_x, tri[1].1);
+    let t2 = (tri[2].0 - delta_x, tri[2].1);
+
+    clip_ring_half_plane_raw(r_lons, r_lats, t0, t1, buf_a);
+    if buf_a.len() < 3 {
+        return &[];
+    }
+    clip_buf_half_plane(buf_a, t1, t2, buf_b);
+    if buf_b.len() < 3 {
+        return &[];
+    }
+    clip_buf_half_plane(buf_b, t2, t0, buf_a);
+    if buf_a.len() < 3 {
+        &[]
+    } else {
+        buf_a.as_slice()
+    }
+}
+
+/// Computes exact fractional overlap (`0.0..=1.0`) between a single `PreparedPart` and a
+/// `PreparedQuad` via interior fast-path and 2-triangle Sutherland–Hodgman clipping.
+#[inline]
+pub(crate) fn eval_quad_part_frac(
+    regions: &PreparedRegions,
+    part: &PreparedPart,
+    quad: &PreparedQuad,
+    opts: MaskOptions,
+    buf_a: &mut Vec<(f64, f64)>,
+    buf_b: &mut Vec<(f64, f64)>,
+) -> f64 {
+    if quad.bbox.max_lat <= part.bbox.min_lat || quad.bbox.min_lat >= part.bbox.max_lat {
+        return 0.0;
+    }
+    let wrap = opts.wrap_lon || part.pole_mode != PoleMode::None;
+    let shifts = lon_wrap_shift_range(
+        part.bbox.min_lon,
+        part.bbox.max_lon,
+        quad.bbox.min_lon,
+        quad.bbox.max_lon,
+        wrap,
+    );
+    if shifts.is_empty() {
+        return 0.0;
+    }
+
+    let spatial = regions.spatial_index();
+
+    // Fast interior/exterior check for non-polar parts when no polygon edge intersects quad bbox.
+    if part.pole_mode == PoleMode::None {
+        let mut any_edge_hits_any_shift = false;
+        for k in shifts.clone() {
+            let delta = (k as f64) * 360.0;
+            let rx0 = quad.bbox.min_lon - delta;
+            let rx1 = quad.bbox.max_lon - delta;
+            if rx1 <= part.bbox.min_lon || rx0 >= part.bbox.max_lon {
+                continue;
+            }
+            if !spatial.part_any_edge_intersects_aabb(
+                part,
+                rx0,
+                quad.bbox.min_lat,
+                rx1,
+                quad.bbox.max_lat,
+            ) {
+                if point_in_nonpolar_part_unwrapped(
+                    spatial,
+                    part,
+                    quad.interior_pt.0 - delta,
+                    quad.interior_pt.1,
+                    EdgeRule::Regionmask,
+                ) {
+                    return 1.0;
+                }
+            } else {
+                any_edge_hits_any_shift = true;
+            }
+        }
+        if !any_edge_hits_any_shift {
+            return 0.0;
+        }
+    }
+
+    let mut area_acc = 0.0_f64;
+    for ring in spatial.part_rings(part) {
+        if ring.bbox.max_lat <= quad.bbox.min_lat || ring.bbox.min_lat >= quad.bbox.max_lat {
+            continue;
+        }
+        let (r_lons, r_lats) = spatial.ring_clip_coords(ring);
+        if r_lons.len() < 3 {
+            continue;
+        }
+        let sign = if ring.is_hole { -1.0 } else { 1.0 };
+
+        for k in shifts.clone() {
+            let delta = (k as f64) * 360.0;
+            let shifted_ring_bbox = ring.bbox.shifted_lon(delta);
+            if !shifted_ring_bbox.intersects(&quad.bbox) {
+                continue;
+            }
+            if quad.area_a > 0.0 && shifted_ring_bbox.intersects(&quad.tri_a_bbox) {
+                let clipped =
+                    clip_ring_against_triangle(r_lons, r_lats, quad.tri_a, delta, buf_a, buf_b);
+                if clipped.len() >= 3 {
+                    area_acc += sign * clipped_poly_area(clipped, opts.area_mode);
+                }
+            }
+            if quad.area_b > 0.0 && shifted_ring_bbox.intersects(&quad.tri_b_bbox) {
+                let clipped =
+                    clip_ring_against_triangle(r_lons, r_lats, quad.tri_b, delta, buf_a, buf_b);
+                if clipped.len() >= 3 {
+                    area_acc += sign * clipped_poly_area(clipped, opts.area_mode);
+                }
+            }
+        }
+    }
+
+    (area_acc / quad.total_area).clamp(0.0, 1.0)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn eval_curvilinear_frac_tile_for_region<T: FracFloat>(
+    regions: &PreparedRegions,
+    p_start: usize,
+    p_end: usize,
+    lon_b: &[f64],
+    lat_b: &[f64],
+    b_cols: usize,
+    n_lon: usize,
+    r0: usize,
+    r1: usize,
+    c0: usize,
+    c1: usize,
+    tile: &CurvilinearTileBox,
+    opts: MaskOptions,
+    buf_a: &mut Vec<(f64, f64)>,
+    buf_b: &mut Vec<(f64, f64)>,
+    strip_out: &mut [T],
+) {
+    if !tile.any_finite {
+        return;
+    }
+    let spatial = regions.spatial_index();
+    let parts = spatial.parts();
+    let rows_in_strip = r1 - r0;
+
+    let mut any_part_intersects = false;
+    for part in &parts[p_start..p_end] {
+        if !tile.intersects_part(part, opts.wrap_lon) {
+            continue;
+        }
+        any_part_intersects = true;
+        if tile.can_fast_fill() && tile_strictly_inside_part(spatial, part, tile.bbox, opts) {
+            for lr in 0..rows_in_strip {
+                let r = r0 + lr;
+                let out_base = lr * n_lon;
+                for c in c0..c1 {
+                    let verts = curvi_quad_vertices(lon_b, lat_b, b_cols, r, c);
+                    if prepare_quad(verts, opts.area_mode).is_some() {
+                        strip_out[out_base + c] = T::from_f64(1.0);
+                    }
+                }
+            }
+            return;
+        }
+    }
+    if !any_part_intersects {
+        return;
+    }
+
+    for lr in 0..rows_in_strip {
+        let r = r0 + lr;
+        let out_base = lr * n_lon;
+        for c in c0..c1 {
+            let verts = curvi_quad_vertices(lon_b, lat_b, b_cols, r, c);
+            let Some(quad) = prepare_quad(verts, opts.area_mode) else {
+                continue;
+            };
+            let mut reg_f = 0.0_f64;
+            for part in &parts[p_start..p_end] {
+                let pf = eval_quad_part_frac(regions, part, &quad, opts, buf_a, buf_b);
+                if pf > 0.0 {
+                    reg_f = (reg_f + pf).clamp(0.0, 1.0);
+                    if reg_f >= 1.0 {
+                        break;
+                    }
+                }
+            }
+            if reg_f > 0.0 {
+                strip_out[out_base + c] = T::from_f64(reg_f);
+            }
+        }
+    }
+}
+
+pub(crate) fn validate_curvilinear_bounds(
+    lon_b: &[f64],
+    lat_b: &[f64],
+    shape: (usize, usize),
+) -> Result<(usize, usize, usize, usize), CoreError> {
+    let (n_lat, n_lon) = shape;
+    let plane = n_lat
+        .checked_mul(n_lon)
+        .ok_or_else(|| CoreError::InvalidGrid("curvilinear grid size overflow".to_string()))?;
+    let b_rows = n_lat + 1;
+    let b_cols = n_lon + 1;
+    let b_len = b_rows
+        .checked_mul(b_cols)
+        .ok_or_else(|| CoreError::InvalidGrid("curvilinear bounds size overflow".to_string()))?;
+    if lon_b.len() != b_len || lat_b.len() != b_len {
+        return Err(CoreError::InvalidGrid(format!(
+            "curvilinear boundary lengths ({}, {}) do not match (n_lat+1, n_lon+1) = ({}, {})",
+            lon_b.len(),
+            lat_b.len(),
+            b_rows,
+            b_cols
+        )));
+    }
+    Ok((n_lat, n_lon, plane, b_cols))
+}
+
+pub(crate) fn precompute_curvilinear_bound_tiles(
+    lon_b: &[f64],
+    lat_b: &[f64],
+    n_lat: usize,
+    n_lon: usize,
+    b_cols: usize,
+) -> (Vec<CurvilinearTileBox>, CurvilinearTileBox, usize) {
+    let n_tile_rows = n_lat.div_ceil(TILE_DIM);
+    let n_tile_cols = n_lon.div_ceil(TILE_DIM);
+    let mut tile_boxes = Vec::with_capacity(n_tile_rows * n_tile_cols);
+    let mut g_min_lon = f64::INFINITY;
+    let mut g_max_lon = f64::NEG_INFINITY;
+    let mut g_min_lat = f64::INFINITY;
+    let mut g_max_lat = f64::NEG_INFINITY;
+    let mut any_straddle = false;
+    let mut any_finite_grid = false;
+
+    for tr in 0..n_tile_rows {
+        let r0 = tr * TILE_DIM;
+        let r1 = (r0 + TILE_DIM).min(n_lat);
+        for tc in 0..n_tile_cols {
+            let c0 = tc * TILE_DIM;
+            let c1 = (c0 + TILE_DIM).min(n_lon);
+            let tb = CurvilinearTileBox::compute(lon_b, lat_b, b_cols, r0, r1 + 1, c0, c1 + 1);
+            if tb.any_finite {
+                any_finite_grid = true;
+                g_min_lon = g_min_lon.min(tb.bbox.min_lon);
+                g_max_lon = g_max_lon.max(tb.bbox.max_lon);
+                g_min_lat = g_min_lat.min(tb.bbox.min_lat);
+                g_max_lat = g_max_lat.max(tb.bbox.max_lat);
+                any_straddle |= tb.straddles_antimeridian;
+            }
+            tile_boxes.push(tb);
+        }
+    }
+
+    let global_box = CurvilinearTileBox {
+        bbox: BBox::new(g_min_lon, g_min_lat, g_max_lon, g_max_lat),
+        all_finite: false,
+        any_finite: any_finite_grid,
+        straddles_antimeridian: any_straddle,
+    };
+    (tile_boxes, global_box, n_tile_cols)
+}
+
+fn mask_curvilinear_3d_frac_generic<T: FracFloat>(
+    regions: &PreparedRegions,
+    lon_b: &[f64],
+    lat_b: &[f64],
+    shape: (usize, usize),
+    opts: MaskOptions,
+) -> Result<Vec<T>, CoreError> {
+    let (_, _, plane, _) = validate_curvilinear_bounds(lon_b, lat_b, shape)?;
+    let total = regions.len().checked_mul(plane).ok_or_else(|| {
+        CoreError::InvalidGrid("3D curvilinear fractional mask size overflow".to_string())
+    })?;
+    let mut out = vec![T::zero(); total];
+    mask_curvilinear_3d_frac_into_generic::<T>(regions, lon_b, lat_b, shape, opts, &mut out)?;
+    Ok(out)
+}
+
+fn mask_curvilinear_3d_frac_into_generic<T: FracFloat>(
+    regions: &PreparedRegions,
+    lon_b: &[f64],
+    lat_b: &[f64],
+    shape: (usize, usize),
+    opts: MaskOptions,
+    out: &mut [T],
+) -> Result<(), CoreError> {
+    let (n_lat, n_lon, plane, b_cols) = validate_curvilinear_bounds(lon_b, lat_b, shape)?;
+    let n_regions = regions.len();
+    let total = n_regions.checked_mul(plane).ok_or_else(|| {
+        CoreError::InvalidGrid("3D curvilinear fractional mask size overflow".to_string())
+    })?;
+    if out.len() != total {
+        return Err(CoreError::InvalidGrid(format!(
+            "output slice length ({}) does not match n_regions * n_lat * n_lon ({})",
+            out.len(),
+            total
+        )));
+    }
+    if total == 0 {
+        return Ok(());
+    }
+
+    let (tile_boxes, global_box, n_tile_cols) =
+        precompute_curvilinear_bound_tiles(lon_b, lat_b, n_lat, n_lon, b_cols);
+    let spatial = regions.spatial_index();
+    let arena = regions.arena();
+    let strip_elems = TILE_DIM * n_lon;
+
+    let region_hits_grid = |p_start: usize, p_end: usize| -> bool {
+        let parts = spatial.parts();
+        (p_start..p_end).any(|p_idx| global_box.intersects_part(&parts[p_idx], opts.wrap_lon))
+    };
+
+    if opts.parallel && n_regions >= 8 {
+        out.par_chunks_exact_mut(plane).enumerate().for_each_init(
+            || (Vec::<(f64, f64)>::new(), Vec::<(f64, f64)>::new()),
+            |(buf_a, buf_b), (reg_idx, plane_out)| {
+                plane_out.fill(T::zero());
+                let rec = &arena.regions[reg_idx];
+                let p_start = rec.part_start as usize;
+                let p_end = p_start + rec.part_count as usize;
+                if !region_hits_grid(p_start, p_end) {
+                    return;
+                }
+                for (tr, strip_out) in plane_out.chunks_mut(strip_elems).enumerate() {
+                    let r0 = tr * TILE_DIM;
+                    let r1 = (r0 + TILE_DIM).min(n_lat);
+                    let tile_row_base = tr * n_tile_cols;
+                    for tc in 0..n_tile_cols {
+                        let c0 = tc * TILE_DIM;
+                        let c1 = (c0 + TILE_DIM).min(n_lon);
+                        let tile = &tile_boxes[tile_row_base + tc];
+                        eval_curvilinear_frac_tile_for_region::<T>(
+                            regions, p_start, p_end, lon_b, lat_b, b_cols, n_lon, r0, r1, c0, c1,
+                            tile, opts, buf_a, buf_b, strip_out,
+                        );
+                    }
+                }
+            },
+        );
+    } else if opts.parallel && plane >= PAR_WORK_THRESHOLD && rayon::current_num_threads() > 1 {
+        for (reg_idx, plane_out) in out.chunks_exact_mut(plane).enumerate() {
+            let rec = &arena.regions[reg_idx];
+            let p_start = rec.part_start as usize;
+            let p_end = p_start + rec.part_count as usize;
+            if !region_hits_grid(p_start, p_end) {
+                let chunk = n_lon.max(4096);
+                plane_out
+                    .par_chunks_mut(chunk)
+                    .for_each(|c| c.fill(T::zero()));
+                continue;
+            }
+            plane_out
+                .par_chunks_mut(strip_elems)
+                .enumerate()
+                .for_each_init(
+                    || (Vec::<(f64, f64)>::new(), Vec::<(f64, f64)>::new()),
+                    |(buf_a, buf_b), (tr, strip_out)| {
+                        strip_out.fill(T::zero());
+                        let r0 = tr * TILE_DIM;
+                        let r1 = (r0 + TILE_DIM).min(n_lat);
+                        let tile_row_base = tr * n_tile_cols;
+                        for tc in 0..n_tile_cols {
+                            let c0 = tc * TILE_DIM;
+                            let c1 = (c0 + TILE_DIM).min(n_lon);
+                            let tile = &tile_boxes[tile_row_base + tc];
+                            eval_curvilinear_frac_tile_for_region::<T>(
+                                regions, p_start, p_end, lon_b, lat_b, b_cols, n_lon, r0, r1, c0,
+                                c1, tile, opts, buf_a, buf_b, strip_out,
+                            );
+                        }
+                    },
+                );
+        }
+    } else {
+        let mut buf_a = Vec::new();
+        let mut buf_b = Vec::new();
+        for (reg_idx, plane_out) in out.chunks_exact_mut(plane).enumerate() {
+            plane_out.fill(T::zero());
+            let rec = &arena.regions[reg_idx];
+            let p_start = rec.part_start as usize;
+            let p_end = p_start + rec.part_count as usize;
+            if !region_hits_grid(p_start, p_end) {
+                continue;
+            }
+            for (tr, strip_out) in plane_out.chunks_mut(strip_elems).enumerate() {
+                let r0 = tr * TILE_DIM;
+                let r1 = (r0 + TILE_DIM).min(n_lat);
+                let tile_row_base = tr * n_tile_cols;
+                for tc in 0..n_tile_cols {
+                    let c0 = tc * TILE_DIM;
+                    let c1 = (c0 + TILE_DIM).min(n_lon);
+                    let tile = &tile_boxes[tile_row_base + tc];
+                    eval_curvilinear_frac_tile_for_region::<T>(
+                        regions, p_start, p_end, lon_b, lat_b, b_cols, n_lon, r0, r1, c0, c1, tile,
+                        opts, &mut buf_a, &mut buf_b, strip_out,
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn mask_curvilinear_3d_frac_active_generic<T: FracFloat>(
+    regions: &PreparedRegions,
+    lon_b: &[f64],
+    lat_b: &[f64],
+    shape: (usize, usize),
+    opts: MaskOptions,
+) -> Result<(Vec<usize>, Vec<T>), CoreError> {
+    let (n_lat, n_lon, plane, b_cols) = validate_curvilinear_bounds(lon_b, lat_b, shape)?;
+    let n_regions = regions.len();
+    if n_regions == 0 || plane == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let (tile_boxes, global_box, n_tile_cols) =
+        precompute_curvilinear_bound_tiles(lon_b, lat_b, n_lat, n_lon, b_cols);
+    let spatial = regions.spatial_index();
+    let arena = regions.arena();
+    let strip_elems = TILE_DIM * n_lon;
+
+    let candidate_regions: Vec<usize> = (0..n_regions)
+        .filter(|&r| {
+            let rec = &arena.regions[r];
+            let p_start = rec.part_start as usize;
+            let p_end = p_start + rec.part_count as usize;
+            let parts = spatial.parts();
+            (p_start..p_end).any(|p_idx| global_box.intersects_part(&parts[p_idx], opts.wrap_lon))
+        })
+        .collect();
+
+    if candidate_regions.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let eval_region = |reg_idx: usize,
+                       buf_a: &mut Vec<(f64, f64)>,
+                       buf_b: &mut Vec<(f64, f64)>|
+     -> Option<(usize, Vec<T>)> {
+        let rec = &arena.regions[reg_idx];
+        let p_start = rec.part_start as usize;
+        let p_end = p_start + rec.part_count as usize;
+        let mut plane_buf = vec![T::zero(); plane];
+        let mut any_hit = false;
+        for (tr, strip_out) in plane_buf.chunks_mut(strip_elems).enumerate() {
+            let r0 = tr * TILE_DIM;
+            let r1 = (r0 + TILE_DIM).min(n_lat);
+            let tile_row_base = tr * n_tile_cols;
+            for tc in 0..n_tile_cols {
+                let c0 = tc * TILE_DIM;
+                let c1 = (c0 + TILE_DIM).min(n_lon);
+                let tile = &tile_boxes[tile_row_base + tc];
+                eval_curvilinear_frac_tile_for_region::<T>(
+                    regions, p_start, p_end, lon_b, lat_b, b_cols, n_lon, r0, r1, c0, c1, tile,
+                    opts, buf_a, buf_b, strip_out,
+                );
+            }
+            if !any_hit && strip_out.iter().any(|v| v.is_pos()) {
+                any_hit = true;
+            }
+        }
+        if any_hit {
+            Some((reg_idx, plane_buf))
+        } else {
+            None
+        }
+    };
+
+    let active_planes: Vec<(usize, Vec<T>)> = if opts.parallel && candidate_regions.len() >= 8 {
+        candidate_regions
+            .par_iter()
+            .map_init(
+                || (Vec::<(f64, f64)>::new(), Vec::<(f64, f64)>::new()),
+                |(buf_a, buf_b), &reg_idx| eval_region(reg_idx, buf_a, buf_b),
+            )
+            .flatten()
+            .collect()
+    } else {
+        let mut buf_a = Vec::new();
+        let mut buf_b = Vec::new();
+        candidate_regions
+            .iter()
+            .filter_map(|&reg_idx| eval_region(reg_idx, &mut buf_a, &mut buf_b))
+            .collect()
+    };
+
+    if active_planes.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    if active_planes.len() == 1 {
+        let (idx, buf) = active_planes.into_iter().next().unwrap();
+        return Ok((vec![idx], buf));
+    }
+
+    let active_indices: Vec<usize> = active_planes.iter().map(|(i, _)| *i).collect();
+    let total = active_planes.len().checked_mul(plane).ok_or_else(|| {
+        CoreError::InvalidGrid("3D active curvilinear fractional mask size overflow".to_string())
+    })?;
+    let mut packed = vec![T::zero(); total];
+    if opts.parallel && total >= PAR_WORK_THRESHOLD && rayon::current_num_threads() > 1 {
+        packed
+            .par_chunks_exact_mut(plane)
+            .zip(active_planes.par_iter())
+            .for_each(|(dst, (_, src))| dst.copy_from_slice(src));
+    } else {
+        for (dst, (_, src)) in packed.chunks_exact_mut(plane).zip(active_planes.iter()) {
+            dst.copy_from_slice(src);
+        }
+    }
+    Ok((active_indices, packed))
+}
+
+/// Computes dense 3D `(region, n_lat, n_lon)` `f32` analytical fractional overlap over 2D curvilinear
+/// cell bounds `(lon_b, lat_b)` of shape `(n_lat + 1, n_lon + 1)`.
+pub fn mask_curvilinear_3d_frac(
+    regions: &PreparedRegions,
+    lon_b: &[f64],
+    lat_b: &[f64],
+    shape: (usize, usize),
+    opts: MaskOptions,
+) -> Result<Vec<f32>, CoreError> {
+    mask_curvilinear_3d_frac_generic::<f32>(regions, lon_b, lat_b, shape, opts)
+}
+
+/// Computes dense 3D `(region, n_lat, n_lon)` `f32` analytical fractional overlap over 2D curvilinear
+/// cell bounds `(lon_b, lat_b)` directly into caller-allocated `out`.
+pub fn mask_curvilinear_3d_frac_into(
+    regions: &PreparedRegions,
+    lon_b: &[f64],
+    lat_b: &[f64],
+    shape: (usize, usize),
+    opts: MaskOptions,
+    out: &mut [f32],
+) -> Result<(), CoreError> {
+    mask_curvilinear_3d_frac_into_generic::<f32>(regions, lon_b, lat_b, shape, opts, out)
+}
+
+/// Computes native `f64` dense 3D `(region, n_lat, n_lon)` analytical fractional overlap over 2D
+/// curvilinear cell bounds `(lon_b, lat_b)` of shape `(n_lat + 1, n_lon + 1)`.
+pub fn mask_curvilinear_3d_frac_f64(
+    regions: &PreparedRegions,
+    lon_b: &[f64],
+    lat_b: &[f64],
+    shape: (usize, usize),
+    opts: MaskOptions,
+) -> Result<Vec<f64>, CoreError> {
+    mask_curvilinear_3d_frac_generic::<f64>(regions, lon_b, lat_b, shape, opts)
+}
+
+/// Computes native `f64` dense 3D `(region, n_lat, n_lon)` analytical fractional overlap over 2D
+/// curvilinear cell bounds `(lon_b, lat_b)` directly into caller-allocated `out`.
+pub fn mask_curvilinear_3d_frac_f64_into(
+    regions: &PreparedRegions,
+    lon_b: &[f64],
+    lat_b: &[f64],
+    shape: (usize, usize),
+    opts: MaskOptions,
+    out: &mut [f64],
+) -> Result<(), CoreError> {
+    mask_curvilinear_3d_frac_into_generic::<f64>(regions, lon_b, lat_b, shape, opts, out)
+}
+
+/// Computes `f32` analytical 3D `(active_region, n_lat, n_lon)` fractional overlap over 2D
+/// curvilinear cell bounds (`drop=True` fast-path).
+pub fn mask_curvilinear_3d_frac_active(
+    regions: &PreparedRegions,
+    lon_b: &[f64],
+    lat_b: &[f64],
+    shape: (usize, usize),
+    opts: MaskOptions,
+) -> Result<(Vec<usize>, Vec<f32>), CoreError> {
+    mask_curvilinear_3d_frac_active_generic::<f32>(regions, lon_b, lat_b, shape, opts)
+}
+
+/// Computes native `f64` analytical 3D `(active_region, n_lat, n_lon)` fractional overlap over 2D
+/// curvilinear cell bounds (`drop=True` fast-path).
+pub fn mask_curvilinear_3d_frac_f64_active(
+    regions: &PreparedRegions,
+    lon_b: &[f64],
+    lat_b: &[f64],
+    shape: (usize, usize),
+    opts: MaskOptions,
+) -> Result<(Vec<usize>, Vec<f64>), CoreError> {
+    mask_curvilinear_3d_frac_active_generic::<f64>(regions, lon_b, lat_b, shape, opts)
+}
+
+/// Computes native `f64` analytical 2D `(region, n_cells)` fractional overlap from explicit
+/// per-cell quadrilateral corners `quads` (`n_cells * 8` flat `[lon0, lat0, ..., lon3, lat3]`)
+/// directly into caller-allocated `out`.
+pub fn mask_quads_3d_frac_f64_into(
+    regions: &PreparedRegions,
+    quads: &[f64],
+    n_cells: usize,
+    opts: MaskOptions,
+    out: &mut [f64],
+) -> Result<(), CoreError> {
+    let expected_quads = n_cells
+        .checked_mul(8)
+        .ok_or_else(|| CoreError::InvalidGrid("quads length overflow".to_string()))?;
+    if quads.len() != expected_quads {
+        return Err(CoreError::InvalidGrid(format!(
+            "quads length ({}) does not match n_cells * 8 ({})",
+            quads.len(),
+            expected_quads
+        )));
+    }
+    let n_regions = regions.len();
+    let total = n_regions
+        .checked_mul(n_cells)
+        .ok_or_else(|| CoreError::InvalidGrid("quads fractional mask size overflow".to_string()))?;
+    if out.len() != total {
+        return Err(CoreError::InvalidGrid(format!(
+            "output slice length ({}) does not match n_regions * n_cells ({})",
+            out.len(),
+            total
+        )));
+    }
+    if total == 0 {
+        return Ok(());
+    }
+
+    let spatial = regions.spatial_index();
+    let arena = regions.arena();
+    let eval_region = |reg_idx: usize,
+                       plane_out: &mut [f64],
+                       buf_a: &mut Vec<(f64, f64)>,
+                       buf_b: &mut Vec<(f64, f64)>| {
+        plane_out.fill(0.0);
+        let rec = &arena.regions[reg_idx];
+        let p_start = rec.part_start as usize;
+        let p_end = p_start + rec.part_count as usize;
+        let parts = spatial.parts();
+        for (c, dst) in plane_out.iter_mut().enumerate().take(n_cells) {
+            let base = c * 8;
+            let verts = [
+                (quads[base], quads[base + 1]),
+                (quads[base + 2], quads[base + 3]),
+                (quads[base + 4], quads[base + 5]),
+                (quads[base + 6], quads[base + 7]),
+            ];
+            let Some(quad) = prepare_quad(verts, opts.area_mode) else {
+                continue;
+            };
+            let mut reg_f = 0.0_f64;
+            for part in &parts[p_start..p_end] {
+                let pf = eval_quad_part_frac(regions, part, &quad, opts, buf_a, buf_b);
+                if pf > 0.0 {
+                    reg_f = (reg_f + pf).clamp(0.0, 1.0);
+                    if reg_f >= 1.0 {
+                        break;
+                    }
+                }
+            }
+            *dst = reg_f;
+        }
+    };
+
+    if opts.parallel && n_regions >= 4 && n_cells >= 256 {
+        out.par_chunks_exact_mut(n_cells).enumerate().for_each_init(
+            || (Vec::<(f64, f64)>::new(), Vec::<(f64, f64)>::new()),
+            |(buf_a, buf_b), (reg_idx, plane_out)| {
+                eval_region(reg_idx, plane_out, buf_a, buf_b);
+            },
+        );
+    } else {
+        let mut buf_a = Vec::new();
+        let mut buf_b = Vec::new();
+        for (reg_idx, plane_out) in out.chunks_exact_mut(n_cells).enumerate() {
+            eval_region(reg_idx, plane_out, &mut buf_a, &mut buf_b);
+        }
+    }
+    Ok(())
 }

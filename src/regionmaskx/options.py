@@ -9,10 +9,11 @@ from typing import Any
 _OPTIONS: dict[str, Any] = {
     "display_max_rows": 10,
     "cache_dir": None,
-    "data_dir": os.environ.get("REGIONMASKX_DATA_DIR") or None,
+    "data_dir": None,
     "mask_dtype": "int16",
     "parallel": True,
 }
+_DATA_DIR_EXPLICIT = False
 
 _VALID_MASK_DTYPES = frozenset({"int16", "int32", "float64", "auto"})
 
@@ -41,23 +42,32 @@ def _validate_option(key: str, value: Any) -> Any:
 
 def get_options() -> dict[str, Any]:
     """Return a copy of the current global regionmaskx options."""
-    return dict(_OPTIONS)
+    out = dict(_OPTIONS)
+    if not _DATA_DIR_EXPLICIT:
+        out["data_dir"] = os.environ.get("REGIONMASKX_DATA_DIR") or None
+    return out
 
 
 class set_options:
     """Set regionmaskx global options permanently or within a ``with`` context."""
 
-    __slots__ = ("_old",)
+    __slots__ = ("_old", "_old_data_dir_explicit")
 
     def __init__(self, **kwargs: Any) -> None:
+        global _DATA_DIR_EXPLICIT
         self._old: dict[str, Any] = {}
+        self._old_data_dir_explicit = _DATA_DIR_EXPLICIT
         for key, value in kwargs.items():
             validated = _validate_option(key, value)
             self._old[key] = _OPTIONS[key]
             _OPTIONS[key] = validated
+            if key == "data_dir":
+                _DATA_DIR_EXPLICIT = value is not None
 
     def __enter__(self) -> set_options:
         return self
 
     def __exit__(self, *args: Any) -> None:
+        global _DATA_DIR_EXPLICIT
         _OPTIONS.update(self._old)
+        _DATA_DIR_EXPLICIT = self._old_data_dir_explicit

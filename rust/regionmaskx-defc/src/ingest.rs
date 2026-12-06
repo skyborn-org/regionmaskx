@@ -191,21 +191,17 @@ pub fn compile_dataset(
             part_rings.push(ext_ring);
 
             for hole in raw_part.holes {
-                let hole_ring = match QuantizedRing::from_coords(
-                    &hole.lons,
-                    &hole.lats,
-                    true,
-                    quant_scale,
-                ) {
-                    Ok(ring) => ring,
-                    Err(FormatError::InvalidRing(msg))
-                        if msg.contains("collapsed below 3 distinct quantized vertices")
-                            && hole.lons.len() >= 3 =>
-                    {
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                };
+                let hole_ring =
+                    match QuantizedRing::from_coords(&hole.lons, &hole.lats, true, quant_scale) {
+                        Ok(ring) => ring,
+                        Err(FormatError::InvalidRing(msg))
+                            if msg.contains("collapsed below 3 distinct quantized vertices")
+                                && hole.lons.len() >= 3 =>
+                        {
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
                 part_bbox = union_bbox_q(part_bbox, hole_ring.bbox_q);
                 let (h_area, h_c) = hole_ring.signed_area_and_centroid_q();
                 let h_abs_area = h_area.abs();
@@ -987,9 +983,10 @@ struct WkbCursor<'a> {
 
 impl<'a> WkbCursor<'a> {
     fn read_u8(&mut self) -> Result<u8, FormatError> {
-        let &b = self.bytes.get(self.pos).ok_or_else(|| {
-            FormatError::InvalidRing("unexpected EOF in WKB stream".to_string())
-        })?;
+        let &b = self
+            .bytes
+            .get(self.pos)
+            .ok_or_else(|| FormatError::InvalidRing("unexpected EOF in WKB stream".to_string()))?;
         self.pos += 1;
         Ok(b)
     }
@@ -1219,7 +1216,13 @@ fn compile_static_polygon_table(
             }],
         });
     }
-    compile_dataset(dataset_id, upstream_version, "EPSG:4326", quant_scale, regions)
+    compile_dataset(
+        dataset_id,
+        upstream_version,
+        "EPSG:4326",
+        quant_scale,
+        regions,
+    )
 }
 
 /// Validates and summarizes quantization scale precision without mutating data.

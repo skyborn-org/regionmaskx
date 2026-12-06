@@ -256,8 +256,9 @@ fn cmd_verify(in_path: &Path) {
     };
     let bundle = EncodedRegistryBundle::from_zstd(&raw).expect("RMXR verification failed");
     for ds in &bundle.datasets {
-        ds.validate()
-            .unwrap_or_else(|e| panic!("dataset `{}` validation failed: {e}", ds.header.dataset_id));
+        ds.validate().unwrap_or_else(|e| {
+            panic!("dataset `{}` validation failed: {e}", ds.header.dataset_id)
+        });
     }
     println!(
         "VERIFIED OK: {} (version={}, {} bytes, {} datasets)",
@@ -293,15 +294,13 @@ fn cmd_compile_manifest(
             }
             ManifestDatasetEntry::Shapefile(spec) => {
                 let opts = spec.to_ingest_options();
-                compile_shapefile(Path::new(&spec.path), &opts).unwrap_or_else(|e| {
-                    panic!("failed to compile shapefile `{}`: {e}", spec.path)
-                })
+                compile_shapefile(Path::new(&spec.path), &opts)
+                    .unwrap_or_else(|e| panic!("failed to compile shapefile `{}`: {e}", spec.path))
             }
             ManifestDatasetEntry::Geojson(spec) => {
                 let opts = spec.to_ingest_options();
-                compile_geojson_file(Path::new(&spec.path), &opts).unwrap_or_else(|e| {
-                    panic!("failed to compile geojson `{}`: {e}", spec.path)
-                })
+                compile_geojson_file(Path::new(&spec.path), &opts)
+                    .unwrap_or_else(|e| panic!("failed to compile geojson `{}`: {e}", spec.path))
             }
         };
         datasets.push(ds);
@@ -334,7 +333,11 @@ fn cmd_compile_manifest(
         format_version,
         bytes.len(),
         decoded.datasets.len(),
-        decoded.datasets.iter().map(|d| d.regions.len()).sum::<usize>()
+        decoded
+            .datasets
+            .iter()
+            .map(|d| d.regions.len())
+            .sum::<usize>()
     );
 }
 
@@ -369,7 +372,11 @@ fn cmd_repack(
         format_version,
         bytes.len(),
         decoded.datasets.len(),
-        decoded.datasets.iter().map(|d| d.regions.len()).sum::<usize>()
+        decoded
+            .datasets
+            .iter()
+            .map(|d| d.regions.len())
+            .sum::<usize>()
     );
 }
 

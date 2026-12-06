@@ -195,7 +195,8 @@ impl RegionSpatialIndex {
                     any_antimeridian = true;
                 }
 
-                let unwrapped_xs = unwrap_ring_lons_with_pole(xs_slice, ring_pole != PoleMode::None);
+                let unwrapped_xs =
+                    unwrap_ring_lons_with_pole(xs_slice, ring_pole != PoleMode::None);
                 let ring_edge_start = edges.len() as u32;
                 let clip_v_start = clip_lons.len() as u32;
 
@@ -238,8 +239,7 @@ impl RegionSpatialIndex {
                             PoleMode::North => 90.0,
                             PoleMode::South => -90.0,
                             PoleMode::Both => {
-                                let mean_y =
-                                    ys_slice.iter().sum::<f64>() / (ys_slice.len() as f64);
+                                let mean_y = ys_slice.iter().sum::<f64>() / (ys_slice.len() as f64);
                                 if mean_y >= 0.0 {
                                     90.0
                                 } else {
@@ -330,58 +330,60 @@ impl RegionSpatialIndex {
             // Build Y-slab edge index for this part.
             let slab_offset_start = slab_offsets.len() as u32;
             let n_edges_usize = p_edge_len as usize;
-            let (slab_count, slab_lat_min, slab_inv_height) =
-                if n_edges_usize > Y_SLAB_EDGE_THRESHOLD && p_bbox.max_lat > p_bbox.min_lat {
-                    let s_count = (n_edges_usize / 16).clamp(8, MAX_Y_SLABS);
-                    let lat_span = p_bbox.max_lat - p_bbox.min_lat;
-                    let inv_h = (s_count as f64) / lat_span;
-                    let slab_h = lat_span / (s_count as f64);
+            let (slab_count, slab_lat_min, slab_inv_height) = if n_edges_usize
+                > Y_SLAB_EDGE_THRESHOLD
+                && p_bbox.max_lat > p_bbox.min_lat
+            {
+                let s_count = (n_edges_usize / 16).clamp(8, MAX_Y_SLABS);
+                let lat_span = p_bbox.max_lat - p_bbox.min_lat;
+                let inv_h = (s_count as f64) / lat_span;
+                let slab_h = lat_span / (s_count as f64);
 
-                    let mut counts = vec![0u32; s_count];
-                    let part_edges = &edges[(p_edge_start as usize)..(edges.len())];
-                    for e in part_edges {
-                        let s0 = (((e.y_min - p_bbox.min_lat) * inv_h).floor() as isize)
-                            .clamp(0, (s_count - 1) as isize) as usize;
-                        let s1 = (((e.y_max - p_bbox.min_lat) * inv_h).floor() as isize)
-                            .clamp(0, (s_count - 1) as isize) as usize;
-                        for c in &mut counts[s0..=s1] {
-                            *c += 1;
-                        }
+                let mut counts = vec![0u32; s_count];
+                let part_edges = &edges[(p_edge_start as usize)..(edges.len())];
+                for e in part_edges {
+                    let s0 = (((e.y_min - p_bbox.min_lat) * inv_h).floor() as isize)
+                        .clamp(0, (s_count - 1) as isize) as usize;
+                    let s1 = (((e.y_max - p_bbox.min_lat) * inv_h).floor() as isize)
+                        .clamp(0, (s_count - 1) as isize) as usize;
+                    for c in &mut counts[s0..=s1] {
+                        *c += 1;
                     }
+                }
 
-                    let base = slab_edge_ids.len() as u32;
-                    let mut running = base;
-                    for &c in &counts {
-                        slab_offsets.push(running);
-                        running += c;
-                    }
+                let base = slab_edge_ids.len() as u32;
+                let mut running = base;
+                for &c in &counts {
                     slab_offsets.push(running);
+                    running += c;
+                }
+                slab_offsets.push(running);
 
-                    let total_refs = (running - base) as usize;
-                    slab_edge_ids.resize(base as usize + total_refs, 0);
-                    let mut write_pos: Vec<u32> = slab_offsets
-                        [(slab_offset_start as usize)..(slab_offset_start as usize + s_count)]
-                        .to_vec();
+                let total_refs = (running - base) as usize;
+                slab_edge_ids.resize(base as usize + total_refs, 0);
+                let mut write_pos: Vec<u32> = slab_offsets
+                    [(slab_offset_start as usize)..(slab_offset_start as usize + s_count)]
+                    .to_vec();
 
-                    for (local_e_idx, e) in part_edges.iter().enumerate() {
-                        let global_e_idx = p_edge_start + (local_e_idx as u32);
-                        let s0 = (((e.y_min - p_bbox.min_lat) * inv_h).floor() as isize)
-                            .clamp(0, (s_count - 1) as isize) as usize;
-                        let s1 = (((e.y_max - p_bbox.min_lat) * inv_h).floor() as isize)
-                            .clamp(0, (s_count - 1) as isize) as usize;
-                        // Adjust if exact boundary touches slab border.
-                        let _ = slab_h;
-                        for wp in &mut write_pos[s0..=s1] {
-                            let pos = *wp as usize;
-                            slab_edge_ids[pos] = global_e_idx;
-                            *wp += 1;
-                        }
+                for (local_e_idx, e) in part_edges.iter().enumerate() {
+                    let global_e_idx = p_edge_start + (local_e_idx as u32);
+                    let s0 = (((e.y_min - p_bbox.min_lat) * inv_h).floor() as isize)
+                        .clamp(0, (s_count - 1) as isize) as usize;
+                    let s1 = (((e.y_max - p_bbox.min_lat) * inv_h).floor() as isize)
+                        .clamp(0, (s_count - 1) as isize) as usize;
+                    // Adjust if exact boundary touches slab border.
+                    let _ = slab_h;
+                    for wp in &mut write_pos[s0..=s1] {
+                        let pos = *wp as usize;
+                        slab_edge_ids[pos] = global_e_idx;
+                        *wp += 1;
                     }
+                }
 
-                    (s_count as u32, p_bbox.min_lat, inv_h)
-                } else {
-                    (0, p_bbox.min_lat, 0.0)
-                };
+                (s_count as u32, p_bbox.min_lat, inv_h)
+            } else {
+                (0, p_bbox.min_lat, 0.0)
+            };
 
             if effective_pole != PoleMode::None {
                 polar_parts.push(part_idx as u32);

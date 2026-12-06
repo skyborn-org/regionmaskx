@@ -1,0 +1,101 @@
+name: Sync Upstream Region Packs
+
+on:
+  schedule:
+    - cron: "0 4 1 * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Compile and inspect diff without modifying tracked assets"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Build regionmaskx-defc & sync RMXR v2 region packs
+        shell: bash
+        env:
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          set -euo pipefail
+          cargo build --release -p regionmaskx-defc --bin regionmaskx-defc
+          DEFC_BIN="target/release/regionmaskx-defc"
+          EXTRA_ARGS=()
+          if [ "$DRY_RUN" = "true" ]; then
+            EXTRA_ARGS+=(--dry-run)
+          fi
+          python3 -B tools/update_region_packs.py \
+            --format-version 2 \
+            --max-bytes 1572864 \
+            --defc-bin "$DEFC_BIN" \
+            "${EXTRA_ARGS[@]}"
+
+      - name: Enforce RMXR v2 format & 1.5 MiB asset budget
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import pathlib, struct
+          asset = pathlib.Path("rust/regionmaskx-registry/assets/builtin-regions.rmx.zst")
+          assert asset.is_file(), f"Missing embedded pack: {asset}"
+          size = asset.stat().st_size
+          assert size <= 1_572_864, f"Asset exceeds 1.5 MiB budget: {size} bytes"
+          raw = asset.read_bytes()
+          assert raw[:4] == b"RMXR", f"Invalid magic header: {raw[:4]!r}"
+          version = struct.unpack_from("<H", raw, 4)[0]
+          assert version == 2, f"Expected RMXR v2, found version={version}"
+          print(f"RMXR_V2_BUDGET_OK size={size} bytes ({size / 1048576:.2f} MiB)")
+          PY
+
+      - name: Verify Rust tests & Python linter
+        shell: bash
+        run: |
+          set -euo pipefail
+          RUSTFLAGS="-D warnings" cargo test --release --workspace
+          python3 -B -m pip install --no-cache-dir ruff numpy pytest maturin
+          ruff check src tests tools
+          maturin build --release --out "$RUNNER_TEMP/wheels" -i "$(command -v python3)"
+          WHL=$(find "$RUNNER_TEMP/wheels" -name 'regionmaskx-*.whl' | head -n 1)
+          python3 -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
+          python3 -B -m pytest -p no:cacheprovider -v tests/
+
+      - name: Open or update upstream region pack PR
+        if: inputs.dry_run != true
+        uses: peter-evans/create-pull-request@v8
+        with:
+          branch: chore/sync-region-packs
+          delete-branch: true
+          add-paths: |
+            rust/regionmaskx-registry/assets/builtin-regions.rmx.zst
+          commit-message: "chore(registry): sync built-in RMXR v2 region packs"
+          title: "chore(registry): sync built-in RMXR v2 region packs"
+          body: |
+            Automated monthly synchronization of upstream IPCC AR6 WGI v4 and Natural Earth (`v5.1.2` / `v5.0.0`) boundary packs.
+
+            - Compiled `rust/regionmaskx-registry/assets/builtin-regions.rmx.zst` in **RMXR v2** format (`<= 1.5 MiB` budget verified)
+            - Verified `cargo test --release --workspace`, `ruff check`, and `pytest -p no:cacheprovider`
+          labels: |
+            dependencies
+            upstream-sync
