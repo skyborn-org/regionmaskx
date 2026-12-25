@@ -352,23 +352,32 @@ def _is_multi_spatial_chunk(da_ordered: Any, grid: GridCoords) -> bool:
     return any(len(c) > 1 for c in chunks[-sdim:])
 
 
-def _coerce_reduction_array(raw: Any) -> NDArray[np.float32] | NDArray[np.float64]:
-    """Convert numeric or MaskedArray input into float32/float64 with masked entries as NaN."""
+def _coerce_reduction_array(
+    raw: Any,
+    grid: GridCoords | None = None,
+    n_cells: int | None = None,
+) -> NDArray[np.float32] | NDArray[np.float64]:
+    """Convert numeric or MaskedArray input into float32/float64 and optionally flatten N-D grids."""
     if isinstance(raw, np.ma.MaskedArray):
         if np.ma.is_masked(raw) and np.any(np.ma.getmaskarray(raw)):
-            if raw.dtype == np.float32:
-                return np.ascontiguousarray(
-                    np.ma.filled(raw.astype(np.float32, copy=False), np.nan), dtype=np.float32
-                )
-            return np.ascontiguousarray(
-                np.ma.filled(raw.astype(np.float64, copy=False), np.nan), dtype=np.float64
+            is_f32 = raw.dtype == np.float32
+            dtype_t: Any = np.float32 if is_f32 else np.float64
+            filled: NDArray[Any] = np.ascontiguousarray(
+                np.ma.filled(raw.astype(dtype_t, copy=False), np.nan), dtype=dtype_t
             )
-        arr = np.asarray(np.ma.getdata(raw))
+        else:
+            arr = np.asarray(np.ma.getdata(raw))
+            is_f32 = arr.dtype == np.float32
+            filled = np.asarray(arr, dtype=np.float32 if is_f32 else np.float64)
     else:
         arr = np.asarray(raw)
-    if arr.dtype == np.float32:
-        return np.asarray(arr, dtype=np.float32)
-    return np.asarray(arr, dtype=np.float64)
+        is_f32 = arr.dtype == np.float32
+        filled = np.asarray(arr, dtype=np.float32 if is_f32 else np.float64)
+    if grid is not None and grid.kind == "nd" and grid.spatial_shape is not None:
+        cells = grid.lon.size if n_cells is None else n_cells
+        n_lead = filled.ndim - len(grid.spatial_shape)
+        filled = filled.reshape((*filled.shape[:n_lead], cells))
+    return np.asarray(filled, dtype=np.float32) if is_f32 else np.asarray(filled, dtype=np.float64)
 
 
 def _coerce_categorical_array(raw: Any, nodata: int | None) -> tuple[NDArray[Any], int | None]:
@@ -1439,10 +1448,7 @@ class ReductionPlan:
             )
             return set_region_indexes(res) if index_coords else res
 
-        arr_np = _coerce_reduction_array(da_ordered.data)
-        if self._grid.kind == "nd" and self._grid.spatial_shape is not None:
-            n_lead = arr_np.ndim - len(self._grid.spatial_shape)
-            arr_np = np.reshape(arr_np, (*arr_np.shape[:n_lead], self._rs_plan.n_cells))
+        arr_np = _coerce_reduction_array(da_ordered.data, self._grid, self._rs_plan.n_cells)
         out = self._rs_plan.reduce(
             arr_np, kind=kind, ddof=ddof, q=q, min_valid_frac=mvf, parallel=parallel
         )
@@ -1515,10 +1521,7 @@ class ReductionPlan:
             )
             return set_region_indexes(ds_res) if index_coords else ds_res
 
-        arr_np = _coerce_reduction_array(da_ordered.data)
-        if self._grid.kind == "nd" and self._grid.spatial_shape is not None:
-            n_lead = arr_np.ndim - len(self._grid.spatial_shape)
-            arr_np = np.reshape(arr_np, (*arr_np.shape[:n_lead], self._rs_plan.n_cells))
+        arr_np = _coerce_reduction_array(da_ordered.data, self._grid, self._rs_plan.n_cells)
         raw = self._rs_plan.reduce_multi(
             arr_np, rust_kinds, ddof=ddof, min_valid_frac=mvf, parallel=parallel
         )
@@ -1658,10 +1661,7 @@ class ReductionPlan:
             raise TypeError(
                 "Pass an xarray.DataArray wrapping the Dask array (with matching dims) to reduce lazily"
             )
-        arr_np = _coerce_reduction_array(data)
-        if self._grid.kind == "nd" and self._grid.spatial_shape is not None:
-            n_lead = arr_np.ndim - len(self._grid.spatial_shape)
-            arr_np = np.reshape(arr_np, (*arr_np.shape[:n_lead], self._rs_plan.n_cells))
+        arr_np = _coerce_reduction_array(data, self._grid, self._rs_plan.n_cells)
         parallel = bool(get_options()["parallel"])
         out = self._rs_plan.reduce(
             arr_np, kind=kind, ddof=ddof, q=q, min_valid_frac=mvf, parallel=parallel
@@ -1742,10 +1742,7 @@ class ReductionPlan:
             raise TypeError(
                 "Pass an xarray.DataArray wrapping the Dask array (with matching dims) to reduce lazily"
             )
-        arr_np = _coerce_reduction_array(data)
-        if self._grid.kind == "nd" and self._grid.spatial_shape is not None:
-            n_lead = arr_np.ndim - len(self._grid.spatial_shape)
-            arr_np = np.reshape(arr_np, (*arr_np.shape[:n_lead], self._rs_plan.n_cells))
+        arr_np = _coerce_reduction_array(data, self._grid, self._rs_plan.n_cells)
         parallel = bool(get_options()["parallel"])
         raw = self._rs_plan.reduce_multi(
             arr_np, rust_kinds, ddof=ddof, min_valid_frac=mvf, parallel=parallel
@@ -2061,10 +2058,7 @@ class ReductionPlan:
         if is_dask_collection(da):
             da = da.compute()
         da_ordered, lead_dims = self._order_xarray_for_plan(da)
-        arr_np = _coerce_reduction_array(da_ordered.data)
-        if self._grid.kind == "nd" and self._grid.spatial_shape is not None:
-            n_lead = arr_np.ndim - len(self._grid.spatial_shape)
-            arr_np = np.reshape(arr_np, (*arr_np.shape[:n_lead], self._rs_plan.n_cells))
+        arr_np = _coerce_reduction_array(da_ordered.data, self._grid, self._rs_plan.n_cells)
         parallel = bool(get_options()["parallel"])
         vals, flat_idx = self._rs_plan.reduce_arg_extrema(
             arr_np, is_max=is_max, min_valid_frac=mvf, parallel=parallel
@@ -2152,10 +2146,7 @@ class ReductionPlan:
             raise TypeError(
                 "Pass an xarray.DataArray wrapping the Dask array (with matching dims) to reduce lazily"
             )
-        arr_np = _coerce_reduction_array(data)
-        if self._grid.kind == "nd" and self._grid.spatial_shape is not None:
-            n_lead = arr_np.ndim - len(self._grid.spatial_shape)
-            arr_np = np.reshape(arr_np, (*arr_np.shape[:n_lead], self._rs_plan.n_cells))
+        arr_np = _coerce_reduction_array(data, self._grid, self._rs_plan.n_cells)
         parallel = bool(get_options()["parallel"])
         vals, flat_idx = self._rs_plan.reduce_arg_extrema(
             arr_np, is_max=is_max, min_valid_frac=mvf, parallel=parallel
@@ -7492,7 +7483,12 @@ class Regions:
 
         if grid.kind == "nd" and grid.spatial_shape is not None:
             n_lead = arr_np.ndim - len(grid.spatial_shape)
-            arr_np = np.reshape(arr_np, (*arr_np.shape[:n_lead], grid.lon.size))
+            reshaped: NDArray[Any] = arr_np.reshape((*arr_np.shape[:n_lead], grid.lon.size))
+            arr_np = (
+                np.asarray(reshaped, dtype=np.float32)
+                if arr_np.dtype == np.float32
+                else np.asarray(reshaped, dtype=np.float64)
+            )
 
         w_norm, cos_lat, eff_frac, eff_area_mode = _normalize_weights_for_grid(
             weights, grid, fractional, area_mode
