@@ -20,7 +20,7 @@ except ImportError:  # pragma: no cover
     try:
         __version__ = _pkg_version("regionmaskx")
     except PackageNotFoundError:
-        __version__ = "0.1.0+unbuilt"
+        __version__ = "0.1.1+unbuilt"
 
     def registry_info() -> dict[str, Any]:
         raise ImportError("regionmaskx._regionmaskx_rs extension is not built")
