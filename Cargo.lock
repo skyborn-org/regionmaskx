@@ -596,7 +596,7 @@ dependencies = [
 
 [[package]]
 name = "regionmaskx-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "rayon",
@@ -606,7 +606,7 @@ dependencies = [
 
 [[package]]
 name = "regionmaskx-defc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "geojson",
@@ -619,7 +619,7 @@ dependencies = [
 
 [[package]]
 name = "regionmaskx-py"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "geojson",
  "numpy",
@@ -634,7 +634,7 @@ dependencies = [
 
 [[package]]
 name = "regionmaskx-registry"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "regionmaskx-defc",
  "thiserror",

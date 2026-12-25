@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-25
+
+### Changed
+- **Smaller stripped distribution wheels & release profiles**: enabled `--strip` in wheel builds alongside cold/glue crate size overrides (`pyo3`, `numpy`, `regionmaskx-defc`, `regionmaskx-registry` at `opt-level = "s"`) while keeping `[profile.dist]` hot compute kernels at `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `strip = "symbols"`.
+- **Free-threaded Python 3.14t (`cp314-cp314t`) matrix & dependency updates**: expanded wheel builds from 30 to 35 artifacts across 5 platforms (including `cp314-cp314t`), updated `serde` (`1.0.230`) and `serde_json` (`1.0.157`), and tightened workspace Rust/Clippy lints (`unsafe_op_in_unsafe_fn`, `undocumented_unsafe_blocks`).
+- **Interactive Read the Docs site & Architecture Atlas**: aligned `docs/index.html`, `docs/app.js`, and `docs/atlas.html` with inline hero poster/video playback, scroll-ruler synchronization, and `mypy` type compatibility fixes in `regionmaskx.core`.
+
 ## [0.1.0] - 2026-12-06
 
 ### Added
@@ -20,5 +27,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Extensible packs, seamless coastal cartography & strict lazy imports**: `compile_pack` (GeoJSON/Shapefile to `RMXR` v2 `.rmx.zst` with optional `gcj02_to_wgs84`), `regionmaskx.data_providers` plugin discovery (`register_provider`, `list_providers`, `defined_regions.natural_earth_v4_1_0` / 10m hook), `+` / `.union()`, ambiguous-name disambiguation tables, pure-Rust `gcj02_to_wgs84` / `wgs84_to_gcj02`, lazy Matplotlib/Cartopy plotting (`closed=True` borders, `transform`, `label_offset`, `clip_by_region(..., invert=True)` complementary clipping, pure-Rust `fill_coastal_halo`, `add_mini_axes`, `add_nine_dash_line`), `regionmask.core.*` compatibility shims, opt-in `.rmx` xarray accessor (`register_xarray_accessor()` / `import regionmaskx.xarray`), and PEP 562 lazy module facade (`~13.6 ms` import time).
 - **CI/CD, security & interactive Read the Docs site**: cross-platform `manylinux2014_x86_64`, `manylinux2014_aarch64`, `macosx_arm64`, `macosx_x86_64`, and `win_amd64` wheel pipeline (`cp310–cp315`, 30 wheels, `<= 5.0 MiB` via `[profile.dist]` with `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, PyPI Trusted Publishing), `cargo-audit` / `cargo-deny` policy, monthly upstream region pack sync workflow, dual-theme brand/benchmark/architecture SVGs, 1080p60 showcase reel + demo GIF, and custom interactive Read the Docs static site (`docs/index.html`, `docs/styles.css`, `docs/app.js`).
 
-[Unreleased]: https://github.com/skyborn-org/regionmaskx/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/skyborn-org/regionmaskx/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/skyborn-org/regionmaskx/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/skyborn-org/regionmaskx/releases/tag/v0.1.0
