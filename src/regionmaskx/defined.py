@@ -24,7 +24,8 @@ def _discover_entry_points() -> None:
     try:
         eps = entry_points(group="regionmaskx.data_providers")
     except TypeError:  # pragma: no cover
-        eps = entry_points().get("regionmaskx.data_providers", ())
+        all_eps: Any = entry_points()
+        eps = all_eps.get("regionmaskx.data_providers", ())
     for ep in eps:
         if ep.name not in _CUSTOM_PROVIDERS:
             _CUSTOM_PROVIDERS[ep.name] = ep.load()

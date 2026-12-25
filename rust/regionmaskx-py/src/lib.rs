@@ -66,11 +66,13 @@ struct SendMutPtr<T>(*mut T);
 // SAFETY: Used strictly for uniquely-owned newly allocated NumPy arrays inside `py.detach`
 // while no Python code can observe the array until `py.detach` returns.
 unsafe impl<T> Send for SendMutPtr<T> {}
+// SAFETY: Each Rayon worker writes to disjoint index ranges owned by this allocation.
 unsafe impl<T> Sync for SendMutPtr<T> {}
 
 impl<T> SendMutPtr<T> {
     #[inline]
     unsafe fn as_mut_slice<'a>(&self, len: usize) -> &'a mut [T] {
+        // SAFETY: Caller guarantees `self.0` points to a uniquely owned buffer of `len` elements.
         unsafe { std::slice::from_raw_parts_mut(self.0, len) }
     }
 }
@@ -1579,26 +1581,32 @@ fn dispatch_plan_reduce<'py, T: PySampleFloat + numpy::Element>(
     let pl = Arc::clone(plan);
 
     let out_vec = maybe_detach(py, total_elems, move || match rkind {
-        Some(k) => unsafe {
-            reduce_plan_strided(
-                &pl,
-                base_ptr,
-                &leading_offsets,
-                &spatial_offsets,
-                k,
-                min_valid_frac,
-                parallel,
-            )
-        },
-        None => unsafe {
-            reduce_plan_partial_mean_strided(
-                &pl,
-                base_ptr,
-                &leading_offsets,
-                &spatial_offsets,
-                parallel,
-            )
-        },
+        Some(k) => {
+            // SAFETY: `base_ptr` + `leading_offsets`/`spatial_offsets` address valid immutable `arr` elements.
+            unsafe {
+                reduce_plan_strided(
+                    &pl,
+                    base_ptr,
+                    &leading_offsets,
+                    &spatial_offsets,
+                    k,
+                    min_valid_frac,
+                    parallel,
+                )
+            }
+        }
+        None => {
+            // SAFETY: `base_ptr` + `leading_offsets`/`spatial_offsets` address valid immutable `arr` elements.
+            unsafe {
+                reduce_plan_partial_mean_strided(
+                    &pl,
+                    base_ptr,
+                    &leading_offsets,
+                    &spatial_offsets,
+                    parallel,
+                )
+            }
+        }
     });
     PyArray1::from_vec(py, out_vec).reshape(out_shape)
 }
@@ -1657,6 +1665,7 @@ fn dispatch_plan_reduce_multi<'py, T: PySampleFloat + numpy::Element>(
     let pl = Arc::clone(plan);
     let kinds_owned = rkinds.to_vec();
 
+    // SAFETY: `base_ptr` + `leading_offsets`/`spatial_offsets` address valid immutable `arr` elements.
     let out_vec = maybe_detach(py, total_elems, move || unsafe {
         reduce_plan_multi_strided(
             &pl,
@@ -1711,6 +1720,7 @@ fn dispatch_plan_arg_extrema<'py, T: PySampleFloat + numpy::Element>(
         let spatial_offsets = compute_spatial_offsets(plan, grid_shape, &strides[ndim - sdim..]);
         let base_ptr = SendConstPtr(view.as_ptr());
         let pl = Arc::clone(plan);
+        // SAFETY: `base_ptr` + `leading_offsets`/`spatial_offsets` address valid immutable `arr` elements.
         maybe_detach(py, total_elems, move || unsafe {
             reduce_plan_arg_extrema_strided(
                 &pl,
@@ -1787,9 +1797,11 @@ impl PySparseMask3D {
         let n_lon = self.inner.n_lon;
         let plane = n_lat * n_lon;
         let out = PyArray3::<bool>::zeros(py, [n_reg, n_lat, n_lon], false);
+        // SAFETY: `out` is uniquely owned and `PyArray3::zeros` initializes a contiguous buffer.
         let dst_ptr = SendMutPtr(unsafe { out.as_slice_mut()? }.as_mut_ptr());
         let sparse = Arc::clone(&self.inner);
         maybe_detach(py, n_reg * plane, move || {
+            // SAFETY: `dst_ptr` uniquely covers `n_reg * plane` bytes until `maybe_detach` returns.
             let dst = unsafe { dst_ptr.as_mut_slice(n_reg * plane) };
             for r in 0..n_reg {
                 let row_off = r * plane;
@@ -1809,9 +1821,11 @@ impl PySparseMask3D {
         let n_lon = self.inner.n_lon;
         let plane = n_lat * n_lon;
         let out = PyArray3::<f32>::zeros(py, [n_reg, n_lat, n_lon], false);
+        // SAFETY: `out` is uniquely owned and `PyArray3::zeros` initializes a contiguous buffer.
         let dst_ptr = SendMutPtr(unsafe { out.as_slice_mut()? }.as_mut_ptr());
         let sparse = Arc::clone(&self.inner);
         maybe_detach(py, n_reg * plane, move || {
+            // SAFETY: `dst_ptr` uniquely covers `n_reg * plane` elements until `maybe_detach` returns.
             let dst = unsafe { dst_ptr.as_mut_slice(n_reg * plane) };
             for r in 0..n_reg {
                 let row_off = r * plane;
@@ -1912,6 +1926,7 @@ fn dispatch_sparse_reduce<'py, T: PySampleFloat + numpy::Element>(
         let plan =
             ReductionPlan::from_sparse_mask(&sp, None, w2d, false).map_err(|e| e.to_string())?;
         let spatial_offsets = rectilinear_spatial_offsets(&plan, n_lon, s_lat, s_lon);
+        // SAFETY: `base_ptr` + `leading_offsets`/`spatial_offsets` address valid immutable `arr` elements.
         Ok(unsafe {
             reduce_plan_strided(
                 &plan,
@@ -2315,6 +2330,7 @@ impl PyPreparedRegions {
         let n_lat = lat_slice.len();
         let n_lon = lon_slice.len();
         let n_cells = n_lat * n_lon;
+        // SAFETY: `out` is uniquely owned and fully overwritten by `map_indices_to_i16` before return.
         let out = unsafe { PyArray2::<i16>::new(py, [n_lat, n_lon], false) };
         let dst_ptr = SendMutPtr(out.data());
         let prep = Arc::clone(&self.inner);
@@ -2326,6 +2342,7 @@ impl PyPreparedRegions {
                 None => prep.mask_rectilinear_i32(lon_slice, lat_slice, opts),
             }
             .map_err(|e| e.to_string())?;
+            // SAFETY: `dst_ptr` uniquely covers `n_cells` elements until `maybe_detach` returns.
             let dst = unsafe { dst_ptr.as_mut_slice(n_cells) };
             map_indices_to_i16(&raw, &numbers, map_numbers, fill_value, dst, opts.parallel)
         })
@@ -2428,6 +2445,7 @@ impl PyPreparedRegions {
         let n_lat = lat_slice.len();
         let n_lon = lon_slice.len();
         let n_cells = n_lat * n_lon;
+        // SAFETY: `out` is uniquely owned and fully overwritten by `map_indices_to_f64` before return.
         let out = unsafe { PyArray2::<f64>::new(py, [n_lat, n_lon], false) };
         let dst_ptr = SendMutPtr(out.data());
         let prep = Arc::clone(&self.inner);
@@ -2438,6 +2456,7 @@ impl PyPreparedRegions {
                 Some(mf) => prep.mask_rectilinear_i32_min_frac(lon_slice, lat_slice, mf, opts)?,
                 None => prep.mask_rectilinear_i32(lon_slice, lat_slice, opts)?,
             };
+            // SAFETY: `dst_ptr` uniquely covers `n_cells` elements until `maybe_detach` returns.
             let dst = unsafe { dst_ptr.as_mut_slice(n_cells) };
             map_indices_to_f64(&raw, &numbers, map_numbers, dst, opts.parallel);
             Ok(())
@@ -2486,11 +2505,13 @@ impl PyPreparedRegions {
         let n_lat = lat_slice.len();
         let n_lon = lon_slice.len();
         let total = n_reg * n_lat * n_lon;
+        // SAFETY: `out` is uniquely owned and fully overwritten by `mask_rectilinear_3d_bool*_into`.
         let out = unsafe { PyArray3::<bool>::new(py, [n_reg, n_lat, n_lon], false) };
         let dst_ptr = SendMutPtr(out.data() as *mut u8);
         let prep = Arc::clone(&self.inner);
 
         maybe_detach(py, total, move || {
+            // SAFETY: `dst_ptr` uniquely covers `total` elements until `maybe_detach` returns.
             let dst = unsafe { dst_ptr.as_mut_slice(total) };
             match min_frac {
                 Some(mf) => {
@@ -2675,11 +2696,13 @@ impl PyPreparedRegions {
         .map_err(core_err_to_py)?;
         let n_active = active_indices.len();
         let total = n_active * n_lat * n_lon;
+        // SAFETY: `out` is uniquely owned and overwritten when `total > 0` before return.
         let out = unsafe { PyArray3::<bool>::new(py, [n_active, n_lat, n_lon], false) };
         if total > 0 {
             let dst_ptr = SendMutPtr(out.data() as *mut u8);
             let active_slice = active_indices.as_slice();
             maybe_detach(py, total, move || {
+                // SAFETY: `dst_ptr` uniquely covers `total` elements until `maybe_detach` returns.
                 let dst = unsafe { dst_ptr.as_mut_slice(total) };
                 match min_frac {
                     Some(mf) => prep.mask_rectilinear_3d_bool_min_frac_subset_into(
@@ -2761,11 +2784,13 @@ impl PyPreparedRegions {
         .map_err(core_err_to_py)?;
         let n_active = active_indices.len();
         let total = n_active * n_lat * n_lon;
+        // SAFETY: `out` is uniquely owned and overwritten when `total > 0` before return.
         let out = unsafe { PyArray3::<f32>::new(py, [n_active, n_lat, n_lon], false) };
         if total > 0 {
             let dst_ptr = SendMutPtr(out.data());
             let active_slice = active_indices.as_slice();
             maybe_detach(py, total, move || {
+                // SAFETY: `dst_ptr` uniquely covers `total` elements until `maybe_detach` returns.
                 let dst = unsafe { dst_ptr.as_mut_slice(total) };
                 if has_bounds {
                     prep.mask_rectilinear_3d_frac_subset_into_with_bounds(
@@ -2834,11 +2859,13 @@ impl PyPreparedRegions {
         let lb_vec = extract_optional_bounds_1d(lon_b, n_lon, "lon_b")?;
         let pb_vec = extract_optional_bounds_1d(lat_b, n_lat, "lat_b")?;
         let total = n_reg * n_lat * n_lon;
+        // SAFETY: `out` is uniquely owned and fully overwritten by `mask_rectilinear_3d_frac_f64_into*`.
         let out = unsafe { PyArray3::<f64>::new(py, [n_reg, n_lat, n_lon], false) };
         let dst_ptr = SendMutPtr(out.data());
         let prep = Arc::clone(&self.inner);
 
         maybe_detach(py, total, move || {
+            // SAFETY: `dst_ptr` uniquely covers `total` elements until `maybe_detach` returns.
             let dst = unsafe { dst_ptr.as_mut_slice(total) };
             if lb_vec.is_some() || pb_vec.is_some() {
                 prep.mask_rectilinear_3d_frac_f64_into_with_bounds(
@@ -2915,11 +2942,13 @@ impl PyPreparedRegions {
         .map_err(core_err_to_py)?;
         let n_active = active_indices.len();
         let total = n_active * n_lat * n_lon;
+        // SAFETY: `out` is uniquely owned and overwritten when `total > 0` before return.
         let out = unsafe { PyArray3::<f64>::new(py, [n_active, n_lat, n_lon], false) };
         if total > 0 {
             let dst_ptr = SendMutPtr(out.data());
             let active_slice = active_indices.as_slice();
             maybe_detach(py, total, move || {
+                // SAFETY: `dst_ptr` uniquely covers `total` elements until `maybe_detach` returns.
                 let dst = unsafe { dst_ptr.as_mut_slice(total) };
                 if has_bounds {
                     prep.mask_rectilinear_3d_frac_f64_subset_into_with_bounds(
@@ -2972,11 +3001,13 @@ impl PyPreparedRegions {
         let (n_lat, n_lon) = shape;
         let n_reg = self.inner.len();
         let total = n_reg * n_lat * n_lon;
+        // SAFETY: `out` is uniquely owned and fully overwritten by `mask_curvilinear_3d_frac_into`.
         let out = unsafe { PyArray3::<f32>::new(py, [n_reg, n_lat, n_lon], false) };
         let dst_ptr = SendMutPtr(out.data());
         let prep = Arc::clone(&self.inner);
 
         maybe_detach(py, total, move || {
+            // SAFETY: `dst_ptr` uniquely covers `total` elements until `maybe_detach` returns.
             let dst = unsafe { dst_ptr.as_mut_slice(total) };
             prep.mask_curvilinear_3d_frac_into(&lb, &pb, shape, opts, dst)
         })
@@ -3011,11 +3042,13 @@ impl PyPreparedRegions {
         let (n_lat, n_lon) = shape;
         let n_reg = self.inner.len();
         let total = n_reg * n_lat * n_lon;
+        // SAFETY: `out` is uniquely owned and fully overwritten by `mask_curvilinear_3d_frac_f64_into`.
         let out = unsafe { PyArray3::<f64>::new(py, [n_reg, n_lat, n_lon], false) };
         let dst_ptr = SendMutPtr(out.data());
         let prep = Arc::clone(&self.inner);
 
         maybe_detach(py, total, move || {
+            // SAFETY: `dst_ptr` uniquely covers `total` elements until `maybe_detach` returns.
             let dst = unsafe { dst_ptr.as_mut_slice(total) };
             prep.mask_curvilinear_3d_frac_f64_into(&lb, &pb, shape, opts, dst)
         })
@@ -3056,11 +3089,13 @@ impl PyPreparedRegions {
         .map_err(core_err_to_py)?;
         let n_active = active_indices.len();
         let total = n_active * n_lat * n_lon;
+        // SAFETY: `out` is uniquely owned and overwritten when `total > 0` before return.
         let out = unsafe { PyArray3::<f32>::new(py, [n_active, n_lat, n_lon], false) };
         if total > 0 {
             let dst_ptr = SendMutPtr(out.data());
             let active_slice = active_indices.as_slice();
             maybe_detach(py, total, move || {
+                // SAFETY: `dst_ptr` uniquely covers `total` elements until `maybe_detach` returns.
                 let dst = unsafe { dst_ptr.as_mut_slice(total) };
                 prep.mask_curvilinear_3d_frac_subset_into(&lb, &pb, shape, opts, active_slice, dst)
             })
@@ -3101,11 +3136,13 @@ impl PyPreparedRegions {
         .map_err(core_err_to_py)?;
         let n_active = active_indices.len();
         let total = n_active * n_lat * n_lon;
+        // SAFETY: `out` is uniquely owned and overwritten when `total > 0` before return.
         let out = unsafe { PyArray3::<f64>::new(py, [n_active, n_lat, n_lon], false) };
         if total > 0 {
             let dst_ptr = SendMutPtr(out.data());
             let active_slice = active_indices.as_slice();
             maybe_detach(py, total, move || {
+                // SAFETY: `dst_ptr` uniquely covers `total` elements until `maybe_detach` returns.
                 let dst = unsafe { dst_ptr.as_mut_slice(total) };
                 prep.mask_curvilinear_3d_frac_f64_subset_into(
                     &lb,
@@ -3172,6 +3209,7 @@ impl PyPreparedRegions {
             lat_owned.as_slice()
         };
         let n_cells = n_lat * n_lon;
+        // SAFETY: `out` is uniquely owned and fully overwritten by `map_indices_to_i16` before return.
         let out = unsafe { PyArray2::<i16>::new(py, [n_lat, n_lon], false) };
         let dst_ptr = SendMutPtr(out.data());
         let prep = Arc::clone(&self.inner);
@@ -3187,6 +3225,7 @@ impl PyPreparedRegions {
                 None => prep.mask_curvilinear_i32(lon_slice, lat_slice, (n_lat, n_lon), opts),
             }
             .map_err(|e| e.to_string())?;
+            // SAFETY: `dst_ptr` uniquely covers `n_cells` elements until `maybe_detach` returns.
             let dst = unsafe { dst_ptr.as_mut_slice(n_cells) };
             map_indices_to_i16(&raw, &numbers, map_numbers, fill_value, dst, opts.parallel)
         })
@@ -3306,6 +3345,7 @@ impl PyPreparedRegions {
             lat_owned.as_slice()
         };
         let n_cells = n_lat * n_lon;
+        // SAFETY: `out` is uniquely owned and fully overwritten by `map_indices_to_f64` before return.
         let out = unsafe { PyArray2::<f64>::new(py, [n_lat, n_lon], false) };
         let dst_ptr = SendMutPtr(out.data());
         let prep = Arc::clone(&self.inner);
@@ -3319,6 +3359,7 @@ impl PyPreparedRegions {
                 }
                 None => prep.mask_curvilinear_i32(lon_slice, lat_slice, (n_lat, n_lon), opts)?,
             };
+            // SAFETY: `dst_ptr` uniquely covers `n_cells` elements until `maybe_detach` returns.
             let dst = unsafe { dst_ptr.as_mut_slice(n_cells) };
             map_indices_to_f64(&raw, &numbers, map_numbers, dst, opts.parallel);
             Ok(())
@@ -3370,6 +3411,7 @@ impl PyPreparedRegions {
             lat_owned = lat.as_array().to_vec();
             lat_owned.as_slice()
         };
+        // SAFETY: `out` is uniquely owned and fully overwritten by `map_indices_to_i16` before return.
         let out = unsafe { PyArray1::<i16>::new(py, [n_cells], false) };
         let dst_ptr = SendMutPtr(out.data());
         let prep = Arc::clone(&self.inner);
@@ -3379,6 +3421,7 @@ impl PyPreparedRegions {
             let raw = prep
                 .mask_unstructured_i32(lon_slice, lat_slice, opts)
                 .map_err(|e| e.to_string())?;
+            // SAFETY: `dst_ptr` uniquely covers `n_cells` elements until `maybe_detach` returns.
             let dst = unsafe { dst_ptr.as_mut_slice(n_cells) };
             map_indices_to_i16(&raw, &numbers, map_numbers, fill_value, dst, opts.parallel)
         })
@@ -3483,6 +3526,7 @@ impl PyPreparedRegions {
             lat_owned = lat.as_array().to_vec();
             lat_owned.as_slice()
         };
+        // SAFETY: `out` is uniquely owned and fully overwritten by `map_indices_to_f64` before return.
         let out = unsafe { PyArray1::<f64>::new(py, [n_cells], false) };
         let dst_ptr = SendMutPtr(out.data());
         let prep = Arc::clone(&self.inner);
@@ -3490,6 +3534,7 @@ impl PyPreparedRegions {
 
         maybe_detach(py, n_cells, move || -> Result<(), CoreError> {
             let raw = prep.mask_unstructured_i32(lon_slice, lat_slice, opts)?;
+            // SAFETY: `dst_ptr` uniquely covers `n_cells` elements until `maybe_detach` returns.
             let dst = unsafe { dst_ptr.as_mut_slice(n_cells) };
             map_indices_to_f64(&raw, &numbers, map_numbers, dst, opts.parallel);
             Ok(())
@@ -3545,11 +3590,13 @@ impl PyPreparedRegions {
         };
         let n_reg = self.inner.len();
         let total = n_reg * n_lat * n_lon;
+        // SAFETY: `out` is uniquely owned and fully overwritten by `mask_curvilinear_3d_bool*_into`.
         let out = unsafe { PyArray3::<bool>::new(py, [n_reg, n_lat, n_lon], false) };
         let dst_ptr = SendMutPtr(out.data() as *mut u8);
         let prep = Arc::clone(&self.inner);
 
         maybe_detach(py, total, move || {
+            // SAFETY: `dst_ptr` uniquely covers `total` elements until `maybe_detach` returns.
             let dst = unsafe { dst_ptr.as_mut_slice(total) };
             match min_frac {
                 Some(mf) => {
@@ -3619,11 +3666,13 @@ impl PyPreparedRegions {
         };
         let n_reg = self.inner.len();
         let total = n_reg * n_cells;
+        // SAFETY: `out` is uniquely owned and fully overwritten by `mask_unstructured_3d_bool_into`.
         let out = unsafe { PyArray2::<bool>::new(py, [n_reg, n_cells], false) };
         let dst_ptr = SendMutPtr(out.data() as *mut u8);
         let prep = Arc::clone(&self.inner);
 
         maybe_detach(py, total, move || {
+            // SAFETY: `dst_ptr` uniquely covers `total` elements until `maybe_detach` returns.
             let dst = unsafe { dst_ptr.as_mut_slice(total) };
             prep.mask_unstructured_3d_bool_into(lon_slice, lat_slice, opts, dst)
         })
@@ -3709,11 +3758,13 @@ impl PyPreparedRegions {
 
         let n_active = active_indices.len();
         let total = n_active * n_cells;
+        // SAFETY: `out` is uniquely owned and overwritten when `total > 0` before return.
         let out = unsafe { PyArray3::<bool>::new(py, [n_active, n_lat, n_lon], false) };
         if total > 0 {
             let dst_ptr = SendMutPtr(out.data() as *mut u8);
             let active_slice = active_indices.as_slice();
             maybe_detach(py, total, move || {
+                // SAFETY: `dst_ptr` uniquely covers `total` elements until `maybe_detach` returns.
                 let dst = unsafe { dst_ptr.as_mut_slice(total) };
                 match bounds_opt {
                     Some((lb, pb, mf)) => prep.mask_curvilinear_3d_bool_min_frac_subset_into(
@@ -3790,10 +3841,12 @@ impl PyPreparedRegions {
 
         let n_active = active_indices.len();
         let total = n_active * n_cells;
+        // SAFETY: `out` is uniquely owned and overwritten when `total > 0` before return.
         let out = unsafe { PyArray2::<bool>::new(py, [n_active, n_cells], false) };
         if total > 0 {
             let dst_ptr = SendMutPtr(out.data() as *mut u8);
             maybe_detach(py, total, move || {
+                // SAFETY: `dst_ptr` uniquely covers `total` elements until `maybe_detach` returns.
                 let dst = unsafe { dst_ptr.as_mut_slice(total) };
                 dst.copy_from_slice(&packed);
             });
@@ -3826,6 +3879,7 @@ impl PyPreparedRegions {
         )?;
         let ids_vec = extract_healpix_cell_ids(cell_ids)?;
         let n_cells = healpix_n_cells(nside, ids_vec.as_deref())?;
+        // SAFETY: `out` is uniquely owned and fully overwritten by `map_indices_to_i16` before return.
         let out = unsafe { PyArray1::<i16>::new(py, [n_cells], false) };
         let dst_ptr = SendMutPtr(out.data());
         let prep = Arc::clone(&self.inner);
@@ -3835,6 +3889,7 @@ impl PyPreparedRegions {
             let raw = prep
                 .mask_healpix_i32(nside, nest, ids_vec.as_deref(), opts)
                 .map_err(|e| e.to_string())?;
+            // SAFETY: `dst_ptr` uniquely covers `n_cells` elements until `maybe_detach` returns.
             let dst = unsafe { dst_ptr.as_mut_slice(n_cells) };
             map_indices_to_i16(&raw, &numbers, map_numbers, fill_value, dst, opts.parallel)
         })
@@ -3868,12 +3923,14 @@ impl PyPreparedRegions {
         )?;
         let ids_vec = extract_healpix_cell_ids(cell_ids)?;
         let n_cells = healpix_n_cells(nside, ids_vec.as_deref())?;
+        // SAFETY: `out` is uniquely owned and fully overwritten by `mask_healpix_i32_into` before return.
         let out = unsafe { PyArray1::<i32>::new(py, [n_cells], false) };
         let dst_ptr = SendMutPtr(out.data());
         let prep = Arc::clone(&self.inner);
         let numbers = Arc::clone(&self.cached_numbers);
 
         maybe_detach(py, n_cells, move || -> Result<(), CoreError> {
+            // SAFETY: `dst_ptr` uniquely covers `n_cells` elements until `maybe_detach` returns.
             let dst = unsafe { dst_ptr.as_mut_slice(n_cells) };
             prep.mask_healpix_i32_into(nside, nest, ids_vec.as_deref(), opts, dst)?;
             map_indices_to_i32_inplace(dst, &numbers, map_numbers, fill_value, opts.parallel);
@@ -3908,6 +3965,7 @@ impl PyPreparedRegions {
         )?;
         let ids_vec = extract_healpix_cell_ids(cell_ids)?;
         let n_cells = healpix_n_cells(nside, ids_vec.as_deref())?;
+        // SAFETY: `out` is uniquely owned and fully overwritten by `map_indices_to_f64` before return.
         let out = unsafe { PyArray1::<f64>::new(py, [n_cells], false) };
         let dst_ptr = SendMutPtr(out.data());
         let prep = Arc::clone(&self.inner);
@@ -3915,6 +3973,7 @@ impl PyPreparedRegions {
 
         maybe_detach(py, n_cells, move || -> Result<(), CoreError> {
             let raw = prep.mask_healpix_i32(nside, nest, ids_vec.as_deref(), opts)?;
+            // SAFETY: `dst_ptr` uniquely covers `n_cells` elements until `maybe_detach` returns.
             let dst = unsafe { dst_ptr.as_mut_slice(n_cells) };
             map_indices_to_f64(&raw, &numbers, map_numbers, dst, opts.parallel);
             Ok(())
@@ -3949,11 +4008,13 @@ impl PyPreparedRegions {
         let n_cells = healpix_n_cells(nside, ids_vec.as_deref())?;
         let n_reg = self.inner.len();
         let total = n_reg * n_cells;
+        // SAFETY: `out` is uniquely owned and fully overwritten by `mask_healpix_3d_bool_into`.
         let out = unsafe { PyArray2::<bool>::new(py, [n_reg, n_cells], false) };
         let dst_ptr = SendMutPtr(out.data() as *mut u8);
         let prep = Arc::clone(&self.inner);
 
         maybe_detach(py, total, move || {
+            // SAFETY: `dst_ptr` uniquely covers `total` elements until `maybe_detach` returns.
             let dst = unsafe { dst_ptr.as_mut_slice(total) };
             prep.mask_healpix_3d_bool_into(nside, nest, ids_vec.as_deref(), opts, dst)
         })
@@ -3995,10 +4056,12 @@ impl PyPreparedRegions {
 
         let n_active = active_indices.len();
         let total = n_active * n_cells;
+        // SAFETY: `out` is uniquely owned and overwritten when `total > 0` before return.
         let out = unsafe { PyArray2::<bool>::new(py, [n_active, n_cells], false) };
         if total > 0 {
             let dst_ptr = SendMutPtr(out.data() as *mut u8);
             maybe_detach(py, total, move || {
+                // SAFETY: `dst_ptr` uniquely covers `total` elements until `maybe_detach` returns.
                 let dst = unsafe { dst_ptr.as_mut_slice(total) };
                 dst.copy_from_slice(&packed);
             });
@@ -5196,6 +5259,7 @@ fn dispatch_rectilinear_reduce<'py, T: PySampleFloat + numpy::Element>(
             .build_rectilinear_reduction_plan(lon_slice, lat_slice, w2d, fractional, false, opts)
             .map_err(|e| e.to_string())?;
         let spatial_offsets = rectilinear_spatial_offsets(&plan, n_lon, s_lat, s_lon);
+        // SAFETY: `base_ptr` + `leading_offsets`/`spatial_offsets` address valid immutable `arr` elements.
         Ok(unsafe {
             reduce_plan_strided(
                 &plan,
@@ -5282,6 +5346,7 @@ fn dispatch_unstructured_reduce<'py, T: PySampleFloat + numpy::Element>(
                 .build_unstructured_reduction_plan(lon_slice, lat_slice, w1d, false, opts)
                 .map_err(|e| e.to_string())?;
             let spatial_offsets = unstructured_spatial_offsets(&plan, s_cell);
+            // SAFETY: `base_ptr` + `leading_offsets`/`spatial_offsets` address valid immutable `arr` elements.
             Ok(unsafe {
                 reduce_plan_strided(
                     &plan,
@@ -5386,6 +5451,7 @@ fn dispatch_curvilinear_reduce<'py, T: PySampleFloat + numpy::Element>(
                 )
                 .map_err(|e| e.to_string())?;
             let spatial_offsets = rectilinear_spatial_offsets(&plan, n_lon, s_lat, s_lon);
+            // SAFETY: `base_ptr` + `leading_offsets`/`spatial_offsets` address valid immutable `arr` elements.
             Ok(unsafe {
                 reduce_plan_strided(
                     &plan,

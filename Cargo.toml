@@ -31,6 +31,12 @@ blake3 = "1"
 shapefile = "0.9"
 geojson = "1"
 
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
 [profile.fast-test]
 inherits = "dev"
 opt-level = 0
@@ -45,9 +51,21 @@ opt-level = 2
 [profile.release]
 opt-level = 3
 lto = "thin"
-codegen-units = 16
+codegen-units = 4
 incremental = true
 strip = "symbols"
+
+[profile.release.package.pyo3]
+opt-level = "s"
+
+[profile.release.package.numpy]
+opt-level = "s"
+
+[profile.release.package.regionmaskx-defc]
+opt-level = "s"
+
+[profile.release.package.regionmaskx-registry]
+opt-level = "s"
 
 [profile.dist]
 inherits = "release"
@@ -56,3 +74,15 @@ lto = "fat"
 codegen-units = 1
 incremental = false
 strip = "symbols"
+
+[profile.dist.package.pyo3]
+opt-level = "s"
+
+[profile.dist.package.numpy]
+opt-level = "s"
+
+[profile.dist.package.regionmaskx-defc]
+opt-level = "s"
+
+[profile.dist.package.regionmaskx-registry]
+opt-level = "s"

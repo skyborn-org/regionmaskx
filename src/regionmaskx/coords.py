@@ -246,8 +246,8 @@ def _lookup_cf_1d_bounds_var(obj: Any, coord_obj: Any, expected_len: int) -> Any
             continue
         cand = container[bname]
         ndim = getattr(cand, "ndim", None)
-        shape = getattr(cand, "shape", ())
-        if (ndim == 1 and shape[0] in (expected_len + 1, expected_len * 2)) or (
+        shape: tuple[int, ...] = tuple(getattr(cand, "shape", ()))
+        if (ndim == 1 and len(shape) == 1 and shape[0] in (expected_len + 1, expected_len * 2)) or (
             ndim == 2 and shape == (expected_len, 2)
         ):
             return cand
@@ -344,9 +344,9 @@ def detect_healpix_grid(obj: Any) -> GridCoords | None:
             raise ValueError(f"HEALPix cell_ids coordinate must be 1D, got shape {cell_arr.shape}")
         if np.any(cell_arr < 0):
             raise ValueError("HEALPix cell_ids must be non-negative integers")
-        cell_ids: NDArray[np.uint64] | None = np.ascontiguousarray(cell_arr, dtype=np.uint64)
+        cell_ids_arr = np.ascontiguousarray(cell_arr, dtype=np.uint64)
         if nside is None:
-            n_full = int(cell_ids.size)
+            n_full = int(cell_ids_arr.size)
             cand = round((n_full / 12.0) ** 0.5)
             if 12 * cand * cand == n_full and cand >= 1 and (cand & (cand - 1)) == 0:
                 nside = cand
@@ -355,11 +355,14 @@ def detect_healpix_grid(obj: Any) -> GridCoords | None:
                     "HEALPix cell_ids detected without 'nside' or 'healpix_nside' attribute "
                     "and length is not 12 * nside^2"
                 )
-        if (
-            cell_ids.size == 12 * nside * nside
-            and np.array_equal(cell_ids, np.arange(cell_ids.size, dtype=np.uint64))
-        ):
-            cell_ids = None
+        cell_ids: NDArray[np.uint64] | None = (
+            None
+            if (
+                cell_ids_arr.size == 12 * nside * nside
+                and np.array_equal(cell_ids_arr, np.arange(cell_ids_arr.size, dtype=np.uint64))
+            )
+            else cell_ids_arr
+        )
         out_coords: dict[str, Any] = {cell_dim: cell_coord}
         if "crs" in coords:
             out_coords["crs"] = coords["crs"]
@@ -385,32 +388,32 @@ def detect_healpix_grid(obj: Any) -> GridCoords | None:
     # Pure full-sky HEALPix without explicit cell_ids coordinate: find cell dimension
     n_expected = 12 * nside * nside
     sizes = getattr(obj, "sizes", {})
-    cell_dim = None
+    full_cell_dim: str | None = None
     for cand_dim in ("cell", "cells", "ncells", "cell_ids", "ipix"):
         if sizes.get(cand_dim) == n_expected:
-            cell_dim = cand_dim
+            full_cell_dim = cand_dim
             break
-    if cell_dim is None:
+    if full_cell_dim is None:
         for d, sz in sizes.items():
             if sz == n_expected:
-                cell_dim = str(d)
+                full_cell_dim = str(d)
                 break
-    if cell_dim is None:
+    if full_cell_dim is None:
         raise ValueError(
             f"HEALPix nside={nside} requires a dimension of length {n_expected}, "
             f"got sizes {dict(sizes)}"
         )
 
     out_coords = {}
-    if cell_dim in coords:
-        out_coords[cell_dim] = coords[cell_dim]
+    if full_cell_dim in coords:
+        out_coords[full_cell_dim] = coords[full_cell_dim]
     if "crs" in coords:
         out_coords["crs"] = coords["crs"]
     return GridCoords(
         kind="healpix",
         lon=np.empty(0, dtype=np.float64),
         lat=np.empty(0, dtype=np.float64),
-        dims=(cell_dim,),
+        dims=(full_cell_dim,),
         coords=out_coords,
         is_xarray=True,
         is_dask=is_dask_collection(obj),
@@ -1441,13 +1444,17 @@ def _finalize_mean_chunk(arr: np.ndarray) -> np.ndarray:
 def _nanmin_no_warn(arr: np.ndarray, axis: Any = None, keepdims: bool = False) -> np.ndarray:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
-        return np.nanmin(arr, axis=axis, keepdims=keepdims)
+        if keepdims:
+            return np.nanmin(arr, axis=axis, keepdims=True)
+        return np.nanmin(arr, axis=axis)
 
 
 def _nanmax_no_warn(arr: np.ndarray, axis: Any = None, keepdims: bool = False) -> np.ndarray:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
-        return np.nanmax(arr, axis=axis, keepdims=keepdims)
+        if keepdims:
+            return np.nanmax(arr, axis=axis, keepdims=True)
+        return np.nanmax(arr, axis=axis)
 
 
 def _coerce_block_float(blk: Any) -> np.ndarray:
@@ -1509,7 +1516,12 @@ def dask_reduce(
 
     mvf = _validate_min_valid_frac(min_valid_frac)
     dask_arr = da_ordered.data
-    n_reg = len(prepared) if prepared is not None else rs_plan.n_regions
+    if prepared is not None:
+        n_reg = len(prepared)
+    elif rs_plan is not None:
+        n_reg = rs_plan.n_regions
+    else:
+        raise ValueError("Either prepared or rs_plan must be provided")
     if grid.kind in ("unstructured", "healpix"):
         sdim = 1
     elif grid.kind == "nd" and grid.spatial_shape is not None:
@@ -1648,6 +1660,7 @@ def dask_reduce(
             )
         else:
             # Keep Dask-backed weights lazy inside the Dask graph instead of eager compute().
+            assert w_raw is not None
             w_single = w_raw.rechunk(-1)
             if w_single.ndim == 1 and (sdim == 1 or grid.kind == "rectilinear"):
                 w_ind: tuple[int, ...] = (n_lead,)
@@ -1777,6 +1790,7 @@ def dask_reduce(
                 meta=np.empty((0,) * len(out_ind_frac), dtype=np.float64),
             )
         else:
+            assert w_raw_frac is not None
             w_single_frac = w_raw_frac.rechunk(-1)
             w_dummy_ind = tuple(range(n_lead + 100, n_lead + 100 + w_single_frac.ndim))
 
@@ -1956,19 +1970,19 @@ def dask_reduce(
             if is_dask_collection(w_raw):
                 if w_raw.ndim == 1:
                     w_dask = w_raw.rechunk((spatial_chunks[0],))
-                    w_ind: tuple[int, ...] = (n_lead,)
+                    w_multi_ind: tuple[int, ...] = (n_lead,)
                 else:
                     w_dask = w_raw.rechunk(spatial_chunks)
-                    w_ind = spatial_sum_axes
+                    w_multi_ind = spatial_sum_axes
             else:
                 w_arr = _coerce_weights_np(w_raw)
                 if w_arr.ndim == 1:
                     w_dask = da.from_array(w_arr, chunks=(spatial_chunks[0],))
-                    w_ind = (n_lead,)
+                    w_multi_ind = (n_lead,)
                 else:
                     w_dask = da.from_array(w_arr, chunks=spatial_chunks)
-                    w_ind = spatial_sum_axes
-            args.extend([w_dask, w_ind])
+                    w_multi_ind = spatial_sum_axes
+            args.extend([w_dask, w_multi_ind])
 
         if kind == "mean":
             stat_ax = n_lead + sdim
@@ -2074,7 +2088,12 @@ def dask_reduce_multi(
     mvf = _validate_min_valid_frac(min_valid_frac)
 
     dask_arr = da_ordered.data
-    n_reg = len(prepared) if prepared is not None else rs_plan.n_regions
+    if prepared is not None:
+        n_reg = len(prepared)
+    elif rs_plan is not None:
+        n_reg = rs_plan.n_regions
+    else:
+        raise ValueError("Either prepared or rs_plan must be provided")
     if grid.kind in ("unstructured", "healpix"):
         sdim = 1
     elif grid.kind == "nd" and grid.spatial_shape is not None:
@@ -2203,6 +2222,7 @@ def dask_reduce_multi(
             meta=np.empty((0,) * len(out_ind), dtype=np.float64),
         )
     else:
+        assert w_raw is not None
         w_single = w_raw.rechunk(-1)
         if w_single.ndim == 1 and (sdim == 1 or grid.kind == "rectilinear"):
             w_ind: tuple[int, ...] = (n_lead,)

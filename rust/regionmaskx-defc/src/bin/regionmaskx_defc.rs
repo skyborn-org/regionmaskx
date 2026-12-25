@@ -3,7 +3,7 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process;
+use std::process::ExitCode;
 
 use regionmaskx_defc::{
     compile_climate_indices, compile_geojson_file, compile_giorgi, compile_htap, compile_prudence,
@@ -167,7 +167,7 @@ fn write_atomic(out_path: &Path, bytes: &[u8]) -> Result<(), String> {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("pack"),
-        process::id()
+        std::process::id()
     );
     let tmp_path = out_path.with_file_name(tmp_name);
     fs::write(&tmp_path, bytes).map_err(|e| format!("write temp failed: {e}"))?;
@@ -175,18 +175,40 @@ fn write_atomic(out_path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_format_version(raw: &str) -> u16 {
-    let ver = raw
-        .parse::<u16>()
-        .expect("invalid --format-version (expected 1 or 2)");
-    if ver != 1 && ver != 2 {
-        eprintln!("Unsupported --format-version {ver}; expected 1 or 2");
-        process::exit(2);
-    }
-    ver
+struct CliErr {
+    code: u8,
+    msg: String,
 }
 
-fn cmd_emit_placeholder(out_path: &Path, format_version: u16) {
+impl CliErr {
+    fn fail(msg: impl Into<String>) -> Self {
+        Self {
+            code: 1,
+            msg: msg.into(),
+        }
+    }
+
+    fn usage(msg: impl Into<String>) -> Self {
+        Self {
+            code: 2,
+            msg: msg.into(),
+        }
+    }
+}
+
+fn parse_format_version(raw: &str) -> Result<u16, CliErr> {
+    let ver = raw
+        .parse::<u16>()
+        .map_err(|_| CliErr::usage("invalid --format-version (expected 1 or 2)"))?;
+    if ver != 1 && ver != 2 {
+        return Err(CliErr::usage(format!(
+            "Unsupported --format-version {ver}; expected 1 or 2"
+        )));
+    }
+    Ok(ver)
+}
+
+fn cmd_emit_placeholder(out_path: &Path, format_version: u16) -> Result<(), CliErr> {
     let header = DatasetHeader::new(
         "builtin.placeholder",
         "0.0.0",
@@ -203,19 +225,26 @@ fn cmd_emit_placeholder(out_path: &Path, format_version: u16) {
     };
     let bytes = bundle
         .to_zstd_with_version(19, format_version)
-        .expect("failed to encode placeholder RMXR bundle");
-    write_atomic(out_path, &bytes).expect("failed to write placeholder RMXR file");
+        .map_err(|e| CliErr::fail(format!("failed to encode placeholder RMXR bundle: {e}")))?;
+    write_atomic(out_path, &bytes)
+        .map_err(|e| CliErr::fail(format!("failed to write placeholder RMXR file: {e}")))?;
+    Ok(())
 }
 
-fn cmd_inspect(in_path: &Path) {
-    let raw = fs::read(in_path).expect("failed to read RMXR file");
+fn cmd_inspect(in_path: &Path) -> Result<(), CliErr> {
+    let raw =
+        fs::read(in_path).map_err(|e| CliErr::fail(format!("failed to read RMXR file: {e}")))?;
     let file_hash = blake3::hash(&raw);
     let toc = if raw.starts_with(&MAGIC) {
-        Some(EncodedRegistryToc::from_bytes(&raw).expect("invalid RMXR TOC"))
+        Some(
+            EncodedRegistryToc::from_bytes(&raw)
+                .map_err(|e| CliErr::fail(format!("invalid RMXR TOC: {e}")))?,
+        )
     } else {
         None
     };
-    let bundle = EncodedRegistryBundle::from_zstd(&raw).expect("invalid RMXR bundle");
+    let bundle = EncodedRegistryBundle::from_zstd(&raw)
+        .map_err(|e| CliErr::fail(format!("invalid RMXR bundle: {e}")))?;
     let total_regions: usize = bundle.datasets.iter().map(|d| d.regions.len()).sum();
     let version = toc.as_ref().map_or(1, |t| t.version);
     println!(
@@ -256,21 +285,28 @@ fn cmd_inspect(in_path: &Path) {
             &digest_hex.as_str()[..16]
         );
     }
+    Ok(())
 }
 
-fn cmd_verify(in_path: &Path) {
-    let raw = fs::read(in_path).expect("failed to read RMXR file");
+fn cmd_verify(in_path: &Path) -> Result<(), CliErr> {
+    let raw =
+        fs::read(in_path).map_err(|e| CliErr::fail(format!("failed to read RMXR file: {e}")))?;
     let version = if raw.starts_with(&MAGIC) {
-        let toc = EncodedRegistryToc::from_bytes(&raw).expect("RMXR TOC verification failed");
+        let toc = EncodedRegistryToc::from_bytes(&raw)
+            .map_err(|e| CliErr::fail(format!("RMXR TOC verification failed: {e}")))?;
         toc.version
     } else {
         1
     };
-    let bundle = EncodedRegistryBundle::from_zstd(&raw).expect("RMXR verification failed");
+    let bundle = EncodedRegistryBundle::from_zstd(&raw)
+        .map_err(|e| CliErr::fail(format!("RMXR verification failed: {e}")))?;
     for ds in &bundle.datasets {
-        ds.validate().unwrap_or_else(|e| {
-            panic!("dataset `{}` validation failed: {e}", ds.header.dataset_id)
-        });
+        ds.validate().map_err(|e| {
+            CliErr::fail(format!(
+                "dataset `{}` validation failed: {e}",
+                ds.header.dataset_id
+            ))
+        })?;
     }
     println!(
         "VERIFIED OK: {} (version={}, {} bytes, {} datasets)",
@@ -279,6 +315,7 @@ fn cmd_verify(in_path: &Path) {
         raw.len(),
         bundle.datasets.len()
     );
+    Ok(())
 }
 
 fn cmd_compile_manifest(
@@ -287,37 +324,36 @@ fn cmd_compile_manifest(
     cli_max_bytes: Option<usize>,
     cli_level: Option<i32>,
     cli_format_version: Option<u16>,
-) {
-    let text = fs::read_to_string(manifest_path).expect("failed to read manifest JSON");
-    let manifest: BundleManifest =
-        serde_json::from_str(&text).expect("failed to parse manifest JSON");
+) -> Result<(), CliErr> {
+    let text = fs::read_to_string(manifest_path)
+        .map_err(|e| CliErr::fail(format!("failed to read manifest JSON: {e}")))?;
+    let manifest: BundleManifest = serde_json::from_str(&text)
+        .map_err(|e| CliErr::fail(format!("failed to parse manifest JSON: {e}")))?;
 
     let mut datasets = Vec::with_capacity(manifest.datasets.len());
     for entry in manifest.datasets {
         let ds = match entry {
-            ManifestDatasetEntry::Giorgi => {
-                compile_giorgi(DEFAULT_QUANT_SCALE).expect("failed to compile giorgi")
-            }
-            ManifestDatasetEntry::Srex => {
-                compile_srex(DEFAULT_QUANT_SCALE).expect("failed to compile srex")
-            }
-            ManifestDatasetEntry::Prudence => {
-                compile_prudence(DEFAULT_QUANT_SCALE).expect("failed to compile prudence")
-            }
+            ManifestDatasetEntry::Giorgi => compile_giorgi(DEFAULT_QUANT_SCALE)
+                .map_err(|e| CliErr::fail(format!("failed to compile giorgi: {e}")))?,
+            ManifestDatasetEntry::Srex => compile_srex(DEFAULT_QUANT_SCALE)
+                .map_err(|e| CliErr::fail(format!("failed to compile srex: {e}")))?,
+            ManifestDatasetEntry::Prudence => compile_prudence(DEFAULT_QUANT_SCALE)
+                .map_err(|e| CliErr::fail(format!("failed to compile prudence: {e}")))?,
             ManifestDatasetEntry::ClimateIndices => compile_climate_indices(DEFAULT_QUANT_SCALE)
-                .expect("failed to compile climate_indices"),
-            ManifestDatasetEntry::Htap => {
-                compile_htap(DEFAULT_QUANT_SCALE).expect("failed to compile htap")
-            }
+                .map_err(|e| CliErr::fail(format!("failed to compile climate_indices: {e}")))?,
+            ManifestDatasetEntry::Htap => compile_htap(DEFAULT_QUANT_SCALE)
+                .map_err(|e| CliErr::fail(format!("failed to compile htap: {e}")))?,
             ManifestDatasetEntry::Shapefile(spec) => {
                 let opts = spec.to_ingest_options();
-                compile_shapefile(Path::new(&spec.path), &opts)
-                    .unwrap_or_else(|e| panic!("failed to compile shapefile `{}`: {e}", spec.path))
+                compile_shapefile(Path::new(&spec.path), &opts).map_err(|e| {
+                    CliErr::fail(format!("failed to compile shapefile `{}`: {e}", spec.path))
+                })?
             }
             ManifestDatasetEntry::Geojson(spec) => {
                 let opts = spec.to_ingest_options();
-                compile_geojson_file(Path::new(&spec.path), &opts)
-                    .unwrap_or_else(|e| panic!("failed to compile geojson `{}`: {e}", spec.path))
+                compile_geojson_file(Path::new(&spec.path), &opts).map_err(|e| {
+                    CliErr::fail(format!("failed to compile geojson `{}`: {e}", spec.path))
+                })?
             }
         };
         datasets.push(ds);
@@ -328,22 +364,23 @@ fn cmd_compile_manifest(
     let format_version = cli_format_version.unwrap_or(manifest.format_version);
     let bytes = bundle
         .to_zstd_with_version(level, format_version)
-        .expect("failed to compress RMXR bundle");
+        .map_err(|e| CliErr::fail(format!("failed to compress RMXR bundle: {e}")))?;
 
     let max_bytes = cli_max_bytes.or(manifest.max_bytes);
     if let Some(limit) = max_bytes {
         if bytes.len() > limit {
-            eprintln!(
+            return Err(CliErr::fail(format!(
                 "ERROR: compiled RMXR bundle size {} bytes exceeds limit {} bytes",
                 bytes.len(),
                 limit
-            );
-            process::exit(1);
+            )));
         }
     }
 
-    write_atomic(out_path, &bytes).expect("failed to write compiled RMXR bundle");
-    let decoded = EncodedRegistryBundle::from_zstd(&bytes).expect("roundtrip verify failed");
+    write_atomic(out_path, &bytes)
+        .map_err(|e| CliErr::fail(format!("failed to write compiled RMXR bundle: {e}")))?;
+    let decoded = EncodedRegistryBundle::from_zstd(&bytes)
+        .map_err(|e| CliErr::fail(format!("roundtrip verify failed: {e}")))?;
     println!(
         "COMPILED OK: {} (version={}, {} bytes, {} datasets, {} regions)",
         out_path.display(),
@@ -356,6 +393,7 @@ fn cmd_compile_manifest(
             .map(|d| d.regions.len())
             .sum::<usize>()
     );
+    Ok(())
 }
 
 fn cmd_repack(
@@ -364,24 +402,27 @@ fn cmd_repack(
     level: i32,
     format_version: u16,
     max_bytes: Option<usize>,
-) {
-    let raw = fs::read(in_path).expect("failed to read input RMXR file");
-    let bundle = EncodedRegistryBundle::from_zstd(&raw).expect("failed to decode input RMXR");
+) -> Result<(), CliErr> {
+    let raw = fs::read(in_path)
+        .map_err(|e| CliErr::fail(format!("failed to read input RMXR file: {e}")))?;
+    let bundle = EncodedRegistryBundle::from_zstd(&raw)
+        .map_err(|e| CliErr::fail(format!("failed to decode input RMXR: {e}")))?;
     let bytes = bundle
         .to_zstd_with_version(level, format_version)
-        .expect("failed to encode output RMXR");
+        .map_err(|e| CliErr::fail(format!("failed to encode output RMXR: {e}")))?;
     if let Some(limit) = max_bytes {
         if bytes.len() > limit {
-            eprintln!(
+            return Err(CliErr::fail(format!(
                 "ERROR: repacked RMXR bundle size {} bytes exceeds limit {} bytes",
                 bytes.len(),
                 limit
-            );
-            process::exit(1);
+            )));
         }
     }
-    write_atomic(out_path, &bytes).expect("failed to write repacked RMXR bundle");
-    let decoded = EncodedRegistryBundle::from_zstd(&bytes).expect("roundtrip verify failed");
+    write_atomic(out_path, &bytes)
+        .map_err(|e| CliErr::fail(format!("failed to write repacked RMXR bundle: {e}")))?;
+    let decoded = EncodedRegistryBundle::from_zstd(&bytes)
+        .map_err(|e| CliErr::fail(format!("roundtrip verify failed: {e}")))?;
     println!(
         "REPACKED OK: {} -> {} (version={}, {} bytes, {} datasets, {} regions)",
         in_path.display(),
@@ -395,9 +436,10 @@ fn cmd_repack(
             .map(|d| d.regions.len())
             .sum::<usize>()
     );
+    Ok(())
 }
 
-fn cmd_compile_file(args: &[String]) {
+fn cmd_compile_file(args: &[String]) -> Result<(), CliErr> {
     let input = PathBuf::from(&args[2]);
     let mut out_path: Option<PathBuf> = None;
     let mut opts = IngestOptions::default();
@@ -440,36 +482,44 @@ fn cmd_compile_file(args: &[String]) {
                 i += 1;
             }
             "--level" if i + 1 < args.len() => {
-                level = args[i + 1].parse::<i32>().expect("invalid --level");
+                level = args[i + 1]
+                    .parse::<i32>()
+                    .map_err(|_| CliErr::usage("invalid --level"))?;
                 i += 2;
             }
             "--format-version" if i + 1 < args.len() => {
-                format_version = parse_format_version(&args[i + 1]);
+                format_version = parse_format_version(&args[i + 1])?;
                 i += 2;
             }
             other => {
-                eprintln!("Unknown argument: {other}");
-                process::exit(2);
+                return Err(CliErr::usage(format!("Unknown argument: {other}")));
             }
         }
     }
 
-    let out_path = out_path.expect("--out <out.rmx.zst> is required");
+    let out_path = out_path.ok_or_else(|| CliErr::usage("--out <out.rmx.zst> is required"))?;
     let ext = input
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
     let ds = match ext.as_str() {
-        "shp" => compile_shapefile(&input, &opts).expect("shapefile compile failed"),
-        "geojson" | "json" => compile_geojson_file(&input, &opts).expect("geojson compile failed"),
-        other => panic!("unsupported input extension `.{other}`"),
+        "shp" => compile_shapefile(&input, &opts)
+            .map_err(|e| CliErr::fail(format!("shapefile compile failed: {e}")))?,
+        "geojson" | "json" => compile_geojson_file(&input, &opts)
+            .map_err(|e| CliErr::fail(format!("geojson compile failed: {e}")))?,
+        other => {
+            return Err(CliErr::usage(format!(
+                "unsupported input extension `.{other}`"
+            )))
+        }
     };
     let bundle = EncodedRegistryBundle { datasets: vec![ds] };
     let bytes = bundle
         .to_zstd_with_version(level, format_version)
-        .expect("zstd compression failed");
-    write_atomic(&out_path, &bytes).expect("failed to write output pack");
+        .map_err(|e| CliErr::fail(format!("zstd compression failed: {e}")))?;
+    write_atomic(&out_path, &bytes)
+        .map_err(|e| CliErr::fail(format!("failed to write output pack: {e}")))?;
     println!(
         "COMPILED FILE OK: {} -> {} (version={}, {} bytes)",
         input.display(),
@@ -477,9 +527,10 @@ fn cmd_compile_file(args: &[String]) {
         format_version,
         bytes.len()
     );
+    Ok(())
 }
 
-fn main() {
+fn run() -> Result<(), CliErr> {
     let args: Vec<String> = env::args().collect();
     if args.len() >= 3 && args[1] == "--emit-placeholder" {
         let mut format_version = FORMAT_VERSION_V2;
@@ -487,25 +538,21 @@ fn main() {
         while i < args.len() {
             match args[i].as_str() {
                 "--format-version" if i + 1 < args.len() => {
-                    format_version = parse_format_version(&args[i + 1]);
+                    format_version = parse_format_version(&args[i + 1])?;
                     i += 2;
                 }
                 other => {
-                    eprintln!("Unknown argument: {other}");
-                    process::exit(2);
+                    return Err(CliErr::usage(format!("Unknown argument: {other}")));
                 }
             }
         }
-        cmd_emit_placeholder(Path::new(&args[2]), format_version);
-        return;
+        return cmd_emit_placeholder(Path::new(&args[2]), format_version);
     }
     if args.len() >= 3 && args[1] == "--inspect" {
-        cmd_inspect(Path::new(&args[2]));
-        return;
+        return cmd_inspect(Path::new(&args[2]));
     }
     if args.len() >= 3 && args[1] == "--verify" {
-        cmd_verify(Path::new(&args[2]));
-        return;
+        return cmd_verify(Path::new(&args[2]));
     }
     if args.len() >= 3 && args[1] == "--repack" {
         let in_path = PathBuf::from(&args[2]);
@@ -521,26 +568,30 @@ fn main() {
                     i += 2;
                 }
                 "--max-bytes" if i + 1 < args.len() => {
-                    max_bytes = Some(args[i + 1].parse::<usize>().expect("invalid --max-bytes"));
+                    max_bytes = Some(
+                        args[i + 1]
+                            .parse::<usize>()
+                            .map_err(|_| CliErr::usage("invalid --max-bytes"))?,
+                    );
                     i += 2;
                 }
                 "--level" if i + 1 < args.len() => {
-                    level = args[i + 1].parse::<i32>().expect("invalid --level");
+                    level = args[i + 1]
+                        .parse::<i32>()
+                        .map_err(|_| CliErr::usage("invalid --level"))?;
                     i += 2;
                 }
                 "--format-version" if i + 1 < args.len() => {
-                    format_version = parse_format_version(&args[i + 1]);
+                    format_version = parse_format_version(&args[i + 1])?;
                     i += 2;
                 }
                 other => {
-                    eprintln!("Unknown argument: {other}");
-                    process::exit(2);
+                    return Err(CliErr::usage(format!("Unknown argument: {other}")));
                 }
             }
         }
-        let out_path = out_path.expect("--out <out.rmx.zst> is required");
-        cmd_repack(&in_path, &out_path, level, format_version, max_bytes);
-        return;
+        let out_path = out_path.ok_or_else(|| CliErr::usage("--out <out.rmx.zst> is required"))?;
+        return cmd_repack(&in_path, &out_path, level, format_version, max_bytes);
     }
     if args.len() >= 3 && args[1] == "--compile-manifest" {
         let manifest_path = PathBuf::from(&args[2]);
@@ -556,35 +607,49 @@ fn main() {
                     i += 2;
                 }
                 "--max-bytes" if i + 1 < args.len() => {
-                    max_bytes = Some(args[i + 1].parse::<usize>().expect("invalid --max-bytes"));
+                    max_bytes = Some(
+                        args[i + 1]
+                            .parse::<usize>()
+                            .map_err(|_| CliErr::usage("invalid --max-bytes"))?,
+                    );
                     i += 2;
                 }
                 "--level" if i + 1 < args.len() => {
-                    level = Some(args[i + 1].parse::<i32>().expect("invalid --level"));
+                    level = Some(
+                        args[i + 1]
+                            .parse::<i32>()
+                            .map_err(|_| CliErr::usage("invalid --level"))?,
+                    );
                     i += 2;
                 }
                 "--format-version" if i + 1 < args.len() => {
-                    format_version = Some(parse_format_version(&args[i + 1]));
+                    format_version = Some(parse_format_version(&args[i + 1])?);
                     i += 2;
                 }
                 other => {
-                    eprintln!("Unknown argument: {other}");
-                    process::exit(2);
+                    return Err(CliErr::usage(format!("Unknown argument: {other}")));
                 }
             }
         }
-        let out_path = out_path.expect("--out <out.rmx.zst> is required");
-        cmd_compile_manifest(&manifest_path, &out_path, max_bytes, level, format_version);
-        return;
+        let out_path = out_path.ok_or_else(|| CliErr::usage("--out <out.rmx.zst> is required"))?;
+        return cmd_compile_manifest(&manifest_path, &out_path, max_bytes, level, format_version);
     }
     if args.len() >= 3 && args[1] == "--compile-file" {
-        cmd_compile_file(&args);
-        return;
+        return cmd_compile_file(&args);
     }
 
-    eprintln!(
+    Err(CliErr::usage(format!(
         "regionmaskx-defc v{}\nUsage:\n  regionmaskx-defc --emit-placeholder <out.rmx.zst> [--format-version 1|2]\n  regionmaskx-defc --inspect <in.rmx.zst>\n  regionmaskx-defc --verify <in.rmx.zst>\n  regionmaskx-defc --repack <in.rmx.zst> --out <out.rmx.zst> [--max-bytes N] [--level 19] [--format-version 1|2]\n  regionmaskx-defc --compile-manifest <manifest.json> --out <out.rmx.zst> [--max-bytes N] [--level 19] [--format-version 1|2]\n  regionmaskx-defc --compile-file <in.shp|in.geojson> --out <out.rmx.zst> --id <dataset_id> [--format-version 1|2] [...]",
         env!("CARGO_PKG_VERSION")
-    );
-    process::exit(2);
+    )))
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("{}", err.msg);
+            ExitCode::from(err.code)
+        }
+    }
 }

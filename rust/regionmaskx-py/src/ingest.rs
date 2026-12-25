@@ -598,7 +598,9 @@ impl<'a> WkbReader<'a> {
             .get(self.pos..self.pos + 4)
             .ok_or_else(|| "unexpected EOF reading WKB u32".to_string())?;
         self.pos += 4;
-        let arr: [u8; 4] = slice.try_into().unwrap();
+        let arr: [u8; 4] = slice
+            .try_into()
+            .map_err(|_| "invalid WKB u32 slice length".to_string())?;
         Ok(if le {
             u32::from_le_bytes(arr)
         } else {
@@ -612,7 +614,9 @@ impl<'a> WkbReader<'a> {
             .get(self.pos..self.pos + 8)
             .ok_or_else(|| "unexpected EOF reading WKB f64".to_string())?;
         self.pos += 8;
-        let arr: [u8; 8] = slice.try_into().unwrap();
+        let arr: [u8; 8] = slice
+            .try_into()
+            .map_err(|_| "invalid WKB f64 slice length".to_string())?;
         Ok(if le {
             f64::from_le_bytes(arr)
         } else {

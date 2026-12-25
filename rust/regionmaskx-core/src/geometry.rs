@@ -1280,10 +1280,13 @@ pub fn repair_polygon_part(
     }
 
     if ext_rings.len() == 1 {
-        return vec![RepairedPart {
-            exterior: ext_rings.pop().expect("len == 1"),
-            holes: repaired_holes,
-        }];
+        if let Some(exterior) = ext_rings.pop() {
+            return vec![RepairedPart {
+                exterior,
+                holes: repaired_holes,
+            }];
+        }
+        return Vec::new();
     }
 
     // Multiple simple loops emerged from figure-8, X-bowtie, or keyhole splits.

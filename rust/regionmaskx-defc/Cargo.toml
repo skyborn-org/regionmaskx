@@ -25,3 +25,6 @@ serde_json = { workspace = true }
 blake3 = { workspace = true }
 shapefile = { workspace = true }
 geojson = { workspace = true }
+
+[lints]
+workspace = true

@@ -156,6 +156,7 @@ pub struct SendConstPtr<T>(pub *const T);
 // SAFETY: Only constructed from a valid NumPy array view whose backing buffer remains
 // immutable and alive for the duration of `py.detach(...)`.
 unsafe impl<T> Send for SendConstPtr<T> {}
+// SAFETY: Concurrent shared reads of the immutable NumPy backing buffer are thread-safe.
 unsafe impl<T> Sync for SendConstPtr<T> {}
 
 impl<T: Copy> SendConstPtr<T> {
@@ -165,6 +166,7 @@ impl<T: Copy> SendConstPtr<T> {
     /// Caller must ensure `base + off` is within the bounds of the underlying NumPy buffer.
     #[inline]
     pub unsafe fn read_at(self, off: isize) -> T {
+        // SAFETY: Caller guarantees `self.0.offset(off)` is within the valid NumPy buffer.
         unsafe { *self.0.offset(off) }
     }
 }
@@ -317,6 +319,7 @@ fn reduce_region_arg_extrema_strided<T: SampleFloat>(
         .zip(&plan.cell_indices[start..end])
         .zip(&plan.weights[start..end])
     {
+        // SAFETY: Caller guarantees `lead_off + sp_off` lies within the valid NumPy buffer.
         let v = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
         if v.is_finite() {
             let ci = cidx as i64;
@@ -381,6 +384,7 @@ fn reduce_region_arg_extrema_strided_par<T: SampleFloat>(
             let mut local_idx = -1_i64;
             let mut d = 0.0_f64;
             for ((&sp_off, &cidx), &w) in sp_c.iter().zip(c_c.iter()).zip(w_c.iter()) {
+                // SAFETY: Caller guarantees `lead_off + sp_off` lies within the valid NumPy buffer.
                 let v = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
                 if v.is_finite() {
                     let ci = cidx as i64;
@@ -437,6 +441,7 @@ fn reduce_region_raw_strided<T: SampleFloat>(
         .iter()
         .zip(&plan.weights[start..end])
     {
+        // SAFETY: Caller guarantees `lead_off + sp_off` lies within the valid NumPy buffer.
         let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
         if x.is_finite() {
             val_acc += x * w;
@@ -477,6 +482,7 @@ fn reduce_region_kind_strided<T: SampleFloat>(
         ReductionKind::Var { ddof } | ReductionKind::Std { ddof } => {
             let mut acc = VarAccum::default();
             for (&sp_off, &w) in sp_slice.iter().zip(w_slice.iter()) {
+                // SAFETY: Caller guarantees `lead_off + sp_off` lies within the valid NumPy buffer.
                 let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
                 acc.push(x, w);
             }
@@ -492,6 +498,7 @@ fn reduce_region_kind_strided<T: SampleFloat>(
             let mut best = f64::INFINITY;
             let mut vw = 0.0_f64;
             for (&sp_off, &w) in sp_slice.iter().zip(w_slice.iter()) {
+                // SAFETY: Caller guarantees `lead_off + sp_off` lies within the valid NumPy buffer.
                 let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
                 if x.is_finite() {
                     if x < best {
@@ -512,6 +519,7 @@ fn reduce_region_kind_strided<T: SampleFloat>(
             let mut best = f64::NEG_INFINITY;
             let mut vw = 0.0_f64;
             for (&sp_off, &w) in sp_slice.iter().zip(w_slice.iter()) {
+                // SAFETY: Caller guarantees `lead_off + sp_off` lies within the valid NumPy buffer.
                 let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
                 if x.is_finite() {
                     if x > best {
@@ -532,6 +540,7 @@ fn reduce_region_kind_strided<T: SampleFloat>(
             scratch.clear();
             let mut vw = 0.0_f64;
             for (&sp_off, &w) in sp_slice.iter().zip(w_slice.iter()) {
+                // SAFETY: Caller guarantees `lead_off + sp_off` lies within the valid NumPy buffer.
                 let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
                 if x.is_finite() && w.is_finite() && w > 0.0 {
                     vw += w;
@@ -547,6 +556,7 @@ fn reduce_region_kind_strided<T: SampleFloat>(
         ReductionKind::Skew | ReductionKind::Kurtosis => {
             let mut acc = MomentAccum::default();
             for (&sp_off, &w) in sp_slice.iter().zip(w_slice.iter()) {
+                // SAFETY: Caller guarantees `lead_off + sp_off` lies within the valid NumPy buffer.
                 let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
                 acc.push(x, w);
             }
@@ -595,6 +605,7 @@ fn reduce_region_kind_strided<T: SampleFloat>(
         ReductionKind::WeightSum => {
             let mut vw = 0.0_f64;
             for (&sp_off, &w) in sp_slice.iter().zip(w_slice.iter()) {
+                // SAFETY: Caller guarantees `lead_off + sp_off` lies within the valid NumPy buffer.
                 let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
                 if x.is_finite() && w.is_finite() && w > 0.0 {
                     vw += w;
@@ -630,6 +641,7 @@ fn reduce_region_raw_strided_par<T: SampleFloat>(
             let mut wa = 0.0_f64;
             let mut cnt = 0usize;
             for (&sp_off, &w) in sp_c.iter().zip(w_c.iter()) {
+                // SAFETY: Caller guarantees `lead_off + sp_off` lies within the valid NumPy buffer.
                 let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
                 if x.is_finite() {
                     va += x * w;
@@ -690,6 +702,7 @@ fn reduce_region_kind_strided_par<T: SampleFloat>(
                 .map(|(sp_c, w_c)| {
                     let mut local = VarAccum::default();
                     for (&sp_off, &w) in sp_c.iter().zip(w_c.iter()) {
+                        // SAFETY: Caller guarantees `lead_off + sp_off` lies within the valid NumPy buffer.
                         let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
                         local.push(x, w);
                     }
@@ -712,6 +725,7 @@ fn reduce_region_kind_strided_par<T: SampleFloat>(
                     let mut b = f64::INFINITY;
                     let mut d = 0.0_f64;
                     for (&sp_off, &w) in sp_c.iter().zip(w_c.iter()) {
+                        // SAFETY: Caller guarantees `lead_off + sp_off` lies within the valid NumPy buffer.
                         let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
                         if x.is_finite() {
                             if x < b {
@@ -739,6 +753,7 @@ fn reduce_region_kind_strided_par<T: SampleFloat>(
                     let mut b = f64::NEG_INFINITY;
                     let mut d = 0.0_f64;
                     for (&sp_off, &w) in sp_c.iter().zip(w_c.iter()) {
+                        // SAFETY: Caller guarantees `lead_off + sp_off` lies within the valid NumPy buffer.
                         let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
                         if x.is_finite() {
                             if x > b {
@@ -779,6 +794,7 @@ fn reduce_region_kind_strided_par<T: SampleFloat>(
                 .map(|(sp_c, w_c)| {
                     let mut local = MomentAccum::default();
                     for (&sp_off, &w) in sp_c.iter().zip(w_c.iter()) {
+                        // SAFETY: Caller guarantees `lead_off + sp_off` lies within the valid NumPy buffer.
                         let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
                         local.push(x, w);
                     }
@@ -834,6 +850,7 @@ fn reduce_region_kind_strided_par<T: SampleFloat>(
                 .map(|(sp_c, w_c)| {
                     let mut d = 0.0_f64;
                     for (&sp_off, &w) in sp_c.iter().zip(w_c.iter()) {
+                        // SAFETY: Caller guarantees `lead_off + sp_off` lies within the valid NumPy buffer.
                         let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
                         if x.is_finite() && w.is_finite() && w > 0.0 {
                             d += w;
@@ -994,6 +1011,7 @@ pub unsafe fn reduce_plan_multi_strided<T: SampleFloat>(
                 .zip(&plan.cell_indices[start..end])
                 .zip(&plan.weights[start..end])
             {
+                // SAFETY: Caller guarantees `lead_off + sp_off` lies within the valid NumPy buffer.
                 let v = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
                 acc.push_at(v, w, cell_idx, flags);
                 if v.is_finite() && w.is_finite() && w > 0.0 {
@@ -1009,6 +1027,7 @@ pub unsafe fn reduce_plan_multi_strided<T: SampleFloat>(
                 .zip(&plan.cell_indices[start..end])
                 .zip(&plan.weights[start..end])
             {
+                // SAFETY: Caller guarantees `lead_off + sp_off` lies within the valid NumPy buffer.
                 let v = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
                 acc.push_at(v, w, cell_idx, flags);
             }
@@ -1045,6 +1064,7 @@ pub unsafe fn reduce_plan_multi_strided<T: SampleFloat>(
                     );
                     let base_idx = t * n_regions + r;
                     for (s_idx, &val) in tmp.iter().enumerate() {
+                        // SAFETY: Each `(t, r)` pair maps to disjoint slots `s_idx * stride_t_r + t * n_regions + r`.
                         unsafe {
                             *ptr.add(s_idx * stride_t_r + base_idx) = val;
                         }
@@ -1077,6 +1097,7 @@ pub unsafe fn reduce_plan_multi_strided<T: SampleFloat>(
                     let ptr = out_ptr as *mut f64;
                     let base_idx = t * n_regions + r;
                     for (s_idx, &val) in tmp.iter().enumerate() {
+                        // SAFETY: Each `(t, r)` pair maps to disjoint slots `s_idx * stride_t_r + t * n_regions + r`.
                         unsafe {
                             *ptr.add(s_idx * stride_t_r + base_idx) = val;
                         }

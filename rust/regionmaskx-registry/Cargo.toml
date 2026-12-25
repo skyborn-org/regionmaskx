@@ -16,3 +16,6 @@ exclude = ["*.pyc", "__pycache__", ".DS_Store"]
 [dependencies]
 regionmaskx-defc = { workspace = true }
 thiserror = { workspace = true }
+
+[lints]
+workspace = true

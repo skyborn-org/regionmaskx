@@ -74,6 +74,7 @@ dev = [
 module-name = "regionmaskx._regionmaskx_rs"
 manifest-path = "rust/regionmaskx-py/Cargo.toml"
 python-source = "src"
+strip = true
 exclude = [
     "docs/**",
     "tools/**",
@@ -97,3 +98,44 @@ line-length = 110
 [tool.ruff.lint]
 select = ["E", "F", "W"]
 ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.10"
+files = ["src/regionmaskx", "tools"]
+warn_unused_ignores = true
+warn_redundant_casts = true
+show_error_codes = true
+check_untyped_defs = true
+
+[[tool.mypy.overrides]]
+module = [
+    "dask",
+    "dask.*",
+    "geopandas",
+    "geopandas.*",
+    "shapely",
+    "shapely.*",
+    "matplotlib",
+    "matplotlib.*",
+    "cartopy",
+    "cartopy.*",
+    "pyproj",
+    "pyproj.*",
+    "scipy",
+    "scipy.*",
+    "pooch",
+    "pooch.*",
+    "healpy",
+    "healpy.*",
+    "regionmask",
+    "regionmask.*",
+    "pyarrow",
+    "pyarrow.*",
+    "polars",
+    "polars.*",
+    "pandas",
+    "pandas.*",
+    "shapefile",
+    "shapefile.*",
+]
+ignore_missing_imports = true
