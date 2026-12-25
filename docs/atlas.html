@@ -1,0 +1,3533 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>regionmaskx — Interactive Architecture &amp; Feature Atlas</title>
+  <meta name="description" content="Interactive Architecture &amp; Feature Atlas for regionmaskx: regionmaskx-defc, regionmaskx-registry, regionmaskx-core, regionmaskx-py, RMXR v2 packs, analytical/spherical clipping, Gorski HEALPix quadtree, curvilinear &amp; UGRID grids, fused ReductionPlan &amp; Dask streaming, GeoArrow/FlatGeobuf ingestion, and cartography helpers." />
+  <link rel="icon" type="image/svg+xml" href="assets/regionmaskx-logo.svg?v=0.1.0" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,500..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
+  <noscript><link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,500..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" /></noscript>
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('regionmaskx-atlas-theme') || localStorage.getItem('regionmaskx-theme');
+        var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+        document.documentElement.setAttribute('data-theme', saved || (prefersDark ? 'dark' : 'light'));
+      } catch (e) {}
+    })();
+  </script>
+  <style>
+    /* ==========================================================================
+       regionmaskx Architecture Atlas — Architectural Grid & Liquid Glass
+       Apache-2.0
+       ========================================================================== */
+    :root,
+    [data-theme="light"] {
+      --bg: #f2f1ee;
+      --bg-raised: #faf9f7;
+      --bg-sunken: #e9e8e4;
+      --ink: #101014;
+      --ink-strong: #000000;
+      --muted: rgba(16, 16, 20, 0.62);
+      --faint: rgba(16, 16, 20, 0.42);
+      --line: rgba(16, 16, 20, 0.16);
+      --line-strong: rgba(16, 16, 20, 0.40);
+      --accent: #036ba0;
+      --accent-ink: #074d7a;
+      --app: #0d4f8b;
+      --app-ink: #0d4f8b;
+      --teal: #036ba0;
+      --emerald: #059669;
+      --invert-bg: #101014;
+      --invert-fg: #f2f1ee;
+      --specular: rgba(255, 255, 255, 0.65);
+      --grid-dot: rgba(16, 16, 20, 0.13);
+      --wing-bg: rgba(250, 249, 247, 0.84);
+      --card-shadow: 0 2px 8px rgba(16, 16, 20, 0.05);
+      --card-shadow-hover: 0 8px 24px rgba(16, 16, 20, 0.12);
+      --drawer-backdrop: rgba(16, 16, 20, 0.28);
+
+      --st-implemented: #059669;
+      --st-implemented-bg: rgba(5, 150, 105, 0.10);
+      --st-companion: #036ba0;
+      --st-companion-bg: rgba(3, 107, 160, 0.10);
+      --st-candidate: #7c3aed;
+      --st-candidate-bg: rgba(124, 58, 237, 0.10);
+
+      --syn-kw: #0d4f8b;
+      --syn-fn: #1659c4;
+      --syn-str: #b45309;
+      --syn-cmt: rgba(16, 16, 20, 0.45);
+      color-scheme: light;
+    }
+
+    [data-theme="dark"] {
+      --bg: #121316;
+      --bg-raised: #101014;
+      --bg-sunken: #060607;
+      --ink: #f2f1ee;
+      --ink-strong: #ffffff;
+      --muted: rgba(242, 241, 238, 0.62);
+      --faint: rgba(242, 241, 238, 0.40);
+      --line: rgba(242, 241, 238, 0.15);
+      --line-strong: rgba(242, 241, 238, 0.40);
+      --accent: #38bdf8;
+      --accent-ink: #7dd3fc;
+      --app: #0284c7;
+      --app-ink: #f4a82c;
+      --teal: #2dd4bf;
+      --emerald: #34d399;
+      --invert-bg: #ffffff;
+      --invert-fg: #0b0b0c;
+      --specular: rgba(255, 255, 255, 0.08);
+      --grid-dot: rgba(242, 241, 238, 0.11);
+      --wing-bg: rgba(16, 16, 20, 0.86);
+      --card-shadow: 0 2px 10px rgba(0, 0, 0, 0.34);
+      --card-shadow-hover: 0 10px 28px rgba(0, 0, 0, 0.56);
+      --drawer-backdrop: rgba(6, 6, 7, 0.60);
+
+      --st-implemented: #34d399;
+      --st-implemented-bg: rgba(52, 211, 153, 0.13);
+      --st-companion: #38bdf8;
+      --st-companion-bg: rgba(56, 189, 248, 0.13);
+      --st-candidate: #a78bfa;
+      --st-candidate-bg: rgba(167, 139, 250, 0.14);
+
+      --syn-kw: #38bdf8;
+      --syn-fn: #74aaff;
+      --syn-str: #f4a82c;
+      --syn-cmt: rgba(242, 241, 238, 0.44);
+      color-scheme: dark;
+    }
+
+    :root {
+      --font-display: 'Archivo', 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans SC', sans-serif;
+      --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans SC', sans-serif;
+      --font-mono: 'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --topbar-h: 48px;
+      --ctrl-h: 44px;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+      border-radius: 0;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      background-color: var(--bg);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+      transition: background-color 180ms ease, color 180ms ease;
+    }
+
+    body.mode-map {
+      overflow: hidden;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+
+    body.mode-matrix {
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+    }
+
+    a { color: inherit; text-decoration: none; }
+    button { font: inherit; color: inherit; background: none; border: none; padding: 0; cursor: pointer; }
+    code, pre { font-family: var(--font-mono); }
+
+    .hud-label {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 500;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      line-height: 1;
+    }
+
+    /* Sticky 48px Liquid-Glass Topbar */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 80;
+      height: var(--topbar-h);
+      flex-shrink: 0;
+      border-bottom: 1px solid var(--line);
+      background: color-mix(in srgb, var(--bg) 78%, transparent);
+      backdrop-filter: blur(16px) saturate(180%);
+      -webkit-backdrop-filter: blur(16px) saturate(180%);
+      box-shadow: inset 0 1px 0 var(--specular);
+      display: flex;
+      align-items: stretch;
+      justify-content: space-between;
+    }
+
+    .topbar-left, .topbar-right {
+      display: flex;
+      align-items: stretch;
+      min-width: 0;
+    }
+
+    .brand-cell {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 0 14px;
+      border-right: 1px solid var(--line);
+      flex-shrink: 0;
+      cursor: pointer;
+      transition: background-color 140ms ease;
+    }
+
+    .brand-cell:hover { background: var(--bg-raised); }
+
+    .brand-logo {
+      width: 26px;
+      height: 26px;
+      flex-shrink: 0;
+      object-fit: contain;
+      display: block;
+    }
+
+    .brand-title {
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: 15px;
+      letter-spacing: -0.02em;
+      color: var(--ink-strong);
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+      white-space: nowrap;
+    }
+
+    .brand-title .accent { color: var(--accent-ink); }
+    .brand-tag {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      letter-spacing: 0.14em;
+      color: var(--faint);
+      border: 1px solid var(--line);
+      padding: 2px 5px;
+    }
+
+    .view-switch {
+      display: inline-flex;
+      align-items: stretch;
+      border-right: 1px solid var(--line);
+      flex-shrink: 0;
+    }
+
+    .view-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 0 14px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+      border-right: 1px solid var(--line);
+      white-space: nowrap;
+      transition: background-color 140ms ease, color 140ms ease;
+    }
+
+    .view-btn:last-child { border-right: none; }
+    .view-btn:hover { color: var(--ink-strong); background: var(--bg-raised); }
+    .view-btn.is-active { background: var(--invert-bg); color: var(--invert-fg); }
+
+    .hud-stats {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 0 16px;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+
+    .hud-stats::-webkit-scrollbar { display: none; }
+
+    .hud-stat {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    .hud-stat strong {
+      color: var(--ink-strong);
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .stat-dot {
+      width: 7px;
+      height: 7px;
+      display: inline-block;
+      flex-shrink: 0;
+    }
+
+    .wishlist-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 0 14px;
+      border-left: 1px solid var(--line);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      color: var(--ink);
+      white-space: nowrap;
+      transition: background-color 140ms ease, color 140ms ease;
+    }
+
+    .wishlist-btn:hover { background: var(--bg-raised); }
+    .wishlist-btn.has-items {
+      background: var(--st-candidate-bg);
+      color: var(--st-candidate);
+    }
+
+    .wishlist-count {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 19px;
+      height: 19px;
+      padding: 0 5px;
+      background: var(--invert-bg);
+      color: var(--invert-fg);
+      font-size: 10px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .wishlist-btn.has-items .wishlist-count {
+      background: var(--st-candidate);
+      color: #ffffff;
+    }
+
+    .seg-group {
+      display: inline-flex;
+      align-items: stretch;
+      border-left: 1px solid var(--line);
+    }
+
+    .seg-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0 10px;
+      color: var(--muted);
+      transition: background-color 140ms ease, color 140ms ease;
+    }
+
+    .seg-btn:hover { color: var(--ink-strong); background: var(--bg-raised); }
+    .seg-btn.is-active { background: var(--bg-sunken); color: var(--ink-strong); font-weight: 700; }
+
+    .tool-btn {
+      width: var(--topbar-h);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-left: 1px solid var(--line);
+      color: var(--ink);
+      font-size: 15px;
+      transition: background-color 140ms ease, color 140ms ease;
+    }
+
+    .tool-btn:hover { background: var(--bg-raised); }
+
+    .github-cta {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 0 14px;
+      border-left: 1px solid var(--line);
+      background: var(--invert-bg);
+      color: var(--invert-fg);
+      transition: background-color 140ms ease, color 140ms ease;
+      white-space: nowrap;
+    }
+
+    .github-cta--muted {
+      background: var(--bg-raised);
+      color: var(--ink);
+    }
+
+    .github-cta:hover { background: var(--app); color: #ffffff; }
+
+    /* Filter & Search Control Bar */
+    .control-bar {
+      position: sticky;
+      top: var(--topbar-h);
+      z-index: 70;
+      flex-shrink: 0;
+      border-bottom: 1px solid var(--line);
+      background: color-mix(in srgb, var(--bg-raised) 82%, transparent);
+      backdrop-filter: blur(14px) saturate(160%);
+      -webkit-backdrop-filter: blur(14px) saturate(160%);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px 14px;
+      padding: 7px 14px;
+    }
+
+    .filter-group {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+
+    .pill-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 28px;
+      padding: 0 9px;
+      border: 1px solid var(--line);
+      background: var(--bg);
+      color: var(--muted);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 500;
+      white-space: nowrap;
+      transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+    }
+
+    .pill-btn:hover {
+      color: var(--ink-strong);
+      border-color: var(--line-strong);
+      background: var(--bg-raised);
+    }
+
+    .pill-btn.is-active {
+      background: var(--invert-bg);
+      color: var(--invert-fg);
+      border-color: var(--invert-bg);
+    }
+
+    .pill-btn .pill-cnt {
+      font-size: 10px;
+      opacity: 0.72;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .ctrl-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .origin-select {
+      height: 28px;
+      padding: 0 8px;
+      border: 1px solid var(--line);
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      cursor: pointer;
+    }
+
+    .origin-select:focus { outline: none; border-color: var(--accent); }
+
+    .search-box {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+    }
+
+    .search-input {
+      width: 260px;
+      height: 28px;
+      padding: 0 26px 0 9px;
+      border: 1px solid var(--line);
+      background: var(--bg);
+      color: var(--ink-strong);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      transition: border-color 120ms ease, width 150ms ease;
+    }
+
+    .search-input:focus {
+      outline: none;
+      border-color: var(--accent);
+      background: var(--bg-raised);
+    }
+
+    .search-input::placeholder { color: var(--faint); }
+
+    .search-clear {
+      position: absolute;
+      right: 4px;
+      width: 20px;
+      height: 20px;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      color: var(--faint);
+      font-size: 12px;
+    }
+
+    .search-clear.is-visible { display: inline-flex; }
+    .search-clear:hover { color: var(--ink-strong); }
+
+    .match-indicator {
+      display: none;
+      align-items: center;
+      gap: 6px;
+      height: 28px;
+      padding: 0 9px;
+      border: 1px solid var(--accent);
+      background: var(--st-companion-bg);
+      color: var(--accent-ink);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+
+    .match-indicator.is-visible { display: inline-flex; }
+
+    /* MAP VIEW */
+    .map-shell {
+      position: relative;
+      flex: 1 1 auto;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      background-color: var(--bg);
+      background-image:
+        radial-gradient(var(--grid-dot) 1px, transparent 1px),
+        linear-gradient(to right, color-mix(in srgb, var(--line) 32%, transparent) 1px, transparent 1px),
+        linear-gradient(to bottom, color-mix(in srgb, var(--line) 32%, transparent) 1px, transparent 1px);
+      background-size: 20px 20px, 100px 100px, 100px 100px;
+    }
+
+    body.mode-matrix .map-shell { display: none; }
+
+    .wing-ribbon {
+      position: relative;
+      z-index: 30;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 5px 14px;
+      border-bottom: 1px solid var(--line);
+      background: color-mix(in srgb, var(--bg) 82%, transparent);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+    }
+
+    .wing-tabs {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+
+    .wing-tabs::-webkit-scrollbar { display: none; }
+
+    .wing-tab {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 24px;
+      padding: 0 8px;
+      border: 1px solid var(--line);
+      background: var(--bg-raised);
+      color: var(--muted);
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      white-space: nowrap;
+      transition: all 120ms ease;
+    }
+
+    .wing-tab:hover {
+      color: var(--ink-strong);
+      border-color: var(--line-strong);
+    }
+
+    .wing-tab.is-active {
+      background: var(--invert-bg);
+      color: var(--invert-fg);
+      border-color: var(--invert-bg);
+    }
+
+    .wing-tab__code {
+      font-weight: 700;
+      color: var(--app-ink);
+    }
+
+    .wing-tab.is-active .wing-tab__code { color: var(--teal); }
+
+    .canvas-controls {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    .zoom-btn {
+      height: 24px;
+      min-width: 26px;
+      padding: 0 7px;
+      border: 1px solid var(--line);
+      background: var(--bg-raised);
+      color: var(--ink);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      transition: all 120ms ease;
+    }
+
+    .zoom-btn:hover {
+      background: var(--invert-bg);
+      color: var(--invert-fg);
+      border-color: var(--invert-bg);
+    }
+
+    .zoom-readout {
+      min-width: 46px;
+      text-align: center;
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .viewport {
+      position: relative;
+      flex: 1 1 auto;
+      overflow: hidden;
+      cursor: grab;
+      user-select: none;
+      -webkit-user-select: none;
+      touch-action: none;
+    }
+
+    .viewport.is-panning { cursor: grabbing; }
+
+    .world {
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 2212px;
+      height: 1136px;
+      transform-origin: 0 0;
+      will-change: transform;
+    }
+
+    .world.is-animating {
+      transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    .conduit-svg {
+      position: absolute;
+      inset: 0;
+      width: 2212px;
+      height: 1136px;
+      pointer-events: none;
+      overflow: visible;
+      z-index: 4;
+    }
+
+    .edge-path {
+      fill: none;
+      stroke: var(--line-strong);
+      stroke-width: 1.5;
+      opacity: 0.28;
+      transition: opacity 160ms ease, stroke 160ms ease, stroke-width 160ms ease;
+    }
+
+    .edge-path--planned { stroke-dasharray: 5 4; }
+    .world.has-focus .edge-path { opacity: 0.08; }
+
+    .edge-path.is-upstream {
+      stroke: var(--accent);
+      stroke-width: 2.6;
+      opacity: 0.95 !important;
+      stroke-dasharray: 8 5;
+      animation: flowForward 1.1s linear infinite;
+    }
+
+    .edge-path.is-downstream {
+      stroke: var(--teal);
+      stroke-width: 2.6;
+      opacity: 0.95 !important;
+      stroke-dasharray: 8 5;
+      animation: flowForward 1.1s linear infinite;
+    }
+
+    @keyframes flowForward {
+      from { stroke-dashoffset: 26; }
+      to { stroke-dashoffset: 0; }
+    }
+
+    .wing-box {
+      position: absolute;
+      border: 1px solid var(--line-strong);
+      background: var(--wing-bg);
+      z-index: 2;
+      transition: border-color 160ms ease;
+    }
+
+    .wing-box::before,
+    .wing-box::after {
+      content: "";
+      position: absolute;
+      width: 9px;
+      height: 9px;
+      border-color: var(--ink-strong);
+      border-style: solid;
+      pointer-events: none;
+    }
+
+    .wing-box::before { top: -1px; left: -1px; border-width: 2px 0 0 2px; }
+    .wing-box::after { bottom: -1px; right: -1px; border-width: 0 2px 2px 0; }
+
+    .wing-head {
+      height: 44px;
+      padding: 0 14px;
+      border-bottom: 1px solid var(--line);
+      background: color-mix(in srgb, var(--bg) 78%, transparent);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .wing-head__left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .wing-badge {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.1em;
+      padding: 3px 6px;
+      background: var(--invert-bg);
+      color: var(--invert-fg);
+      flex-shrink: 0;
+    }
+
+    .wing-title {
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: 13.5px;
+      letter-spacing: -0.01em;
+      color: var(--ink-strong);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .wing-meter {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .wing-meter__bar {
+      width: 52px;
+      height: 6px;
+      background: var(--bg-sunken);
+      border: 1px solid var(--line);
+      display: flex;
+      overflow: hidden;
+    }
+
+    .wing-meter__seg { height: 100%; }
+
+    .wing-meter__txt {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .node-card {
+      position: absolute;
+      z-index: 6;
+      border: 1px solid var(--line);
+      border-left-width: 3px;
+      background: var(--bg-raised);
+      padding: 8px 10px 7px 10px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      cursor: pointer;
+      box-shadow: var(--card-shadow);
+      transition: transform 140ms ease, box-shadow 140ms ease, border-color 140ms ease, opacity 160ms ease, background-color 140ms ease;
+    }
+
+    .node-card:hover {
+      z-index: 12;
+      transform: translateY(-2px);
+      box-shadow: var(--card-shadow-hover);
+      border-color: var(--line-strong);
+    }
+
+    .node-card[data-status="implemented"] { border-left-color: var(--st-implemented); }
+    .node-card[data-status="companion"] { border-left-color: var(--st-companion); }
+    .node-card[data-status="candidate"] { border-left-color: var(--st-candidate); }
+
+    .node-card.is-dimmed { opacity: 0.24; }
+
+    .node-card.is-search-hit {
+      outline: 2px solid var(--accent);
+      outline-offset: 1px;
+    }
+
+    .node-card.is-selected {
+      z-index: 16;
+      outline: 2px solid var(--ink-strong);
+      outline-offset: 1px;
+      box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 26%, transparent), var(--card-shadow-hover);
+    }
+
+    .node-card.is-rel-up {
+      z-index: 11;
+      outline: 1.5px solid var(--accent);
+      background: color-mix(in srgb, var(--bg-raised) 90%, var(--accent) 10%);
+    }
+
+    .node-card.is-rel-down {
+      z-index: 11;
+      outline: 1.5px solid var(--teal);
+      background: color-mix(in srgb, var(--bg-raised) 90%, var(--teal) 10%);
+    }
+
+    .node-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .node-badge-row {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      min-width: 0;
+    }
+
+    .st-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 1.5px 5px;
+      font-family: var(--font-mono);
+      font-size: 9.5px;
+      font-weight: 600;
+      letter-spacing: 0.03em;
+      white-space: nowrap;
+    }
+
+    .st-chip[data-status="implemented"] { color: var(--st-implemented); background: var(--st-implemented-bg); }
+    .st-chip[data-status="companion"] { color: var(--st-companion); background: var(--st-companion-bg); }
+    .st-chip[data-status="candidate"] { color: var(--st-candidate); background: var(--st-candidate-bg); }
+
+    .issue-tag {
+      font-family: var(--font-mono);
+      font-size: 9.5px;
+      font-weight: 700;
+      padding: 1.5px 4.5px;
+      border: 1px solid var(--line);
+      color: var(--ink);
+      background: var(--bg);
+      white-space: nowrap;
+    }
+
+    .wish-star {
+      width: 20px;
+      height: 18px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--st-candidate);
+      border: 1px solid color-mix(in srgb, var(--st-candidate) 45%, transparent);
+      background: var(--st-candidate-bg);
+      flex-shrink: 0;
+      transition: all 120ms ease;
+    }
+
+    .wish-star:hover, .wish-star.is-added {
+      background: var(--st-candidate);
+      color: #ffffff;
+      border-color: var(--st-candidate);
+    }
+
+    .node-title {
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: 12.5px;
+      line-height: 1.24;
+      color: var(--ink-strong);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      margin-top: 3px;
+    }
+
+    .node-sub {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      line-height: 1.28;
+      color: var(--muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .blueprint-plate {
+      position: absolute;
+      z-index: 2;
+      border: 1px solid var(--line-strong);
+      background: color-mix(in srgb, var(--bg-raised) 90%, transparent);
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+
+    .plate-title {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: var(--faint);
+      border-bottom: 1px solid var(--line);
+      padding-bottom: 6px;
+      margin-bottom: 8px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .legend-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 4px 8px;
+    }
+
+    .legend-item {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-family: var(--font-mono);
+      font-size: 9.5px;
+      color: var(--ink);
+    }
+
+    .conduit-key {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-top: 6px;
+      padding-top: 6px;
+      border-top: 1px dashed var(--line);
+      font-family: var(--font-mono);
+      font-size: 9px;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    .conduit-swatch {
+      width: 14px;
+      height: 2px;
+      display: inline-block;
+      vertical-align: middle;
+      margin-right: 4px;
+    }
+
+    .seal-metrics {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 1px;
+      background: var(--line);
+      border: 1px solid var(--line);
+    }
+
+    .seal-cell {
+      background: var(--bg);
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .seal-val {
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: 16px;
+      letter-spacing: -0.02em;
+      color: var(--ink-strong);
+      line-height: 1.1;
+    }
+
+    .seal-val--teal { color: var(--teal); }
+    .seal-val--accent { color: var(--app-ink); }
+
+    .seal-lbl {
+      font-family: var(--font-mono);
+      font-size: 9.5px;
+      color: var(--muted);
+      line-height: 1.25;
+    }
+
+    .minimap {
+      position: absolute;
+      right: 14px;
+      bottom: 14px;
+      z-index: 35;
+      width: 222px;
+      height: 126px;
+      border: 1px solid var(--line-strong);
+      background: color-mix(in srgb, var(--bg-raised) 88%, transparent);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      box-shadow: var(--card-shadow-hover);
+      overflow: hidden;
+      cursor: crosshair;
+    }
+
+    .minimap-head {
+      height: 18px;
+      padding: 0 7px;
+      border-bottom: 1px solid var(--line);
+      background: var(--bg);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-family: var(--font-mono);
+      font-size: 9px;
+      letter-spacing: 0.12em;
+      color: var(--faint);
+    }
+
+    .minimap-body {
+      position: relative;
+      width: 220px;
+      height: 106px;
+    }
+
+    .minimap-svg { width: 100%; height: 100%; display: block; }
+
+    .minimap-vp {
+      position: absolute;
+      border: 1.5px solid var(--accent);
+      background: color-mix(in srgb, var(--accent) 16%, transparent);
+      pointer-events: none;
+    }
+
+    .map-hint {
+      position: absolute;
+      left: 14px;
+      bottom: 14px;
+      z-index: 35;
+      padding: 6px 10px;
+      border: 1px solid var(--line);
+      background: color-mix(in srgb, var(--bg-raised) 86%, transparent);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--muted);
+      pointer-events: none;
+    }
+
+    /* MATRIX VIEW */
+    .matrix-shell {
+      display: none;
+      width: 100%;
+      max-width: 1320px;
+      margin: 0 auto;
+      border-left: 1px solid var(--line);
+      border-right: 1px solid var(--line);
+      flex: 1 0 auto;
+      padding-bottom: 64px;
+    }
+
+    body.mode-matrix .matrix-shell { display: block; }
+
+    .matrix-zone { border-bottom: 1px solid var(--line); }
+
+    .matrix-eyebrow {
+      position: sticky;
+      top: calc(var(--topbar-h) + 43px);
+      z-index: 25;
+      height: 36px;
+      padding: 0 22px;
+      border-bottom: 1px solid var(--line);
+      background: color-mix(in srgb, var(--bg) 78%, transparent);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .matrix-eyebrow__left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: 14px;
+      color: var(--ink-strong);
+    }
+
+    .matrix-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 1px;
+      background: var(--line);
+    }
+
+    @media (max-width: 1040px) { .matrix-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 680px) { .matrix-grid { grid-template-columns: 1fr; } }
+
+    .m-card {
+      background: var(--bg-raised);
+      padding: 16px 18px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      border-top: 3px solid transparent;
+      cursor: pointer;
+      transition: background-color 140ms ease;
+    }
+
+    .m-card:hover { background: var(--bg); }
+    .m-card[data-status="implemented"] { border-top-color: var(--st-implemented); }
+    .m-card[data-status="companion"] { border-top-color: var(--st-companion); }
+    .m-card[data-status="candidate"] { border-top-color: var(--st-candidate); }
+
+    .m-card__head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .m-card__title {
+      margin: 0;
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: 15.5px;
+      line-height: 1.25;
+      color: var(--ink-strong);
+    }
+
+    .m-card__en {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--faint);
+      margin-top: -4px;
+    }
+
+    .m-card__desc {
+      margin: 0;
+      font-size: 13px;
+      line-height: 1.52;
+      color: var(--muted);
+      flex: 1 1 auto;
+    }
+
+    .m-card__foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-top: 8px;
+      border-top: 1px solid var(--line);
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--faint);
+    }
+
+    .matrix-empty {
+      padding: 72px 24px;
+      text-align: center;
+      color: var(--muted);
+    }
+
+    /* DRAWERS & TOAST */
+    .drawer-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 95;
+      background: var(--drawer-backdrop);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 180ms ease;
+    }
+
+    .drawer-backdrop.is-open { opacity: 1; pointer-events: auto; }
+
+    .drawer {
+      position: fixed;
+      top: var(--topbar-h);
+      right: 0;
+      bottom: 0;
+      z-index: 100;
+      width: min(490px, 100vw);
+      background: var(--bg-raised);
+      border-left: 1px solid var(--line-strong);
+      display: flex;
+      flex-direction: column;
+      transform: translateX(100%);
+      transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+      box-shadow: -12px 0 36px rgba(0, 0, 0, 0.18);
+    }
+
+    .drawer.is-open { transform: translateX(0); }
+
+    .drawer-head {
+      flex-shrink: 0;
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--line);
+      background: var(--bg);
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .drawer-eyebrow {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--faint);
+      margin-bottom: 4px;
+    }
+
+    .drawer-title {
+      margin: 0;
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: 18px;
+      line-height: 1.25;
+      color: var(--ink-strong);
+    }
+
+    .drawer-subtitle {
+      margin: 3px 0 0;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+
+    .drawer-close {
+      width: 30px;
+      height: 30px;
+      flex-shrink: 0;
+      border: 1px solid var(--line);
+      background: var(--bg-raised);
+      color: var(--ink);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 16px;
+      transition: all 120ms ease;
+    }
+
+    .drawer-close:hover {
+      background: var(--invert-bg);
+      color: var(--invert-fg);
+      border-color: var(--invert-bg);
+    }
+
+    .drawer-body {
+      flex: 1 1 auto;
+      overflow-y: auto;
+      padding: 16px 18px 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .badge-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+
+    .origin-chip {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 7px;
+      border: 1px solid var(--line);
+      background: var(--bg);
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--ink);
+    }
+
+    .insp-sec { border-top: 1px solid var(--line); padding-top: 12px; }
+
+    .insp-sec__title {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--faint);
+      margin: 0 0 7px;
+    }
+
+    .insp-text { margin: 0; font-size: 13.5px; line-height: 1.62; color: var(--ink); }
+
+    .kv-list { display: flex; flex-direction: column; border: 1px solid var(--line); background: var(--bg); }
+
+    .kv-row {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 7px 10px;
+      border-bottom: 1px solid var(--line);
+      font-size: 12px;
+    }
+
+    .kv-row:last-child { border-bottom: none; }
+    .kv-key { font-family: var(--font-mono); font-size: 10.5px; color: var(--faint); flex-shrink: 0; }
+    .kv-val { font-family: var(--font-mono); font-size: 11px; color: var(--ink-strong); text-align: right; word-break: break-word; }
+
+    .code-box { border: 1px solid var(--line); background: var(--bg); }
+
+    .code-box__bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 5px 10px;
+      border-bottom: 1px solid var(--line);
+      background: var(--bg-sunken);
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--muted);
+    }
+
+    .code-copy {
+      padding: 2px 7px;
+      border: 1px solid var(--line);
+      background: var(--bg-raised);
+      color: var(--ink);
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 600;
+    }
+
+    .code-copy:hover { background: var(--invert-bg); color: var(--invert-fg); }
+
+    .code-box pre { margin: 0; padding: 10px 12px; overflow-x: auto; font-size: 11.5px; line-height: 1.55; color: var(--ink); }
+
+    .syn-kw { color: var(--syn-kw); font-weight: 600; }
+    .syn-fn { color: var(--syn-fn); }
+    .syn-str { color: var(--syn-str); }
+    .syn-cmt { color: var(--syn-cmt); }
+
+    .rel-group { display: flex; flex-direction: column; gap: 8px; }
+    .rel-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+
+    .rel-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 8px;
+      border: 1px solid var(--line);
+      background: var(--bg);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--ink);
+      transition: all 120ms ease;
+    }
+
+    .rel-chip:hover {
+      border-color: var(--accent);
+      background: var(--st-companion-bg);
+      color: var(--accent-ink);
+    }
+
+    .rel-chip--down:hover {
+      border-color: var(--teal);
+      background: var(--st-implemented-bg);
+      color: var(--teal);
+    }
+
+    .drawer-foot {
+      flex-shrink: 0;
+      padding: 12px 18px;
+      border-top: 1px solid var(--line);
+      background: var(--bg);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .btn-block {
+      flex: 1 1 auto;
+      height: 38px;
+      padding: 0 14px;
+      border: 1px solid var(--line-strong);
+      background: var(--bg-raised);
+      color: var(--ink-strong);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      letter-spacing: 0.05em;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      transition: all 130ms ease;
+    }
+
+    .btn-block:hover { background: var(--invert-bg); color: var(--invert-fg); border-color: var(--invert-bg); }
+    .btn-block--primary { background: var(--invert-bg); color: var(--invert-fg); border-color: var(--invert-bg); }
+    .btn-block--primary:hover { background: var(--app); border-color: var(--app); color: #ffffff; }
+    .btn-block--candidate { background: var(--st-candidate); color: #ffffff; border-color: var(--st-candidate); }
+    .btn-block--candidate:hover { filter: brightness(1.1); }
+    .btn-block--added { background: var(--st-implemented-bg); color: var(--st-implemented); border-color: var(--st-implemented); }
+
+    .wish-item {
+      border: 1px solid var(--line);
+      background: var(--bg);
+      padding: 10px 12px;
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .wish-item__main { min-width: 0; cursor: pointer; }
+    .wish-item__title { font-family: var(--font-display); font-weight: 700; font-size: 13.5px; color: var(--ink-strong); }
+    .wish-item__meta { font-family: var(--font-mono); font-size: 10.5px; color: var(--muted); margin-top: 2px; }
+
+    .wish-rm {
+      padding: 3px 7px;
+      border: 1px solid var(--line);
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--muted);
+      flex-shrink: 0;
+    }
+
+    .wish-rm:hover { border-color: #ef4444; color: #ef4444; }
+
+    .wish-preview {
+      border: 1px solid var(--line);
+      background: var(--bg);
+      padding: 10px 12px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      line-height: 1.55;
+      color: var(--muted);
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 210px;
+      overflow-y: auto;
+    }
+
+    .toast {
+      position: fixed;
+      left: 50%;
+      bottom: 24px;
+      z-index: 150;
+      transform: translate(-50%, 16px);
+      opacity: 0;
+      pointer-events: none;
+      padding: 9px 16px;
+      background: var(--invert-bg);
+      color: var(--invert-fg);
+      border: 1px solid var(--line-strong);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 600;
+      transition: opacity 160ms ease, transform 160ms ease;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.25);
+    }
+
+    .toast.is-show { opacity: 1; transform: translate(-50%, 0); }
+
+    @media (max-width: 960px) {
+      .hud-stats { display: none; }
+      .minimap { display: none; }
+      .map-hint { display: none; }
+      .search-input { width: 180px; }
+    }
+  </style>
+</head>
+<body class="mode-map">
+
+  <!-- Sticky 48px Liquid-Glass Topbar -->
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand-cell" id="brand-reset" title="Reset View">
+        <img class="brand-logo" src="assets/regionmaskx-logo.svg?v=0.1.0" alt="regionmaskx logo" width="26" height="26" />
+        <div class="brand-title">
+          <span>regionmask<span class="accent">x</span></span>
+          <span class="brand-tag" data-i18n="brand.tag">ATLAS</span>
+        </div>
+      </div>
+
+      <div class="view-switch" role="tablist" aria-label="View Switcher">
+        <button type="button" id="btn-view-map" class="view-btn is-active" data-view="map" data-i18n="view.map">Maze Map</button>
+        <button type="button" id="btn-view-matrix" class="view-btn" data-view="matrix" data-i18n="view.matrix">Matrix View</button>
+      </div>
+
+      <div class="hud-stats" id="hud-stats" aria-label="Live coverage statistics"></div>
+    </div>
+
+    <div class="topbar-right">
+      <button type="button" id="btn-wishlist" class="wishlist-btn" title="Issue Wishlist">
+        <span data-i18n="btn.wishlist">Issue Wishlist</span>
+        <span class="wishlist-count" id="wishlist-count">0</span>
+      </button>
+
+      <div class="seg-group" role="group" aria-label="Language switcher">
+        <button type="button" id="lang-en" class="seg-btn hud-label is-active" data-lang="en">EN</button>
+        <button type="button" id="lang-zh" class="seg-btn hud-label" data-lang="zh">中文</button>
+      </div>
+
+      <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" title="Toggle Theme">
+        <span id="theme-icon" aria-hidden="true">◐</span>
+      </button>
+
+      <a class="github-cta github-cta--muted hud-label" href="index.html">
+        <span data-i18n="nav.home">← DOCS</span>
+      </a>
+
+      <a class="github-cta hud-label" href="https://github.com/skyborn-org/regionmaskx" target="_blank" rel="noopener noreferrer">
+        <span>GITHUB</span>
+        <span aria-hidden="true">↗</span>
+      </a>
+    </div>
+  </header>
+
+  <!-- Sticky Filter & Search Control Bar -->
+  <section class="control-bar" aria-label="Filters and search">
+    <div class="filter-group" id="status-filters"></div>
+    <div class="ctrl-right">
+      <select id="origin-filter" class="origin-select" aria-label="Domain filter"></select>
+      <div class="search-box">
+        <input type="text" id="search-input" class="search-input" autocomplete="off" spellcheck="false" />
+        <button type="button" id="search-clear" class="search-clear" aria-label="Clear search">×</button>
+      </div>
+      <button type="button" id="match-jump" class="match-indicator" title="Jump to next matching module"></button>
+    </div>
+  </section>
+
+  <!-- VIEW 1: Interactive God's-Eye Architectural Maze Map -->
+  <main class="map-shell" id="map-shell">
+    <div class="wing-ribbon">
+      <div class="wing-tabs" id="wing-tabs"></div>
+      <div class="canvas-controls">
+        <button type="button" id="zoom-out" class="zoom-btn" title="Zoom out (-)">−</button>
+        <span id="zoom-readout" class="zoom-readout">60%</span>
+        <button type="button" id="zoom-in" class="zoom-btn" title="Zoom in (+)">+</button>
+        <button type="button" id="zoom-100" class="zoom-btn" title="100% scale">1:1</button>
+        <button type="button" id="zoom-fit" class="zoom-btn" data-i18n="btn.fit">Fit All</button>
+      </div>
+    </div>
+
+    <div class="viewport" id="viewport">
+      <div class="world" id="world">
+        <svg class="conduit-svg" id="conduit-svg" viewBox="0 0 2212 960"></svg>
+        <div id="wings-layer"></div>
+        <div id="nodes-layer"></div>
+        <div id="plates-layer"></div>
+      </div>
+
+      <div class="map-hint" id="map-hint" data-i18n="map.hint">
+        Wheel to zoom · Drag to pan · Click any chamber to trace conduits &amp; inspect · Double-click to fit
+      </div>
+
+      <div class="minimap" id="minimap" aria-label="Architecture minimap">
+        <div class="minimap-head">
+          <span data-i18n="minimap.title">OVERVIEW MAP</span>
+          <span id="minimap-coords">2212×960</span>
+        </div>
+        <div class="minimap-body" id="minimap-body">
+          <svg class="minimap-svg" id="minimap-svg" viewBox="0 0 2212 960"></svg>
+          <div class="minimap-vp" id="minimap-vp"></div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <!-- VIEW 2: Architectural Matrix Directory -->
+  <main class="matrix-shell" id="matrix-shell" aria-label="Architecture matrix view"></main>
+
+  <!-- Backdrop -->
+  <div class="drawer-backdrop" id="drawer-backdrop"></div>
+
+  <!-- Slide-Over Module Inspector Drawer -->
+  <aside class="drawer" id="inspector-drawer" aria-label="Module detail inspector">
+    <div class="drawer-head">
+      <div style="min-width:0;">
+        <div class="drawer-eyebrow" id="insp-eyebrow"></div>
+        <h2 class="drawer-title" id="insp-title"></h2>
+        <div class="drawer-subtitle" id="insp-subtitle"></div>
+      </div>
+      <button type="button" class="drawer-close" id="insp-close" aria-label="Close inspector">×</button>
+    </div>
+    <div class="drawer-body" id="insp-body"></div>
+    <div class="drawer-foot" id="insp-foot"></div>
+  </aside>
+
+  <!-- Slide-Over Wishlist Tray -->
+  <aside class="drawer" id="wishlist-drawer" aria-label="Issue wishlist tray">
+    <div class="drawer-head">
+      <div>
+        <div class="drawer-eyebrow" data-i18n="wish.eyebrow">SKYBORN-ORG/REGIONMASKX · ISSUE BUILDER</div>
+        <h2 class="drawer-title" data-i18n="wish.title">Issue Wishlist Tray</h2>
+        <div class="drawer-subtitle" id="wish-sub"></div>
+      </div>
+      <button type="button" class="drawer-close" id="wish-close" aria-label="Close wishlist">×</button>
+    </div>
+    <div class="drawer-body" id="wish-body"></div>
+    <div class="drawer-foot" id="wish-foot"></div>
+  </aside>
+
+  <!-- Toast -->
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script>
+  (function () {
+    'use strict';
+
+    var REPO_URL = 'https://github.com/skyborn-org/regionmaskx';
+
+    var I18N = {
+      zh: {
+        'brand.tag': '架构图谱',
+        'view.map': '迷宫地图 Map',
+        'view.matrix': '架构矩阵 Matrix',
+        'btn.wishlist': '待建 Issue 清单',
+        'btn.fit': '全局 Fit',
+        'nav.home': '← 返回主页',
+        'map.hint': '滚轮缩放 · 拖拽平移 · 点击模块查看原理与上下游通路 · 双击画布自适应全局',
+        'minimap.title': '全局缩略图',
+        'wish.eyebrow': 'SKYBORN-ORG/REGIONMASKX · ISSUE 清单生成器',
+        'wish.title': '待建 Issue 选购清单',
+        'search.placeholder': '搜索 Crate / RMXR / HEALPix / ReductionPlan / Dask / Cartopy...',
+        'filter.all': '全部',
+        'origin.all': '全部域',
+        'insp.what': '职责与解决的核心痛点',
+        'insp.math': '底层机制与数学精度',
+        'insp.placement': 'Crate 落位与接口契约',
+        'insp.code': '调用示例 / 用法',
+        'insp.links': '关联上下游模块（点击跳转定位）',
+        'insp.upstreamDir': '上游依赖',
+        'insp.downstreamDir': '下游驱动',
+        'insp.noLinks': '独立底座模块',
+        'insp.rustCrate': 'Rust Crate / 模块',
+        'insp.pythonApi': 'Python 接口',
+        'insp.upstreamSrc': '规范与源码锚点',
+        'insp.copy': '复制代码',
+        'insp.copied': '已复制',
+        'insp.addWish': '＋ 加入待建 Issue 清单',
+        'insp.removeWish': '✓ 已在清单中（点击移出）',
+        'insp.viewRepo': '查看仓库源码 ↗',
+        'insp.locateMap': '在地图上定位',
+        'wish.empty': '尚未选择任何待探索模块。浏览迷宫地图或架构矩阵时，点击紫色「可探索」模块上的「＋」按钮即可加入清单，随后一键生成提示词提交 GitHub Issue。',
+        'wish.copyPrompt': '复制给 AI 开 Issue',
+        'wish.clear': '清空清单',
+        'wish.preview': '即将复制的 AI 提示词预览',
+        'wish.subZero': '已选 0 项 · 挑选可探索扩展模块',
+        'wish.subCount': '已选 {n} 项 · 一键复制即可发给 AI 提 Issue',
+        'toast.added': '已加入「待建 Issue 清单」',
+        'toast.removed': '已从清单移除',
+        'toast.copiedPrompt': '已复制 AI 开 Issue 提示词到剪贴板！',
+        'toast.copiedCode': '代码片段已复制到剪贴板',
+        'toast.cleared': '已清空待建 Issue 清单',
+        'match.found': '匹配 {n} 项 · 定位 ↵',
+        'match.zero': '0 项匹配',
+        'matrix.empty': '当前筛选条件下暂无匹配模块。',
+        'matrix.reset': '重置筛选条件',
+        'plate.legendTitle': '架构图例与数据流导轨',
+        'plate.legendSub': '6 WINGS · 28 CHAMBERS',
+        'plate.upFlow': '上游流',
+        'plate.downFlow': '下游流',
+        'plate.plannedEdge': '扩展通路',
+        'plate.sealTitle': '零 C 依赖解析空间核底座',
+        'plate.sealSub': '4 CRATES · 16 PACKS',
+        'seal.speedup': '融合统计加速比',
+        'seal.conservation': '球面面积守恒',
+        'seal.datasets': '离线 RMXR 数据集',
+        'seal.wheel': '自包含纯 Rust 轮子'
+      },
+      en: {
+        'brand.tag': 'ATLAS',
+        'view.map': 'Maze Map',
+        'view.matrix': 'Matrix View',
+        'btn.wishlist': 'Issue Wishlist',
+        'btn.fit': 'Fit All',
+        'nav.home': '← DOCS',
+        'map.hint': 'Wheel to zoom · Drag to pan · Click any chamber to trace conduits & inspect · Double-click to fit',
+        'minimap.title': 'OVERVIEW MAP',
+        'wish.eyebrow': 'SKYBORN-ORG/REGIONMASKX · ISSUE BUILDER',
+        'wish.title': 'Issue Wishlist Tray',
+        'search.placeholder': 'Search Crate / RMXR / HEALPix / ReductionPlan / Dask / Cartopy...',
+        'filter.all': 'All',
+        'origin.all': 'All Domains',
+        'insp.what': 'Responsibility & Engineering Pain Points Solved',
+        'insp.math': 'Under-the-Hood Mechanism & Numerical Guarantees',
+        'insp.placement': 'Crate Placement & Interface Contract',
+        'insp.code': 'Usage Example',
+        'insp.links': 'Connected Upstream & Downstream Chambers',
+        'insp.upstreamDir': 'Upstream',
+        'insp.downstreamDir': 'Downstream',
+        'insp.noLinks': 'Standalone foundation module',
+        'insp.rustCrate': 'Rust Crate / Module',
+        'insp.pythonApi': 'Python API',
+        'insp.upstreamSrc': 'Spec & Source Anchor',
+        'insp.copy': 'COPY',
+        'insp.copied': 'COPIED',
+        'insp.addWish': '+ Add to Issue Wishlist',
+        'insp.removeWish': '✓ In Wishlist (Click to Remove)',
+        'insp.viewRepo': 'Browse Repository ↗',
+        'insp.locateMap': 'Locate on Map',
+        'wish.empty': 'No explorable modules selected yet. Click the "+" button on any purple Explorable chamber to collect modules, then copy a ready-to-send prompt to file GitHub Issues.',
+        'wish.copyPrompt': 'Copy Prompt for AI Issue Creation',
+        'wish.clear': 'Clear List',
+        'wish.preview': 'Prompt Preview',
+        'wish.subZero': '0 selected · Pick explorable modules from the maze',
+        'wish.subCount': '{n} selected · One-click copy to file GitHub Issues',
+        'toast.added': 'Added to Issue Wishlist',
+        'toast.removed': 'Removed from Issue Wishlist',
+        'toast.copiedPrompt': 'AI Issue prompt copied to clipboard!',
+        'toast.copiedCode': 'Code snippet copied to clipboard',
+        'toast.cleared': 'Issue Wishlist cleared',
+        'match.found': '{n} matches · Jump ↵',
+        'match.zero': '0 matches',
+        'matrix.empty': 'No modules match the active filters.',
+        'matrix.reset': 'Reset Filters',
+        'plate.legendTitle': 'LEGEND & CONDUITS',
+        'plate.legendSub': '6 WINGS · 28 CHAMBERS',
+        'plate.upFlow': 'Upstream',
+        'plate.downFlow': 'Downstream',
+        'plate.plannedEdge': 'Planned',
+        'plate.sealTitle': 'ZERO-C ANALYTICAL SPATIAL FOUNDATION',
+        'plate.sealSub': '4 CRATES · 16 PACKS',
+        'seal.speedup': 'Fused Zonal Speedup',
+        'seal.conservation': 'Spherical Conservation',
+        'seal.datasets': 'Offline RMXR Packs',
+        'seal.wheel': 'Standalone Wheel'
+      }
+    };
+
+    var STATUS_ORDER = ['implemented', 'companion', 'candidate'];
+
+    var STATUS_META = {
+      implemented: { zh: '已内置 · 纯 Rust', en: 'Implemented · Rust', shortZh: '纯 Rust', shortEn: 'Rust', cssVar: '--st-implemented' },
+      companion: { zh: '生态桥接 / 可选', en: 'Bridge / Opt-In', shortZh: '桥接/可选', shortEn: 'Bridge', cssVar: '--st-companion' },
+      candidate: { zh: '可探索扩展', en: 'Explorable', shortZh: '可探索', shortEn: 'Explore', cssVar: '--st-candidate' }
+    };
+
+    var ORIGIN_META = {
+      rust_crates: { zh: '4 大 Rust Crate 与验证', en: '4 Rust Crates & Parity' },
+      rmxr_packs: { zh: 'RMXR v2 包、拓扑与重投影', en: 'RMXR v2 Packs, Topology & CRS' },
+      spatial_kernels: { zh: '解析裁剪、扫描线与阈值核', en: 'Analytical Clipping & Kernels' },
+      grids_reductions: { zh: '网格适配器、融合统计与 Dask', en: 'Grid Adapters, Reductions & Dask' },
+      ingest_carto_py: { zh: '矢量导入、制图、API 与探索', en: 'Vector I/O, Cartography & Python' }
+    };
+
+    var ZONES = [
+      { id: 'z0', code: 'Z0', titleZh: '4-Crate 纯 Rust 工作区底座', titleEn: '4-Crate Pure-Rust Workspace Foundation', x: 40, y: 40, w: 296, h: 448, cols: 1, cardW: 256, cardH: 84 },
+      { id: 'z7', code: 'Z5', titleZh: '对拍验真与惰性导入护栏', titleEn: 'Parity Verification & CI Guardrails', x: 40, y: 520, w: 296, h: 256, cols: 1, cardW: 256, cardH: 84 },
+      { id: 'z1', code: 'Z1', titleZh: 'RMXR v2 离线包、拓扑修复与重投影', titleEn: 'RMXR v2 Packs, Topology Repair & CRS', x: 396, y: 40, w: 552, h: 352, cols: 2, cardW: 248, cardH: 84 },
+      { id: 'z2', code: 'Z2', titleZh: '解析 / 球面裁剪与空间查询核', titleEn: 'Analytical & Spherical Spatial Kernels', x: 396, y: 424, w: 552, h: 352, cols: 2, cardW: 248, cardH: 84 },
+      { id: 'z3', code: 'Z3', titleZh: '全网格适配器、融合统计与 Dask 流式', titleEn: 'Grid Adapters, Fused Reductions & Dask', x: 1008, y: 40, w: 552, h: 352, cols: 2, cardW: 248, cardH: 84 },
+      { id: 'z4', code: 'Z4', titleZh: '零 C 矢量导入、中国制图与 Python API', titleEn: 'Pure-Rust I/O, Cartography & Python API', x: 1008, y: 424, w: 552, h: 352, cols: 2, cardW: 248, cardH: 84 }
+    ];
+
+    var WORLD_W = 1600;
+    var WORLD_H = 972;
+
+    var MODULES = [
+      // ===================== Z0: 4 Rust Crates =====================
+      {
+        id: 'crate_rmx_defc', zone: 'z0', r: 0, c: 0, span: 1,
+        status: 'implemented', origin: 'rust_crates',
+        titleZh: 'regionmaskx-defc 离线几何编译 Crate',
+        titleEn: 'regionmaskx-defc Geometry Pack Compiler Crate',
+        shortTag: 'rust/regionmaskx-defc · 1e-6° Varint · BLAKE3 · zstd',
+        whatZh: '纯 Rust 矢量解析与 RMXR v1/v2 二进制编译器：读取 GeoJSON / Shapefile / FlatGeobuf 并量化压缩为内嵌紧凑几何包，运行时零 pooch 联网下载。',
+        whatEn: 'Pure-Rust vector parser and RMXR v1/v2 compiler converting GeoJSON, Shapefile, and FlatGeobuf boundaries into compact embedded bundles with zero runtime downloads.',
+        mathZh: '坐标按 1e-6° 量化为 i32 差分并用 ZigZag+LEB128 变长编码，外加 zstd -19 分帧压缩与 BLAKE3 完整性校验。',
+        mathEn: 'Quantizes coordinates to 1e-6 deg delta i32 with ZigZag+LEB128 varint rings, zstd -19 frames, and BLAKE3 digests.',
+        upstream: 'Workspace crate #1 (rust/regionmaskx-defc)',
+        rust: 'rust/regionmaskx-defc/src/{lib,format,ingest,bin/regionmaskx_defc}.rs',
+        api: 'compile_pack, Regions.from_file, regionmaskx_defc',
+        code: 'import regionmaskx as rmx\nrmx.compile_pack("provinces.geojson", "provinces.rmx.zst", dataset_id="china.provinces")',
+        keywords: 'regionmaskx-defc crate compiler RMXR v2 varint zstd BLAKE3'
+      },
+      {
+        id: 'crate_rmx_registry', zone: 'z0', r: 1, c: 0, span: 1,
+        status: 'implemented', origin: 'rust_crates',
+        titleZh: 'regionmaskx-registry 嵌入式离线目录 Crate',
+        titleEn: 'regionmaskx-registry Embedded Offline Catalog Crate',
+        shortTag: 'rust/regionmaskx-registry · 16 Packs · < 0.2 ms TOC',
+        whatZh: '内置 16 套气象/地理标准分区（共 973 个区域）与 `OverlayStore` 运行时覆盖层：启动期仅解码 TOC（< 0.2 ms），按数据集惰性解码（< 0.6 ms）。',
+        whatEn: 'Embeds 16 standard climate and geographic datasets (973 regions) plus OverlayStore runtime providers, loading only a <0.2 ms TOC until individual packs are accessed.',
+        mathZh: '采用 `OnceLock` 线程安全按需解码每套 zstd 几何帧，避免冷导入时分配多余内存。',
+        mathEn: 'Uses thread-safe OnceLock per-dataset lazy decoding on top of the embedded RMXR v2 bundle.',
+        upstream: 'Workspace crate #2 (rust/regionmaskx-registry)',
+        rust: 'rust/regionmaskx-registry/src/{lib,overlay}.rs',
+        api: 'defined_regions, registry_info, register_provider, OverlayStore',
+        code: 'import regionmaskx as rmx\nprint(rmx.registry_info()["dataset_count"])  # 16',
+        keywords: 'regionmaskx-registry crate OnceLock OverlayStore 16 datasets 973 regions'
+      },
+      {
+        id: 'crate_rmx_core', zone: 'z0', r: 2, c: 0, span: 1,
+        status: 'implemented', origin: 'rust_crates',
+        titleZh: 'regionmaskx-core 解析裁剪与归约内核 Crate',
+        titleEn: 'regionmaskx-core Analytical Clipping & Reduction Crate',
+        shortTag: 'rust/regionmaskx-core · R-tree · AET · HEALPix · Reduce',
+        whatZh: 'regionmaskx 的核心算力引擎：覆盖 R-tree 空间剪枝、Active Edge Table 扫描线、Sutherland–Hodgman 平面/球面面积裁剪、8×8 曲线分块、HEALPix 四叉树与 `ReductionPlan`。',
+        whatEn: 'High-throughput spatial kernel housing R-tree pruning, AET scanline rasterization, Sutherland–Hodgman planar/spherical clipping, curvilinear 8x8 tiles, HEALPix quadtree, and ReductionPlan.',
+        mathZh: '在零 GDAL/GEOS/PROJ 依赖下实现 f32/f64 < 1e-14 球面守恒、Rayon 并行归约及 bitpacked 3D 掩膜表示。',
+        mathEn: 'Executes Rayon-parallel clipping and reductions with <1e-14 spherical conservation and zero C geospatial dependencies.',
+        upstream: 'Workspace crate #3 (rust/regionmaskx-core)',
+        rust: 'rust/regionmaskx-core/src/{lib,geometry,fractional,healpix,unstructured,reduce,polygonize}.rs',
+        api: 'RegionSet, ReductionPlan, mask_rectilinear, mask_healpix',
+        code: 'import regionmaskx as rmx\nar6 = rmx.defined_regions.ar6.all\nfrac = ar6.mask_3D_frac(lon, lat, area_mode="spherical")',
+        keywords: 'regionmaskx-core crate R-tree AET Sutherland-Hodgman HEALPix ReductionPlan'
+      },
+      {
+        id: 'crate_rmx_py', zone: 'z0', r: 3, c: 0, span: 1,
+        status: 'implemented', origin: 'rust_crates',
+        titleZh: 'regionmaskx-py PyO3 绑定 Crate (_regionmaskx_rs)',
+        titleEn: 'regionmaskx-py PyO3 Extension Crate (_regionmaskx_rs)',
+        shortTag: 'rust/regionmaskx-py · < 4 MiB Wheel · py.detach GIL-Free',
+        whatZh: '通过 PyO3 0.30 与 numpy 0.30 暴露 `_regionmaskx_rs` 扩展模块（支持 Python 3.10–3.15 与 `cp314t` 自由线程），并在重型掩膜与归约期间完整释放 GIL。',
+        whatEn: 'Exposes _regionmaskx_rs via PyO3 0.30 + numpy 0.30 (CPython 3.10–3.15 + cp314t free-threaded), releasing the GIL across strided gathers, clipping, and ingestion.',
+        mathZh: '采用 `[profile.dist]` fat LTO + 冷 crate `opt-level="s"` 与 `--strip`，将全自包含轮子体积稳定控制在 4 MiB 以内，零系统 C 动态库链接。',
+        mathEn: 'Builds with dist fat-LTO + cold-crate size optimization into a self-contained <4 MiB wheel with zero C library linkage.',
+        upstream: 'Workspace crate #4 (rust/regionmaskx-py)',
+        rust: 'rust/regionmaskx-py/src/{lib,reduce,ingest,geoarrow}.rs',
+        api: 'regionmaskx._regionmaskx_rs (PyRegions, PyReductionPlan)',
+        code: 'import regionmaskx as rmx\nprint(rmx.__version__)',
+        keywords: 'regionmaskx-py crate PyO3 cp314t free-threaded GIL detach wheel'
+      },
+
+      // ===================== Z7 (rendered as Z5): Verification & Guardrails =====================
+      {
+        id: 'feat_rmx_parity', zone: 'z7', r: 0, c: 0, span: 1,
+        status: 'implemented', origin: 'rust_crates',
+        titleZh: '2,070× 实测加速与 27.2× 内存节省',
+        titleEn: 'Up to 2,070× Speedup & 27.2× Less RSS',
+        shortTag: '11.06 ms vs 22.91 s · max_abs < 1e-13 · 0 Diffs',
+        whatZh: '在 40 核 x86_64 Linux 独立子进程中对照 `regionmask 0.13.0` 实测：AR6 模型集合 `(600, 192, 288)` mean 提速 2,070×、峰值 RSS 从 17.15 GiB 降至 630 MiB；0.1° 2D 国家掩膜 648 万格点 0 偏差。',
+        whatEn: 'Verified in isolated 40-core x86_64 Linux processes vs regionmask 0.13.0: 2,070x faster AR6 ensemble mean with 27.2x lower peak RSS, and 0 diffs across 6.48M 0.1-deg cells.',
+        mathZh: '融合 `ReductionPlan` 直接跳过 `.where()` 全张量物化拷贝，且解析面积分数取代 10×10 过采样，消除离散台阶误差。',
+        mathEn: 'Replaces intermediate .where() array materialization with ReductionPlan and 10x10 supersampling with exact analytical clipping.',
+        upstream: 'README Benchmarks · tests/test_fractional_and_reduce.py',
+        rust: 'rust/regionmaskx-core/src/{reduce,fractional}.rs',
+        api: 'plan.mean(data), mask_3D_frac(lon, lat)',
+        code: 'plan = ar6.compile_reducer(lon, lat, weights="cos_lat")\nmean = plan.mean(data)  # 11.06 ms on (600, 192, 288)',
+        keywords: 'benchmark 2070x 27.2x RSS parity regionmask 0.13.0'
+      },
+      {
+        id: 'feat_rmx_guardrails', zone: 'z7', r: 1, c: 0, span: 1,
+        status: 'implemented', origin: 'rust_crates',
+        titleZh: 'PEP 562 惰性导入与静态 CI 护栏',
+        titleEn: 'PEP 562 Lazy Imports & CI Guardrails',
+        shortTag: '13.6 ms Cold Start · py.typed · _regionmaskx_rs.pyi · CPD <= 2%',
+        whatZh: '遵循严格 PEP 562 惰性导入（导入 `regionmaskx` 不触发 `xarray`/`pandas`/`geopandas`/`shapely`/`matplotlib`/`cartopy`/`dask`/`pyproj`），附带完整 PEP 561 `py.typed` 与 `.pyi` 类型存根。',
+        whatEn: 'Enforces strict PEP 562 lazy loading (13.6 ms startup; zero eager xarray/shapely/cartopy/dask/pyproj imports) backed by PEP 561 py.typed, .pyi stubs, Clippy Tier 1/2, and CPD <= 2% gates.',
+        mathZh: '由 `tools/check_ci_guardrails.py`（AST 扫描、隐私脱敏、扩散检查与滚动哈希 CPD）及 `tools/fast_verify.py`（diff-aware CI 调度）强保障。',
+        mathEn: 'Guarded by AST lazy-import checks, mypy 3.10/3.12, Clippy Tier 1/2 safety lints, and rolling-hash copy-paste detection.',
+        upstream: 'tools/{check_ci_guardrails,fast_verify}.py · .github/workflows/ci.yml',
+        rust: 'src/regionmaskx/__init__.py · src/regionmaskx/_regionmaskx_rs.pyi',
+        api: 'import regionmaskx  # 0 heavy optional deps loaded',
+        code: 'import sys, regionmaskx as rmx\nassert "xarray" not in sys.modules and "shapely" not in sys.modules',
+        keywords: 'PEP 562 lazy import py.typed pyi stubs guardrails mypy ruff clippy'
+      },
+
+      // ===================== Z1: RMXR v2 Packs, Topology & CRS =====================
+      {
+        id: 'feat_rmxr_v2', zone: 'z1', r: 0, c: 0, span: 1,
+        status: 'implemented', origin: 'rmxr_packs',
+        titleZh: 'RMXR v2 紧凑几何编码与 BLAKE3 验真',
+        titleEn: 'RMXR v2 Binary Format & BLAKE3 Integrity',
+        shortTag: '1.32 MiB Embedded · 1e-6° Delta Varint · zstd -19',
+        whatZh: '自研气象边界二进制格式，将 16 套标准矢量边界无损量化压缩至约 1.32 MiB 并直接编入二进制，同时提供按目录与帧头的 BLAKE3 摘要检验。',
+        whatEn: 'Custom compact geometry format compressing all 16 embedded vector datasets into ~1.32 MiB inside the compiled wheel with per-frame BLAKE3 integrity verification.',
+        mathZh: '经度环向绕跃与南极 -90°/日界线 +180° 接缝在打包阶段预设对齐，运行期解码耗时低于 0.6 ms。',
+        mathEn: 'Pre-snaps polar/antimeridian seams at compile time and decodes individual datasets in under 0.6 ms.',
+        upstream: 'rust/regionmaskx-defc/src/format.rs · rust/regionmaskx-registry/',
+        rust: 'rust/regionmaskx-defc/src/format.rs',
+        api: 'Regions.from_pack(path, dataset_id=...)',
+        code: 'info = rmx.registry_info()\nprint(info["embedded_bytes"])  # 1318557 bytes',
+        keywords: 'RMXR v2 binary delta varint BLAKE3 zstd embedded_bytes'
+      },
+      {
+        id: 'feat_builtin_16', zone: 'z1', r: 0, c: 1, span: 1,
+        status: 'implemented', origin: 'rmxr_packs',
+        titleZh: '16 套内置离线数据集 (973 个标准分区)',
+        titleEn: '16 Embedded Offline Datasets (973 Regions)',
+        shortTag: 'AR6 · Giorgi · SREX · NE 110m/50m · Indices · HTAP',
+        whatZh: '完整覆盖气候与地理科研常用区划：`giorgi`、`srex`、`prudence`、`climate_indices`（11）、`continents`（7）、`htap`（15）、`ar6.{all,land,ocean}` 及 Natural Earth `v5_1_2`（110m/50m 国家、陆地、海盆、美州）与 `v5_0_0`。',
+        whatEn: 'Ships 16 offline datasets covering AR6, Giorgi, SREX, PRUDENCE, climate_indices (ENSO/IOD/AMO/PDO/WP), continents, HTAP Tier-1 receptors, and Natural Earth v5.1.2/v5.0.0.',
+        mathZh: '`ar6.land` 严格保持 `0..57` 原始 IPCC 编号对齐，`prudence` 启用 `overlap=True` 允许嵌套，Natural Earth 支持 NAME/ISO_A3/POSTAL 多键索引。',
+        mathEn: 'Preserves 0..57 AR6 numbering on land/ocean subsets, overlap=True on PRUDENCE, and multi-column NAME/ISO_A3 lookups.',
+        upstream: 'src/regionmaskx/defined.py · tools/update_region_packs.py',
+        rust: 'rust/regionmaskx-registry/src/lib.rs',
+        api: 'rmx.defined_regions.{ar6,giorgi,srex,prudence,climate_indices,continents,htap,natural_earth_v5_1_2}',
+        code: 'ar6 = rmx.defined_regions.ar6.land\nhtap = rmx.defined_regions.htap\nnino = rmx.defined_regions.climate_indices[["Nino 3.4"]]',
+        keywords: '16 datasets ar6 giorgi srex prudence climate_indices continents htap natural_earth'
+      },
+      {
+        id: 'feat_compile_pack', zone: 'z1', r: 1, c: 0, span: 1,
+        status: 'implemented', origin: 'rmxr_packs',
+        titleZh: 'compile_pack 自定义包与 Provider 注册',
+        titleEn: 'compile_pack & Custom Provider Overlay',
+        shortTag: 'compile_pack · from_pack · register_provider · adcode',
+        whatZh: '支持将任意研究区 `.shp`/`.geojson` 离线编译为 `.rmx.zst` 包，支持 `gcj02_to_wgs84=True`、同名地市 `adcode` 自动消歧，并可通过 `register_provider` 热挂载（如 10m 高精度自然地球）。',
+        whatEn: 'Compiles user Shapefiles/GeoJSONs to .rmx.zst packs with optional gcj02_to_wgs84 conversion and adcode disambiguation, plus register_provider() runtime overlays (e.g. NE 10m).',
+        mathZh: '注册表通过 `OverlayStore` 管理外部数据包目录，优先响应自定义 `dataset_id` 查找而不改动内置核心包。',
+        mathEn: 'Routes runtime provider overrides cleanly through OverlayStore in regionmaskx-registry.',
+        upstream: 'rust/regionmaskx-defc/src/ingest.rs · rust/regionmaskx-registry/src/overlay.rs',
+        rust: 'rust/regionmaskx-defc/src/ingest.rs',
+        api: 'rmx.compile_pack(...), rmx.Regions.from_pack(...), rmx.register_provider(...)',
+        code: 'rmx.compile_pack("basin.geojson", "basin.rmx.zst", dataset_id="hydro.basins", number_col="id")\nreg = rmx.Regions.from_pack("basin.rmx.zst", dataset_id="hydro.basins")',
+        keywords: 'compile_pack from_pack register_provider OverlayStore adcode custom pack'
+      },
+      {
+        id: 'feat_topology_repair', zone: 'z1', r: 1, c: 1, span: 1,
+        status: 'implemented', origin: 'rmxr_packs',
+        titleZh: '多边形拓扑自愈、合并与融合',
+        titleEn: 'Polygon Topology Auto-Repair, Merge & Dissolve',
+        shortTag: '#28 #30 · Self-Intersection Repair · merge() · dissolve()',
+        whatZh: '在入库或构造 `Regions` 时自动修复自相交/退化环与缠绕方向，并支持通过 `Regions.merge()` 合并区域集合及按属性列执行矢量边界 `dissolve()` 融合。',
+        whatEn: 'Automatically repairs invalid/self-intersecting rings and winding orientation on ingestion, and provides Regions.merge() and attribute-based dissolve().',
+        mathZh: '结合环向面积有向性校验与共线顶点剔除保证扫描线与 Sutherland–Hodgman 裁剪稳定无奇异点。',
+        mathEn: 'Validates signed ring area, removes degenerate spikes, and preserves valid multi-polygon outer/hole topology.',
+        upstream: 'Issues #28 & #30 · rust/regionmaskx-core/src/geometry.rs',
+        rust: 'rust/regionmaskx-core/src/geometry.rs',
+        api: 'Regions.merge(...), Regions.dissolve(by=...)',
+        code: 'merged = cn.merge(jp)\ncontinental = countries.dissolve(by="CONTINENT")',
+        keywords: 'topology repair merge dissolve self-intersection winding #28 #30'
+      },
+      {
+        id: 'feat_crs_diff', zone: 'z1', r: 2, c: 0, span: 1,
+        status: 'implemented', origin: 'rmxr_packs',
+        titleZh: 'CRS 投影重变换与网格边界差异对比',
+        titleEn: 'Lazy to_crs() Reprojection & compare_regions()',
+        shortTag: 'to_crs · grid_crs · polar/antimeridian · compare_regions IoU',
+        whatZh: '支持极射/投影网格的 `grid_crs` 原生感知与惰性 `pyproj` `to_crs()` 重投影（不提前导入 pyproj）；提供 `compare_regions()` 快速诊断两套区划在同一网格上的 IoU 与差异格点。',
+        whatEn: 'Handles projected grid_crs workflows and lazy pyproj to_crs() reprojection, plus compare_regions() for per-region IoU and spatial mismatch diagnostics.',
+        mathZh: '自动处理跨日界线多边形分割与极区投影畸变保护，避免直接跨 ±180° 连线撕裂全球网格。',
+        mathEn: 'Preserves polar cap and antimeridian integrity across reprojections before invoking core spatial kernels.',
+        upstream: 'src/regionmaskx/core/__init__.py · tests/test_tripolar_crs_and_edge_cases.py',
+        rust: 'src/regionmaskx/coords.py · src/regionmaskx/core/__init__.py',
+        api: 'regions.to_crs("EPSG:3031"), rmx.compare_regions(r1, r2, lon, lat)',
+        code: 'polar = countries.to_crs("EPSG:3031")\ndiff = rmx.compare_regions(rmx.defined_regions.srex, rmx.defined_regions.ar6.land, lon, lat)',
+        keywords: 'to_crs grid_crs compare_regions IoU pyproj EPSG:3031'
+      },
+      {
+        id: 'feat_from_mask', zone: 'z1', r: 2, c: 1, span: 1,
+        status: 'implemented', origin: 'rmxr_packs',
+        titleZh: '栅格掩膜逆向矢量化 (Regions.from_mask)',
+        titleEn: 'Raster Mask Polygonization (Regions.from_mask)',
+        shortTag: '#34 · Pure-Rust Contour Tracing · Round-Trip',
+        whatZh: '纯 Rust 从现成二维整型或类别标签栅格提取连续外环与孔洞多边形构建 `Regions` 对象，实现自定义掩膜数组与矢量区划之间的无损闭环转换。',
+        whatEn: 'Pure-Rust raster-to-vector contour extraction converting labeled 2D masks (including holes and islands) directly back into Regions objects.',
+        mathZh: '沿网格单元角点边缘追踪闭环边界线并做共线点简化，无需安装 rasterio 或 GDALPolygonize。',
+        mathEn: 'Traces half-edge boundary loops on grid corners with collinear simplification without rasterio or GDAL.',
+        upstream: 'Issue #34 · rust/regionmaskx-core/src/polygonize.rs',
+        rust: 'rust/regionmaskx-core/src/polygonize.rs',
+        api: 'Regions.from_mask(mask_2d, lon=lon, lat=lat, names=...)',
+        code: 'reconstructed = rmx.Regions.from_mask(label_grid, lon=lon, lat=lat)',
+        keywords: 'from_mask polygonize raster to vector contour #34'
+      },
+
+      // ===================== Z2: Analytical & Spherical Spatial Kernels =====================
+      {
+        id: 'kern_rtree_aet', zone: 'z2', r: 0, c: 0, span: 1,
+        status: 'implemented', origin: 'spatial_kernels',
+        titleZh: 'R-tree 空间剪枝与 AET 扫描线栅格化',
+        titleEn: 'R-tree Pruning & Active Edge Table Scanline',
+        shortTag: 'rstar R-tree · edge_rule="half_open"/"all_touched" · overlap',
+        whatZh: '先以 `rstar` R-tree 快速过滤非相交包围盒，再执行水平 Active Edge Table (AET) 扫描线批量判定中心落点，同时完整支持 `overlap` 重叠消歧与 `edge_rule="all_touched"`。',
+        whatEn: 'Combines rstar R-tree bounding pruning with cache-friendly Active Edge Table scanline fill, supporting edge_rule ("half_open" / "all_touched") and overlap prioritization.',
+        mathZh: '对每条纬度扫描行维护有序交点边表并就地写入连续分段，时间复杂度远低于逐格点 Ray-Casting。',
+        mathEn: 'Maintains active scanline edge crossings per latitude band to fill contiguous cell spans in linearithmic time.',
+        upstream: 'rust/regionmaskx-core/src/lib.rs · geometry.rs',
+        rust: 'rust/regionmaskx-core/src/lib.rs',
+        api: 'regions.mask(lon, lat, edge_rule="half_open"|"all_touched")',
+        code: 'm_half = ar6.mask(lon, lat, edge_rule="half_open")\nm_touch = ar6.mask(lon, lat, edge_rule="all_touched")',
+        keywords: 'R-tree rstar AET Active Edge Table scanline half_open all_touched overlap'
+      },
+      {
+        id: 'kern_frac_clip', zone: 'z2', r: 0, c: 1, span: 1,
+        status: 'implemented', origin: 'spatial_kernels',
+        titleZh: '平面/球面 Sutherland–Hodgman 解析面积分数',
+        titleEn: 'Analytical Planar & Spherical Fractional Clipping',
+        shortTag: 'mask_3D_frac · y=sin(lat) · < 1e-14 Conservation',
+        whatZh: '沿单调经纬度网格单元界框精确执行 Sutherland–Hodgman 多边形裁剪，直接算出每个格点落入各区域的解析覆盖比例（彻底替代 regionmask 10×10 离散采样近似）。',
+        whatEn: 'Computes exact fractional overlap weights via Sutherland–Hodgman polygon clipping against grid cell bounds in planar or equal-area spherical (y = sin lat) coordinates.',
+        mathZh: '在 `area_mode="spherical"` 下于 $(\\lambda, \\sin\\varphi)$ 等面积柱面坐标空间求鞋带面积比，全球分区求和守恒误差 $< 10^{-14}$。',
+        mathEn: 'Integrates exact shoelace area over (lambda, sin phi) spherical space, achieving <1e-14 global conservation error.',
+        upstream: 'rust/regionmaskx-core/src/fractional.rs',
+        rust: 'rust/regionmaskx-core/src/fractional.rs',
+        api: 'regions.mask_3D_frac(lon, lat, area_mode="spherical"|"planar")',
+        code: 'frac = ar6.mask_3D_frac(lon, lat, area_mode="spherical", drop=False)',
+        keywords: 'Sutherland-Hodgman fractional mask_3D_frac spherical planar 1e-14'
+      },
+      {
+        id: 'kern_min_frac', zone: 'z2', r: 1, c: 0, span: 1,
+        status: 'implemented', origin: 'spatial_kernels',
+        titleZh: 'min_frac 严格包含与 Bitpacked / 字符串掩膜',
+        titleEn: 'min_frac Thresholding, Bitpacked 3D & Str Masks',
+        shortTag: 'min_frac=0.5/1.0 · bitpacked #29 · dtype=int16|f64|str',
+        whatZh: '支持按解析重叠比例过滤格点（如 `min_frac=1.0` 仅保留完全包含格点、`0.5` 多数占优）；提供紧凑 `int16`、`float64`、`dtype="str"` 标签掩膜、`index_coords=True` 与 `#29` bitpacked 位压缩 3D 掩膜。',
+        whatEn: 'Applies analytical min_frac containment thresholds across 2D/3D/Dask grids, compact int16 / str masks, index_coords=True for .sel(), and #29 bitpacked 3D boolean masks.',
+        mathZh: 'bitpacked 3D 掩膜将海量区域布尔张量按 8 倍压缩存储于 `uint8` 位域中，供 `ReductionPlan` 直接解码统计。',
+        mathEn: 'Packs dense 3D region booleans 8:1 into uint8 bitsets directly consumable by ReductionPlan.',
+        upstream: 'Issue #29 · tests/test_wave_c_features.py · tests/test_wave3_p2_issues.py',
+        rust: 'rust/regionmaskx-core/src/{lib,fractional}.rs',
+        api: 'mask(..., min_frac=0.5, dtype="str"), mask_3D(..., bitpacked=True, index_coords=True)',
+        code: 'strict = countries.mask(lon, lat, min_frac=1.0)\nstr_mask = countries.mask(lon, lat, dtype="str", flag="abbrevs")',
+        keywords: 'min_frac bitpacked 3D dtype str int16 index_coords #29'
+      },
+      {
+        id: 'kern_point_assign', zone: 'z2', r: 1, c: 1, span: 1,
+        status: 'implemented', origin: 'spatial_kernels',
+        titleZh: '离散站点最近邻与空间归属分配',
+        titleEn: 'mask_points() & assign_regions() Spatial Join',
+        shortTag: '#40 · Spherical Nearest Fallback · DataFrame / Table Join',
+        whatZh: '面向气象站网、浮标与轨迹点云：直接调用 `mask_points()`（支持最大球面搜索半径 `max_dist_km` 最近邻海岸吸附）及 `assign_regions()`（兼容 NumPy / Pandas / Arrow 表格列追加）。',
+        whatEn: 'Vectorized point-in-polygon lookup with optional coastal nearest-region fallback (max_dist_km) via mask_points() and tabular column join via assign_regions().',
+        mathZh: '联合 R-tree 候选筛选与 Haversine 球面分段点距计算，避免点云站点逐一调用 `mask()` 的二维开销。',
+        mathEn: 'Combines R-tree candidate culling with exact spherical point-to-segment distance for coastal fallback.',
+        upstream: 'Issue #40 · tests/test_wave4_5_issues.py',
+        rust: 'rust/regionmaskx-core/src/geometry.rs · rust/regionmaskx-py/src/lib.rs',
+        api: 'regions.mask_points(lon, lat, max_dist_km=...), regions.assign_regions(df)',
+        code: 'labels = countries.mask_points(station_lon, station_lat, max_dist_km=25.0)\ndf_out = countries.assign_regions(stations_df)',
+        keywords: 'mask_points assign_regions nearest coastal pandas pyarrow #40'
+      },
+      {
+        id: 'kern_curv_tiles', zone: 'z2', r: 2, c: 0, span: 1,
+        status: 'implemented', origin: 'spatial_kernels',
+        titleZh: '8×8 曲线四边形分块与三极网格裁剪',
+        titleEn: '8×8 Curvilinear Tile Fast-Fill & Tripolar Quads',
+        shortTag: '#36 · lon_b/lat_b Quads · Parallel 8×8 Tiles · Tripolar',
+        whatZh: '针对 NEMO/CESM 三极海洋与 WRF 曲线投影网格：构建 8×8 瓦片包围盒加速完全内部快速填充与跨界四边形解析裁剪，并确保并行与串行比特级一致（#36）。',
+        whatEn: 'Accelerates NEMO/CESM tripolar and WRF curvilinear grids using 8x8 bounding-box tiles with fast interior fill and exact quadrilateral clipping, deterministic under parallelism (#36).',
+        mathZh: '支持显式 `(lon_b, lat_b)` 顶点界限或自动中心插值推断界限，正确跨日界线折叠求解解析分数比例。',
+        mathEn: 'Supports explicit 2D corner bounds or inferred quad corners while handling polar folds and +/-180 seams.',
+        upstream: 'Issue #36 · tests/test_tripolar_crs_and_edge_cases.py',
+        rust: 'rust/regionmaskx-core/src/fractional.rs · rust/regionmaskx-core/src/lib.rs',
+        api: 'ar6.mask_3D_frac(lon2d, lat2d, lon_b=lon_b, lat_b=lat_b)',
+        code: 'frac = ar6.mask_3D_frac(lon2d, lat2d, lon_b=lon_b, lat_b=lat_b, area_mode="spherical")',
+        keywords: 'curvilinear tripolar 8x8 tiles lon_b lat_b quad parallel parity #36'
+      },
+      {
+        id: 'kern_cand_gpu', zone: 'z2', r: 2, c: 1, span: 1,
+        status: 'candidate', origin: 'spatial_kernels',
+        titleZh: '超精细网格 GPU / WGPU 分块掩膜加速',
+        titleEn: 'Optional WGPU / Ultra-Fine Sub-km Raster Accelerator',
+        shortTag: 'Future Candidate · 0.01° Global · SIMD/GPU Tile Dispatch',
+        whatZh: '面向 `0.01°` 或公里级全球高分辨率遥感与对流解析模式（数亿像元），探索通过可选 `wgpu` 后端或持久瓦片扫描器进一步压缩超大格点掩膜生成延迟。',
+        whatEn: 'Optional future wgpu / compute-shader rasterization pass for 0.01-deg sub-kilometer convection-permitting climate grids (10^8+ cells).',
+        mathZh: '保持当前 CPU 纯 Rust 主核零新增重型依赖，可选特化后端通过 Feature Gate 按需引入并与 CPU 结果 bit-parity 对拍。',
+        mathEn: 'Would remain strictly opt-in behind a feature/extra while maintaining CPU analytical parity.',
+        upstream: 'Future optimization candidate',
+        rust: 'rust/regionmaskx-core/ (candidate)',
+        api: 'regions.mask(..., backend="auto"|"wgpu")',
+        code: '# Candidate exploration for 0.01 deg sub-km global grids\nm = ar6.mask(ultra_fine_lon, ultra_fine_lat)',
+        keywords: 'GPU wgpu ultra-fine 0.01 deg sub-km candidate'
+      },
+
+      // ===================== Z3: Grid Adapters, Fused Reductions & Dask =====================
+      {
+        id: 'grid_rect_cf', zone: 'z3', r: 0, c: 0, span: 1,
+        status: 'implemented', origin: 'grids_reductions',
+        titleZh: '规则网格、CF 边界与 0..360° 经度自识别',
+        titleEn: 'Rectilinear, Explicit 1D Bounds & CF Auto-Detection',
+        shortTag: '#26 · 0..360 / -180..180 · Descending Lat · standard_name',
+        whatZh: '自动探测 DataArray/Dataset 的 `longitude`/`latitude`（支持 CF `standard_name`、`units="radian"`、降序纬度与显式一维 `lon_b`/`lat_b` 网格边界），无缝统一 `0..360°` 与 `−180..180°` 坐标系。',
+        whatEn: 'Auto-detects CF standard_name coordinates, descending latitudes, 0..360 / -180..180 wrapping, radian conversion warnings, and explicit 1D bounds (Issue #26).',
+        mathZh: '基于单调边界数组直接在核心态建索引，避免因为降序纬度或跨经度周期复制整个物理场数组。',
+        mathEn: 'Normalizes coordinate monotonicity and periodic wraps in metadata without copying underlying field data.',
+        upstream: 'Issue #26 · src/regionmaskx/coords.py',
+        rust: 'src/regionmaskx/coords.py · rust/regionmaskx-core/src/lib.rs',
+        api: 'regions.mask(ds_da, wrap_lon=None, lon_b=..., lat_b=...)',
+        code: 'm = ar6.mask(era5_0_to_360_da, lon_b=lon_edges, lat_b=lat_edges)',
+        keywords: 'CF standard_name 0..360 wrap_lon descending lat lon_b lat_b #26'
+      },
+      {
+        id: 'grid_healpix', zone: 'z3', r: 0, c: 1, span: 1,
+        status: 'implemented', origin: 'grids_reductions',
+        titleZh: '纯 Rust Gorski (2005) HEALPix 四叉树',
+        titleEn: 'Native Gorski (2005) HEALPix Quadtree',
+        shortTag: 'mask_healpix · zoom=10 12.58M in 507 ms · 0 lon/lat alloc',
+        whatZh: '完全不依赖 `healpy` 或 C 库：通过纯 Rust Gorski 层次四叉树自顶向下剪枝（整块子树处于多边形外部直接跳过、完全内部 O(1) 快速填充），507 ms 完成 1258 万格点 `zoom=10` 全球掩膜且零经纬度数组分配。',
+        whatEn: 'Pure-Rust Gorski (2005) nested quadtree masks 12.58M zoom=10 pixels in 507 ms with zero full-sky lon/lat allocation and supports arbitrary regional cell_ids cutouts (xdggs).',
+        mathZh: '对跨界像素单元下钻至目标 `nside` 分辨率，并支持 `healpix_centers()` 与 `RING`/`NESTED` 编号映射。',
+        mathEn: 'Recursively prunes or fast-fills 4^d subtrees down to target nside with RING/NESTED and cell_ids support.',
+        upstream: 'rust/regionmaskx-core/src/healpix.rs',
+        rust: 'rust/regionmaskx-core/src/healpix.rs',
+        api: 'regions.mask_healpix(nside, nest=True, cell_ids=...), rmx.healpix_centers(...)',
+        code: 'hp_mask = countries.mask_healpix(nside=1024, nest=True)\nsub = ar6.mask_healpix(nside=64, nest=True, cell_ids=[0, 1024, 4096])',
+        keywords: 'HEALPix Gorski quadtree nside nest cell_ids healpix_centers xdggs'
+      },
+      {
+        id: 'grid_ugrid_swath', zone: 'z3', r: 1, c: 0, span: 1,
+        status: 'implemented', origin: 'grids_reductions',
+        titleZh: 'ICON / MPAS / UGRID 与 N-D 轨道带自适应',
+        titleEn: 'ICON / MPAS / UGRID & N-D Swath Adapters',
+        shortTag: 'clon/clat Radian Auto-Convert · 1D Meshes · N-D Swath',
+        whatZh: '原生识别 ICON/MPAS 非结构网格（如弧度制 `clon`/`clat` 自动换算并警告）及卫星轨道等任意高维 `(scan, pixel)` N-D 空间维度，无需手工展平再还原维度。',
+        whatEn: 'Auto-detects ICON/MPAS/UGRID 1D unstructured meshes (including radian clon/clat conversion) and arbitrary N-D satellite swaths, preserving trailing spatial dims seamlessly.',
+        mathZh: '底层经由 `unstructured.rs` 对离散单元做 R-tree 分区命中或面积权重解析归约。',
+        mathEn: 'Routes unstructured and flattened N-D cells directly through unstructured.rs and ReductionPlan.',
+        upstream: 'rust/regionmaskx-core/src/unstructured.rs · src/regionmaskx/coords.py',
+        rust: 'rust/regionmaskx-core/src/unstructured.rs',
+        api: 'ar6.mask(icon_da), ar6.regional_mean(swath_da)',
+        code: 'icon_mask = ar6.mask(icon_da)  # detects clon/clat (radian) automatically',
+        keywords: 'ICON MPAS UGRID unstructured N-D swath clon clat radian'
+      },
+      {
+        id: 'reduce_plan', zone: 'z3', r: 1, c: 1, span: 1,
+        status: 'implemented', origin: 'grids_reductions',
+        titleZh: '可复用 ReductionPlan 与零拷贝跨步聚集',
+        titleEn: 'Reusable ReductionPlan & Zero-Copy Strided Gathers',
+        shortTag: 'compile_reducer · from_mask_array · Transposed Views',
+        whatZh: '一次编译可复用的稀疏地区统计计划 `ReductionPlan`，同时支持通过 `ReductionPlan.from_mask_array()` 从外部整型或布尔掩膜直建计划，并原生按任意步长读取转置 `(t, lon, lat)` 或负步长视图（0 拷贝）。',
+        whatEn: 'Compiles reusable spatial weights into ReductionPlan via compile_reducer() or ReductionPlan.from_mask_array(), gathering transposed or negative-stride views without intermediate copies.',
+        mathZh: '使用 CSR（Compressed Sparse Row）存储各区域有效单元索引与合并权重（cos_lat/area），单次空间遍历同时完成全部前置领衔维度统计。',
+        mathEn: 'Compacts region-cell weights into CSR lists to stream arbitrary leading batch/time/member dims in a single pass.',
+        upstream: 'rust/regionmaskx-core/src/reduce.rs · rust/regionmaskx-py/src/reduce.rs',
+        rust: 'rust/regionmaskx-core/src/reduce.rs',
+        api: 'ar6.compile_reducer(lon, lat, weights=...), ReductionPlan.from_mask_array(...)',
+        code: 'plan = ar6.compile_reducer(lon, lat, weights="cos_lat")\np2 = rmx.ReductionPlan.from_mask_array(custom_mask, lat=lat, weights="cos_lat")',
+        keywords: 'ReductionPlan compile_reducer from_mask_array strided CSR zero-copy'
+      },
+      {
+        id: 'reduce_stats', zone: 'z3', r: 2, c: 0, span: 1,
+        status: 'implemented', origin: 'grids_reductions',
+        titleZh: '全套融合区域统计、极值位置、分类计数与面积',
+        titleEn: 'Fused Stats, Quantiles, Argmin/Max, Categorical & Area',
+        shortTag: '#25 #42 · Welford · Skew/Kurtosis · argmin/argmax · area_km2',
+        whatZh: '单遍融合计算 `mean`/`sum`/`count`/`std`/`var`/`min`/`max`/`quantile`/`skew`/`kurtosis`（#42）与空间极值索引 `argmin`/`argmax`、`reduce_multi` 多统计量同跑、`value_counts`/`majority` 类别众数（#25）及 `regional_area_km2`。',
+        whatEn: 'Single-pass GIL-free stats (mean, sum, count, std, var, min, max, quantile, skew, kurtosis), spatial argmin/argmax, reduce_multi, categorical value_counts/majority (#25), and regional_area_km2 (#42).',
+        mathZh: '内部使用加权 Welford / Pebay 数值稳定在线高阶矩累加及 NaN 覆盖率阈值 `min_valid_frac` 控制，精度对齐双精度参考解。',
+        mathEn: 'Applies numerically stable weighted Welford/Pebay online accumulators with exact min_valid_frac missing-data gating.',
+        upstream: 'Issues #25 & #42 · rust/regionmaskx-core/src/reduce.rs',
+        rust: 'rust/regionmaskx-core/src/reduce.rs',
+        api: 'reduce_multi, skew, kurtosis, argmin, argmax, value_counts, majority, regional_area_km2',
+        code: 'ds_stats = plan.reduce_multi(da, stats=("mean", "std", "skew", ("quantile", 0.9)))\next = plan.argmax(temp_da)',
+        keywords: 'reduce_multi skew kurtosis argmin argmax value_counts majority regional_area_km2 #25 #42'
+      },
+      {
+        id: 'reduce_dask_mmap', zone: 'z3', r: 2, c: 1, span: 1,
+        status: 'implemented', origin: 'grids_reductions',
+        titleZh: '两阶段惰性 Dask 流式与 Mmap 持久化计划',
+        titleEn: 'Two-Stage Lazy Dask Streaming & Mmap Plan Persistence',
+        shortTag: '#41 · dask.array.blockwise · ReductionPlan.save/load(mmap)',
+        whatZh: '支持时间和空间双向分块的惰性 `dask.array.blockwise` 两阶段流式归约（含惰性 Dask 权重），并将编译好的 `ReductionPlan` 通过 `#41` 持久化存盘与零拷贝 `mmap` 重载供集群批处理直接复用。',
+        whatEn: 'Runs two-stage lazy dask.array.blockwise reductions across chunked time and spatial dimensions (including Dask weights), plus ReductionPlan.save()/load() binary mmap persistence (#41).',
+        mathZh: '第一阶段按局部块输出充足统计量（如加权和、平方和、有效权重之和），第二阶段无通信归并全局结果，全流程惰性直到 `.compute()`。',
+        mathEn: 'Emits sufficient statistics per spatial block in stage 1 and merges across chunks in stage 2 before .compute().',
+        upstream: 'Issue #41 · src/regionmaskx/core/ -> dask_reduce · tests/test_p0_features.py',
+        rust: 'rust/regionmaskx-core/src/reduce.rs · src/regionmaskx/core/__init__.py',
+        api: 'ar6.regional_mean(dask_da), plan.save(path), ReductionPlan.load(path, mmap=True)',
+        code: 'lazy = ar6.regional_mean(dask_da, weights="area").compute()\nplan.save("ar6_era5.rmxp"); plan2 = rmx.ReductionPlan.load("ar6_era5.rmxp", mmap=True)',
+        keywords: 'Dask blockwise lazy streaming ReductionPlan save load mmap #41'
+      },
+
+      // ===================== Z4: Pure-Rust Vector I/O, Cartography & Python API =====================
+      {
+        id: 'ingest_vector', zone: 'z4', r: 0, c: 0, span: 1,
+        status: 'implemented', origin: 'ingest_carto_py',
+        titleZh: '纯 Rust Shapefile · GeoJSON · FlatGeobuf · GeoArrow',
+        titleEn: 'Pure-Rust Shapefile, GeoJSON, FlatGeobuf & GeoArrow',
+        shortTag: '#37 · Zero GDAL/Fiona · BBox Pushdown · GeoParquet',
+        whatZh: '完全绕开 Fiona / GDAL / Shapely，纯 Rust 直接读取 `.shp`/`.geojson` 与 `#37` FlatGeobuf（含空间包围盒 BBox 下推过滤），并打通 Arrow C Data Interface 零拷贝摄入 GeoArrow / GeoParquet / Polars 列。',
+        whatEn: 'Reads Shapefiles, GeoJSON, and FlatGeobuf (with BBox pushdown #37) directly in Rust without GDAL/Fiona, plus GeoArrow C Data Interface and optional GeoParquet/Polars ingestion.',
+        mathZh: '经由 `geoarrow.rs` 直接消费 Arrow PyCapsule `__arrow_c_array__` / `__arrow_c_stream__` WKB 与 GeoArrow 几何缓冲。',
+        mathEn: 'Consumes Arrow PyCapsule streams and WKB buffers natively in rust/regionmaskx-py/src/geoarrow.rs.',
+        upstream: 'Issue #37 · rust/regionmaskx-py/src/{ingest,geoarrow}.rs',
+        rust: 'rust/regionmaskx-py/src/{ingest,geoarrow}.rs · rust/regionmaskx-defc/src/ingest.rs',
+        api: 'Regions.from_file(path, bbox=...), Regions.from_geoarrow(...)',
+        code: 'reg = rmx.Regions.from_file("basins.fgb", bbox=(70.0, 15.0, 140.0, 55.0))',
+        keywords: 'Shapefile GeoJSON FlatGeobuf GeoArrow GeoParquet BBox pushdown #37'
+      },
+      {
+        id: 'carto_china', zone: 'z4', r: 0, c: 1, span: 1,
+        status: 'implemented', origin: 'ingest_carto_py',
+        titleZh: '中国地图制图装饰与矢量化 GCJ-02 纠偏',
+        titleEn: 'Cartographic Masking, Coastal Halo & GCJ-02/WGS-84',
+        shortTag: '#39 · clip_by_region(invert) · fill_coastal_halo · 九段线',
+        whatZh: '将数值区域计算（WGS-84）与出版制图严格分离：提供 `clip_by_region`（含 `invert=True`）、`fill_coastal_halo`（海岸线缝隙无缝外插 #39）、南海小图 `add_mini_axes`、`add_nine_dash_line` 与纯 Rust `gcj02_to_wgs84` 纠偏。',
+        whatEn: 'Decouples WGS-84 numerics from Cartopy publishing helpers: clip_by_region (with invert), fill_coastal_halo (#39 seam-free coast), add_mini_axes, add_nine_dash_line, and Rust gcj02_to_wgs84.',
+        mathZh: '海岸线环绕填色在边界法向外扩 1 格邻域消弭陆海缝隙白边，九段线与省界制图装饰零侵入数据数值数组。',
+        mathEn: 'Fills 1-cell coastal boundary halos prior to vector clipping so land/ocean edges meet seamlessly without white gaps.',
+        upstream: 'Issue #39 · src/regionmaskx/{plot,geo}.py',
+        rust: 'src/regionmaskx/plot.py · rust/regionmaskx-py/src/lib.rs',
+        api: 'clip_by_region, fill_coastal_halo, add_mini_axes, add_nine_dash_line, gcj02_to_wgs84',
+        code: 'filled = rmx.fill_coastal_halo(field, ar6)\ncf = ax.contourf(lon, lat, filled)\nrmx.clip_by_region(cf, cn, transform=ccrs.PlateCarree())',
+        keywords: 'clip_by_region fill_coastal_halo add_mini_axes add_nine_dash_line gcj02_to_wgs84 #39'
+      },
+      {
+        id: 'py_xarray_api', zone: 'z4', r: 1, c: 0, span: 1,
+        status: 'implemented', origin: 'ingest_carto_py',
+        titleZh: 'Regions · _OneRegion · Opt-In xarray .rmx 访问器',
+        titleEn: 'Regions, _OneRegion & Opt-In xarray .rmx Accessor',
+        shortTag: '#38 · Drop-In regionmask Parity · DataArray/Dataset.rmx',
+        whatZh: '100% 兼容 `regionmask` 习惯：支持单区对象 `_OneRegion` 直接 `mask`/`regional_mean`/`plot`、多键/整数列表切片、全局上下文 `set_options()` 及 `#38` xarray 原生 `da.rmx` 可选访问器。',
+        whatEn: 'Provides full drop-in regionmask compatibility alongside _OneRegion direct masking/reduction/plotting, global set_options(), and opt-in xarray .rmx accessor (#38).',
+        mathZh: '`.rmx` 访问器按需显式注册（`regionmaskx.register_xarray_accessor()` 或导入 `regionmaskx.xarray`），绝不污染基础冷启动导入栈。',
+        mathEn: 'Keeps the core package free of eager xarray imports until the user passes xarray data or enables .rmx.',
+        upstream: 'Issue #38 · src/regionmaskx/{xarray,options,core/__init__}.py',
+        rust: 'src/regionmaskx/{xarray,options,core/__init__}.py',
+        api: 'Regions, _OneRegion, set_options, register_xarray_accessor, da.rmx',
+        code: 'import regionmaskx.xarray  # registers .rmx\nchina = rmx.defined_regions.natural_earth.countries_110["China"]\nprint(da.rmx.regional_mean(china))',
+        keywords: '_OneRegion Regions set_options xarray accessor rmx #38'
+      },
+      {
+        id: 'cand_raster_zarr', zone: 'z4', r: 1, c: 1, span: 1,
+        status: 'candidate', origin: 'ingest_carto_py',
+        titleZh: '云原生 Zarr / Icechunk / VirtualiZarr 分块区域直算',
+        titleEn: 'Direct Zarr / Icechunk Chunked Zonal Pipeline',
+        shortTag: 'Future Candidate · Zero-Eager Cloud-Native CMIP6/7',
+        whatZh: '探索直接对接云原生 Zarr v3 / Icechunk 分块清单，结合 `ReductionPlan` 按 R-tree 命中的空间瓦片按键按需拉取 CMIP6/ERA5 云存储数据块，实现跳过全海洋/无关区域字节的极省带宽区域统计。',
+        whatEn: 'Explorable bridge pairing ReductionPlan active spatial cell bounds directly with Zarr v3 / Icechunk chunk manifests so remote CMIP6/ERA5 queries skip empty ocean/non-matching chunks.',
+        mathZh: '利用区域外接包络推导出需读取的最小 chunk 索引集合，避免 xarray 传统 `open_zarr().where()` 触发全盘块解压缩。',
+        mathEn: 'Computes minimal intersecting Zarr chunk coordinates from active ReductionPlan spatial support before fetching remote objects.',
+        upstream: 'Future cloud-native candidate',
+        rust: 'src/regionmaskx/ (candidate)',
+        api: 'plan.active_chunk_slices(chunk_shape) / reduce_zarr(store)',
+        code: '# Candidate exploration for cloud-native Zarr v3 / Icechunk zonal slicing\nchunks = plan.active_chunk_slices((100, 96, 144))',
+        keywords: 'Zarr v3 Icechunk CMIP6 cloud-native chunk pushdown candidate'
+      }
+    ];
+
+    var EDGES = [
+      { from: 'crate_rmx_defc', to: 'crate_rmx_registry', kind: 'core' },
+      { from: 'crate_rmx_registry', to: 'crate_rmx_core', kind: 'core' },
+      { from: 'crate_rmx_core', to: 'crate_rmx_py', kind: 'core' },
+      { from: 'crate_rmx_core', to: 'feat_rmx_parity', kind: 'core' },
+      { from: 'crate_rmx_py', to: 'feat_rmx_guardrails', kind: 'core' },
+      { from: 'crate_rmx_defc', to: 'feat_rmxr_v2', kind: 'core' },
+      { from: 'crate_rmx_registry', to: 'feat_builtin_16', kind: 'core' },
+      { from: 'feat_rmxr_v2', to: 'feat_builtin_16', kind: 'core' },
+      { from: 'crate_rmx_defc', to: 'feat_compile_pack', kind: 'core' },
+      { from: 'crate_rmx_registry', to: 'feat_compile_pack', kind: 'core' },
+      { from: 'crate_rmx_core', to: 'feat_topology_repair', kind: 'core' },
+      { from: 'feat_topology_repair', to: 'feat_crs_diff', kind: 'core' },
+      { from: 'crate_rmx_core', to: 'feat_from_mask', kind: 'core' },
+      { from: 'feat_builtin_16', to: 'kern_rtree_aet', kind: 'core' },
+      { from: 'feat_topology_repair', to: 'kern_rtree_aet', kind: 'core' },
+      { from: 'kern_rtree_aet', to: 'kern_frac_clip', kind: 'core' },
+      { from: 'kern_frac_clip', to: 'kern_min_frac', kind: 'core' },
+      { from: 'kern_rtree_aet', to: 'kern_point_assign', kind: 'core' },
+      { from: 'kern_frac_clip', to: 'kern_curv_tiles', kind: 'core' },
+      { from: 'kern_rtree_aet', to: 'kern_cand_gpu', kind: 'planned' },
+      { from: 'kern_rtree_aet', to: 'grid_rect_cf', kind: 'core' },
+      { from: 'kern_rtree_aet', to: 'grid_healpix', kind: 'core' },
+      { from: 'kern_curv_tiles', to: 'grid_ugrid_swath', kind: 'core' },
+      { from: 'kern_frac_clip', to: 'reduce_plan', kind: 'core' },
+      { from: 'kern_min_frac', to: 'reduce_plan', kind: 'core' },
+      { from: 'grid_rect_cf', to: 'reduce_plan', kind: 'core' },
+      { from: 'grid_ugrid_swath', to: 'reduce_plan', kind: 'core' },
+      { from: 'reduce_plan', to: 'reduce_stats', kind: 'core' },
+      { from: 'reduce_plan', to: 'reduce_dask_mmap', kind: 'core' },
+      { from: 'crate_rmx_py', to: 'ingest_vector', kind: 'core' },
+      { from: 'ingest_vector', to: 'feat_compile_pack', kind: 'core' },
+      { from: 'crate_rmx_py', to: 'carto_china', kind: 'core' },
+      { from: 'feat_compile_pack', to: 'carto_china', kind: 'core' },
+      { from: 'crate_rmx_py', to: 'py_xarray_api', kind: 'core' },
+      { from: 'reduce_stats', to: 'py_xarray_api', kind: 'core' },
+      { from: 'reduce_dask_mmap', to: 'py_xarray_api', kind: 'core' },
+      { from: 'reduce_dask_mmap', to: 'cand_raster_zarr', kind: 'planned' }
+    ];
+
+    function getSavedLang() {
+      try {
+        var stored = localStorage.getItem('regionmaskx-atlas-lang') || localStorage.getItem('regionmaskx-lang');
+        return stored === 'zh' ? 'zh' : 'en';
+      } catch (e) {
+        return 'en';
+      }
+    }
+
+    var state = {
+      lang: getSavedLang(),
+      theme: document.documentElement.getAttribute('data-theme') || 'light',
+      view: 'map',
+      statusFilter: 'all',
+      originFilter: 'all',
+      query: '',
+      selectedId: null,
+      hoveredId: null,
+      activeWingId: null,
+      matchIds: [],
+      matchCursor: 0,
+      wishlist: [],
+      tx: 24,
+      ty: 24,
+      scale: 0.72
+    };
+
+    try {
+      var savedWish = JSON.parse(localStorage.getItem('regionmaskx-atlas-wishlist') || '[]');
+      if (Array.isArray(savedWish)) state.wishlist = savedWish;
+    } catch (e) {}
+
+    var zoneMap = {};
+    ZONES.forEach(function (z) { zoneMap[z.id] = z; });
+
+    var modMap = {};
+    var upstreamMap = {};
+    var downstreamMap = {};
+    MODULES.forEach(function (m) {
+      modMap[m.id] = m;
+      upstreamMap[m.id] = [];
+      downstreamMap[m.id] = [];
+    });
+
+    EDGES.forEach(function (e, idx) {
+      e.idx = idx;
+      if (downstreamMap[e.from]) downstreamMap[e.from].push(e.to);
+      if (upstreamMap[e.to]) upstreamMap[e.to].push(e.from);
+    });
+
+    state.wishlist = state.wishlist.filter(function (id) { return !!modMap[id]; });
+
+    var CARD_GAP_X = 16;
+    var CARD_GAP_Y = 12;
+    var WING_PAD_X = 20;
+    var WING_PAD_TOP = 56;
+
+    var nodeGeom = {};
+    MODULES.forEach(function (m) {
+      var z = zoneMap[m.zone];
+      var w = m.span === 2 ? (z.cardW * 2 + CARD_GAP_X) : z.cardW;
+      var h = z.cardH;
+      var x = z.x + WING_PAD_X + m.c * (z.cardW + CARD_GAP_X);
+      var y = z.y + WING_PAD_TOP + m.r * (z.cardH + CARD_GAP_Y);
+      nodeGeom[m.id] = { x: x, y: y, w: w, h: h, cx: x + w / 2, cy: y + h / 2 };
+    });
+
+    function t(key) {
+      var dict = I18N[state.lang] || I18N.en;
+      return dict[key] !== undefined ? dict[key] : key;
+    }
+
+    function escapeHtml(str) {
+      return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function modTitle(m) { return state.lang === 'zh' ? m.titleZh : m.titleEn; }
+    function modAltTitle(m) { return state.lang === 'zh' ? m.titleEn : m.titleZh; }
+    function zoneTitle(z) { return state.lang === 'zh' ? z.titleZh : z.titleEn; }
+
+    function statusLabel(st, compact) {
+      var meta = STATUS_META[st];
+      if (!meta) return st;
+      if (compact) return state.lang === 'zh' ? meta.shortZh : meta.shortEn;
+      return state.lang === 'zh' ? meta.zh : meta.en;
+    }
+
+    function originLabel(orig) {
+      var meta = ORIGIN_META[orig];
+      if (!meta) return orig;
+      return state.lang === 'zh' ? meta.zh : meta.en;
+    }
+
+    function isWishlisted(id) { return state.wishlist.indexOf(id) !== -1; }
+
+    function saveWishlist() {
+      try { localStorage.setItem('regionmaskx-atlas-wishlist', JSON.stringify(state.wishlist)); } catch (e) {}
+    }
+
+    var toastTimer = 0;
+    function showToast(msg) {
+      var el = document.getElementById('toast');
+      if (!el) return;
+      el.textContent = msg;
+      el.classList.add('is-show');
+      window.clearTimeout(toastTimer);
+      toastTimer = window.setTimeout(function () { el.classList.remove('is-show'); }, 2200);
+    }
+
+    function copyText(text, onDone) {
+      function fallbackCopy() {
+        var ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand('copy'); } catch (e) {}
+        document.body.removeChild(ta);
+        if (onDone) onDone();
+      }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function () {
+          if (onDone) onDone();
+        }, fallbackCopy);
+      } else {
+        fallbackCopy();
+      }
+    }
+
+    function highlightPython(src) {
+      return src.split('\n').map(function (line) {
+        var commentIdx = -1;
+        var inQuote = false;
+        var quoteChar = '';
+        for (var i = 0; i < line.length; i++) {
+          var ch = line[i];
+          if (inQuote) {
+            if (ch === quoteChar && line[i - 1] !== '\\') inQuote = false;
+          } else {
+            if (ch === '"' || ch === "'") {
+              inQuote = true;
+              quoteChar = ch;
+            } else if (ch === '#') {
+              commentIdx = i;
+              break;
+            }
+          }
+        }
+        var codePart = commentIdx >= 0 ? line.slice(0, commentIdx) : line;
+        var cmtPart = commentIdx >= 0 ? line.slice(commentIdx) : '';
+        var html = escapeHtml(codePart)
+          .replace(/(&quot;[^&]*?&quot;|'[^']*?')/g, '<span class="syn-str">$1</span>')
+          .replace(/\b(import|from|as|with|assert|print|True|False|None)\b/g, '<span class="syn-kw">$1</span>')
+          .replace(/\b(mask|mask_3D|mask_3D_frac|mask_healpix|healpix_centers|mask_points|assign_regions|compile_reducer|from_mask_array|reduce_multi|regional_mean|regional_area_km2|compile_pack|from_pack|from_file|from_mask|merge|dissolve|to_crs|compare_regions|clip_by_region|fill_coastal_halo|add_mini_axes|add_nine_dash_line|gcj02_to_wgs84|registry_info|save|load|mean|argmax|compute|contourf|Regions|ReductionPlan)\b/g, '<span class="syn-fn">$1</span>');
+        if (cmtPart) html += '<span class="syn-cmt">' + escapeHtml(cmtPart) + '</span>';
+        return html;
+      }).join('\n');
+    }
+
+    function matchesModule(m) {
+      if (state.statusFilter !== 'all' && m.status !== state.statusFilter) return false;
+      if (state.originFilter !== 'all' && m.origin !== state.originFilter) return false;
+      if (state.query) {
+        var q = state.query.toLowerCase();
+        var hay = [
+          m.id, m.titleZh, m.titleEn, m.shortTag, m.whatZh, m.whatEn,
+          m.mathZh, m.mathEn, m.upstream, m.rust, m.api, m.keywords
+        ].join(' ').toLowerCase();
+        var terms = q.split(/\s+/).filter(Boolean);
+        for (var i = 0; i < terms.length; i++) {
+          if (hay.indexOf(terms[i]) === -1) return false;
+        }
+      }
+      return true;
+    }
+
+    function hasActiveFilter() {
+      return state.statusFilter !== 'all' || state.originFilter !== 'all' || state.query.length > 0;
+    }
+
+    function renderHudStats() {
+      var counts = {};
+      STATUS_ORDER.forEach(function (st) { counts[st] = 0; });
+      MODULES.forEach(function (m) { counts[m.status] = (counts[m.status] || 0) + 1; });
+
+      var hud = document.getElementById('hud-stats');
+      if (hud) {
+        hud.innerHTML = STATUS_ORDER.map(function (st) {
+          var meta = STATUS_META[st];
+          return '<span class="hud-stat"><span class="stat-dot" style="background:var(' + meta.cssVar + ')"></span><strong>' + counts[st] + '</strong> ' + escapeHtml(statusLabel(st, true)) + '</span>';
+        }).join('');
+      }
+
+      var sf = document.getElementById('status-filters');
+      if (sf) {
+        var pills = [{ id: 'all', label: t('filter.all'), cnt: MODULES.length, dot: null }];
+        STATUS_ORDER.forEach(function (st) {
+          pills.push({ id: st, label: statusLabel(st, false), cnt: counts[st], dot: STATUS_META[st].cssVar });
+        });
+        sf.innerHTML = pills.map(function (p) {
+          var active = state.statusFilter === p.id ? ' is-active' : '';
+          var dotHtml = p.dot ? '<span class="stat-dot" style="background:var(' + p.dot + ')"></span>' : '';
+          return '<button type="button" class="pill-btn' + active + '" data-st="' + p.id + '">' + dotHtml + '<span>' + escapeHtml(p.label) + '</span><span class="pill-cnt">' + p.cnt + '</span></button>';
+        }).join('');
+
+        var btns = sf.querySelectorAll('.pill-btn');
+        for (var i = 0; i < btns.length; i++) {
+          btns[i].addEventListener('click', function () {
+            state.statusFilter = this.getAttribute('data-st');
+            applyFiltersAndRender();
+          });
+        }
+      }
+
+      var sel = document.getElementById('origin-filter');
+      if (sel) {
+        var opts = '<option value="all">' + escapeHtml(t('origin.all')) + '</option>';
+        Object.keys(ORIGIN_META).forEach(function (k) {
+          opts += '<option value="' + k + '"' + (state.originFilter === k ? ' selected' : '') + '>' + escapeHtml(originLabel(k)) + '</option>';
+        });
+        sel.innerHTML = opts;
+        sel.value = state.originFilter;
+      }
+
+      var wc = document.getElementById('wishlist-count');
+      var wb = document.getElementById('btn-wishlist');
+      if (wc) wc.textContent = String(state.wishlist.length);
+      if (wb) wb.classList.toggle('has-items', state.wishlist.length > 0);
+    }
+
+    function renderWingTabs() {
+      var wrap = document.getElementById('wing-tabs');
+      if (!wrap) return;
+      wrap.innerHTML = ZONES.map(function (z) {
+        var active = state.activeWingId === z.id ? ' is-active' : '';
+        var shortName = zoneTitle(z).split('(')[0].trim();
+        return '<button type="button" class="wing-tab' + active + '" data-wing="' + z.id + '"><span class="wing-tab__code">' + z.code + '</span><span>' + escapeHtml(shortName) + '</span></button>';
+      }).join('');
+
+      var tabs = wrap.querySelectorAll('.wing-tab');
+      for (var i = 0; i < tabs.length; i++) {
+        tabs[i].addEventListener('click', function () {
+          var zid = this.getAttribute('data-wing');
+          state.activeWingId = zid;
+          focusWing(zid);
+          renderWingTabs();
+        });
+      }
+    }
+
+    function renderWingsAndPlates() {
+      var wingsLayer = document.getElementById('wings-layer');
+      var platesLayer = document.getElementById('plates-layer');
+      if (!wingsLayer || !platesLayer) return;
+
+      var worldEl = document.getElementById('world');
+      if (worldEl) {
+        worldEl.style.width = WORLD_W + 'px';
+        worldEl.style.height = WORLD_H + 'px';
+      }
+      var conduitEl = document.getElementById('conduit-svg');
+      if (conduitEl) {
+        conduitEl.style.width = WORLD_W + 'px';
+        conduitEl.style.height = WORLD_H + 'px';
+      }
+
+      wingsLayer.innerHTML = ZONES.map(function (z) {
+        var zMods = MODULES.filter(function (m) { return m.zone === z.id; });
+        var impl = zMods.filter(function (m) { return m.status === 'implemented' || m.status === 'companion'; }).length;
+        var tot = Math.max(1, zMods.length);
+        var pImpl = (impl / tot * 100).toFixed(1);
+
+        return '<div class="wing-box" data-zone="' + z.id + '" style="left:' + z.x + 'px;top:' + z.y + 'px;width:' + z.w + 'px;height:' + z.h + 'px;">'
+          + '<div class="wing-head">'
+          + '  <div class="wing-head__left">'
+          + '    <span class="wing-badge">' + z.code + '</span>'
+          + '    <span class="wing-title">' + escapeHtml(zoneTitle(z)) + '</span>'
+          + '  </div>'
+          + '  <div class="wing-meter">'
+          + '    <div class="wing-meter__bar">'
+          + '      <span class="wing-meter__seg" style="width:' + pImpl + '%;background:var(--st-implemented)"></span>'
+          + '    </div>'
+          + '    <span class="wing-meter__txt">' + impl + '/' + zMods.length + '</span>'
+          + '  </div>'
+          + '</div>'
+          + '</div>';
+      }).join('');
+
+      var legendItems = STATUS_ORDER.map(function (st) {
+        var meta = STATUS_META[st];
+        return '<div class="legend-item"><span class="stat-dot" style="background:var(' + meta.cssVar + ')"></span><span>' + escapeHtml(statusLabel(st, false)) + '</span></div>';
+      }).join('');
+
+      platesLayer.innerHTML = ''
+        + '<div class="blueprint-plate" style="left:40px;top:804px;width:296px;height:128px;">'
+        + '  <div class="plate-title"><span>' + escapeHtml(t('plate.legendTitle')) + '</span><span>' + t('plate.legendSub') + '</span></div>'
+        + '  <div class="legend-grid">' + legendItems + '</div>'
+        + '  <div class="conduit-key">'
+        + '    <span><i class="conduit-swatch" style="background:var(--accent)"></i>' + escapeHtml(t('plate.upFlow')) + '</span>'
+        + '    <span><i class="conduit-swatch" style="background:var(--teal)"></i>' + escapeHtml(t('plate.downFlow')) + '</span>'
+        + '    <span><i class="conduit-swatch" style="border-top:1.5px dashed var(--line-strong)"></i>' + escapeHtml(t('plate.plannedEdge')) + '</span>'
+        + '  </div>'
+        + '</div>'
+        + '<div class="blueprint-plate" style="left:396px;top:804px;width:1164px;height:128px;">'
+        + '  <div class="plate-title"><span>' + escapeHtml(t('plate.sealTitle')) + '</span><span>' + t('plate.sealSub') + '</span></div>'
+        + '  <div class="seal-metrics">'
+        + '    <div class="seal-cell"><span class="seal-val seal-val--teal">2,070×</span><span class="seal-lbl">' + escapeHtml(t('seal.speedup')) + '</span></div>'
+        + '    <div class="seal-cell"><span class="seal-val seal-val--accent">&lt; 1e-14</span><span class="seal-lbl">' + escapeHtml(t('seal.conservation')) + '</span></div>'
+        + '    <div class="seal-cell"><span class="seal-val seal-val--teal">16 / 973</span><span class="seal-lbl">' + escapeHtml(t('seal.datasets')) + '</span></div>'
+        + '    <div class="seal-cell"><span class="seal-val">&lt;4 MiB</span><span class="seal-lbl">' + escapeHtml(t('seal.wheel')) + '</span></div>'
+        + '  </div>'
+        + '</div>';
+    }
+
+    function renderConduits() {
+      var svg = document.getElementById('conduit-svg');
+      if (!svg) return;
+      var html = '<defs>'
+        + '<marker id="arr-up" viewBox="0 0 10 10" refX="1.8" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 1.5 L 8.5 5 L 0 8.5 L 1.8 5 z" fill="var(--accent)"/></marker>'
+        + '<marker id="arr-down" viewBox="0 0 10 10" refX="1.8" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto"><path d="M 0 1.5 L 8.5 5 L 0 8.5 L 1.8 5 z" fill="var(--teal)"/></marker>'
+        + '</defs>';
+
+      EDGES.forEach(function (e) {
+        var a = nodeGeom[e.from];
+        var b = nodeGeom[e.to];
+        if (!a || !b) return;
+
+        var x1, y1, x2, y2, c1x, c1y, c2x, c2y, d;
+        var dx = b.cx - a.cx;
+        var dy = b.cy - a.cy;
+
+        if (Math.abs(dx) >= Math.abs(dy) * 0.75) {
+          var dir = dx >= 0 ? 1 : -1;
+          x1 = dir > 0 ? a.x + a.w : a.x;
+          y1 = a.cy;
+          var targetX = dir > 0 ? b.x : b.x + b.w;
+          y2 = b.cy;
+          var spanX = Math.abs(targetX - x1);
+          var gap = Math.min(7, Math.max(2, spanX * 0.25));
+          x2 = targetX - dir * gap;
+          var stub = Math.min(12, Math.max(0, (spanX - gap) * 0.22));
+          var endX = x2 - dir * stub;
+          var curveX = Math.max(36, Math.min(180, Math.abs(endX - x1) * 0.48));
+          c1x = x1 + dir * curveX;
+          c1y = y1;
+          c2x = endX - dir * curveX;
+          c2y = y2;
+          d = 'M ' + x1.toFixed(1) + ' ' + y1.toFixed(1)
+            + ' C ' + c1x.toFixed(1) + ' ' + c1y.toFixed(1)
+            + ', ' + c2x.toFixed(1) + ' ' + c2y.toFixed(1)
+            + ', ' + endX.toFixed(1) + ' ' + y2.toFixed(1)
+            + (stub > 0.5 ? (' L ' + x2.toFixed(1) + ' ' + y2.toFixed(1)) : '');
+        } else {
+          var vdir = dy >= 0 ? 1 : -1;
+          y1 = vdir > 0 ? a.y + a.h : a.y;
+          x1 = a.cx;
+          var targetY = vdir > 0 ? b.y : b.y + b.h;
+          x2 = b.cx;
+          var spanY = Math.abs(targetY - y1);
+          var vgap = Math.min(7, Math.max(2, spanY * 0.25));
+          y2 = targetY - vdir * vgap;
+          var vstub = Math.min(12, Math.max(0, (spanY - vgap) * 0.22));
+          var endY = y2 - vdir * vstub;
+          var curveY = Math.max(28, Math.min(140, Math.abs(endY - y1) * 0.48));
+          c1x = x1;
+          c1y = y1 + vdir * curveY;
+          c2x = x2;
+          c2y = endY - vdir * curveY;
+          d = 'M ' + x1.toFixed(1) + ' ' + y1.toFixed(1)
+            + ' C ' + c1x.toFixed(1) + ' ' + c1y.toFixed(1)
+            + ', ' + c2x.toFixed(1) + ' ' + c2y.toFixed(1)
+            + ', ' + x2.toFixed(1) + ' ' + endY.toFixed(1)
+            + (vstub > 0.5 ? (' L ' + x2.toFixed(1) + ' ' + y2.toFixed(1)) : '');
+        }
+
+        var cls = 'edge-path' + (e.kind === 'planned' ? ' edge-path--planned' : '');
+        html += '<path id="edge-' + e.idx + '" class="' + cls + '" data-from="' + e.from + '" data-to="' + e.to + '" d="' + d + '"/>';
+      });
+      svg.innerHTML = html;
+    }
+
+    function renderCanvasNodes() {
+      var layer = document.getElementById('nodes-layer');
+      if (!layer) return;
+
+      layer.innerHTML = MODULES.map(function (m) {
+        var g = nodeGeom[m.id];
+        var wishBtn = '';
+        if (m.status === 'candidate') {
+          var added = isWishlisted(m.id);
+          wishBtn = '<button type="button" class="wish-star' + (added ? ' is-added' : '') + '" data-wish="' + m.id + '" title="' + escapeHtml(added ? t('insp.removeWish') : t('insp.addWish')) + '">' + (added ? '✓' : '+') + '</button>';
+        }
+
+        var tagShort = m.id.indexOf('crate_') === 0
+          ? m.id.replace('crate_rmx_', 'regionmaskx-')
+          : m.shortTag.split('·')[0].trim();
+
+        return '<article class="node-card" id="node-' + m.id + '" data-id="' + m.id + '" data-status="' + m.status + '" style="left:' + g.x + 'px;top:' + g.y + 'px;width:' + g.w + 'px;height:' + g.h + 'px;">'
+          + '<div class="node-top">'
+          + '  <div class="node-badge-row">'
+          + '    <span class="st-chip" data-status="' + m.status + '">' + escapeHtml(statusLabel(m.status, true)) + '</span>'
+          + '    <span class="issue-tag">' + escapeHtml(tagShort) + '</span>'
+          + '  </div>'
+          +    wishBtn
+          + '</div>'
+          + '<div class="node-title" title="' + escapeHtml(modTitle(m)) + '">' + escapeHtml(modTitle(m)) + '</div>'
+          + '<div class="node-sub" title="' + escapeHtml(m.shortTag) + '">' + escapeHtml(m.shortTag) + '</div>'
+          + '</article>';
+      }).join('');
+
+      var cards = layer.querySelectorAll('.node-card');
+      for (var i = 0; i < cards.length; i++) {
+        (function (card) {
+          var id = card.getAttribute('data-id');
+          card.addEventListener('click', function (ev) {
+            var wishEl = ev.target.closest ? ev.target.closest('[data-wish]') : null;
+            if (wishEl) {
+              ev.stopPropagation();
+              toggleWishlist(id);
+              return;
+            }
+            ev.stopPropagation();
+            selectModule(id, true);
+          });
+          card.addEventListener('mouseenter', function () {
+            if (!state.selectedId) {
+              state.hoveredId = id;
+              updateFocusHighlight();
+            }
+          });
+          card.addEventListener('mouseleave', function () {
+            if (state.hoveredId === id) {
+              state.hoveredId = null;
+              updateFocusHighlight();
+            }
+          });
+        })(cards[i]);
+      }
+
+      renderMinimapSvg();
+      updateFocusHighlight();
+    }
+
+    function renderMinimapSvg() {
+      var svg = document.getElementById('minimap-svg');
+      if (!svg) return;
+      svg.setAttribute('viewBox', '0 0 ' + WORLD_W + ' ' + WORLD_H);
+      var coordsEl = document.getElementById('minimap-coords');
+      if (coordsEl) coordsEl.textContent = WORLD_W + '×' + WORLD_H;
+      var conEl = document.getElementById('conduit-svg');
+      if (conEl) conEl.setAttribute('viewBox', '0 0 ' + WORLD_W + ' ' + WORLD_H);
+
+      var parts = [];
+      ZONES.forEach(function (z) {
+        parts.push('<rect x="' + z.x + '" y="' + z.y + '" width="' + z.w + '" height="' + z.h + '" fill="var(--bg)" stroke="var(--line-strong)" stroke-width="8"/>');
+      });
+      MODULES.forEach(function (m) {
+        var g = nodeGeom[m.id];
+        var cssVar = STATUS_META[m.status].cssVar;
+        parts.push('<rect x="' + g.x + '" y="' + g.y + '" width="' + g.w + '" height="' + g.h + '" fill="var(' + cssVar + ')" opacity="0.82"/>');
+      });
+      svg.innerHTML = parts.join('');
+    }
+
+    function updateFocusHighlight() {
+      var world = document.getElementById('world');
+      var activeId = state.selectedId || state.hoveredId;
+      var filtering = hasActiveFilter();
+
+      var matchedSet = {};
+      state.matchIds.forEach(function (id) { matchedSet[id] = true; });
+
+      var upSet = {};
+      var downSet = {};
+      if (activeId) {
+        (upstreamMap[activeId] || []).forEach(function (u) { upSet[u] = true; });
+        (downstreamMap[activeId] || []).forEach(function (d) { downSet[d] = true; });
+      }
+
+      if (world) world.classList.toggle('has-focus', !!activeId);
+
+      MODULES.forEach(function (m) {
+        var el = document.getElementById('node-' + m.id);
+        if (!el) return;
+        var isSel = state.selectedId === m.id;
+        var isUp = !!upSet[m.id];
+        var isDown = !!downSet[m.id];
+        var isMatch = !filtering || !!matchedSet[m.id];
+
+        el.classList.toggle('is-selected', isSel);
+        el.classList.toggle('is-rel-up', !isSel && isUp);
+        el.classList.toggle('is-rel-down', !isSel && isDown);
+        el.classList.toggle('is-search-hit', filtering && isMatch && state.query.length > 0);
+
+        var shouldDim = false;
+        if (activeId) {
+          shouldDim = !(m.id === activeId || isUp || isDown);
+        } else if (filtering) {
+          shouldDim = !isMatch;
+        }
+        el.classList.toggle('is-dimmed', shouldDim);
+      });
+
+      EDGES.forEach(function (e) {
+        var path = document.getElementById('edge-' + e.idx);
+        if (!path) return;
+        var isUpEdge = activeId && e.to === activeId;
+        var isDownEdge = activeId && e.from === activeId;
+        path.classList.toggle('is-upstream', !!isUpEdge);
+        path.classList.toggle('is-downstream', !!isDownEdge);
+        if (isUpEdge) {
+          path.setAttribute('marker-end', 'url(#arr-up)');
+        } else if (isDownEdge) {
+          path.setAttribute('marker-end', 'url(#arr-down)');
+        } else {
+          path.removeAttribute('marker-end');
+        }
+      });
+    }
+
+    function renderMatrixView() {
+      var shell = document.getElementById('matrix-shell');
+      if (!shell) return;
+
+      var matchedSet = {};
+      state.matchIds.forEach(function (id) { matchedSet[id] = true; });
+
+      var html = '';
+      var totalShown = 0;
+
+      ZONES.forEach(function (z) {
+        var zMods = MODULES.filter(function (m) { return m.zone === z.id && matchedSet[m.id]; });
+        if (zMods.length === 0) return;
+        totalShown += zMods.length;
+
+        html += '<section class="matrix-zone">'
+          + '<div class="matrix-eyebrow">'
+          + '  <div class="matrix-eyebrow__left">'
+          + '    <span class="wing-badge">' + z.code + '</span>'
+          + '    <span>' + escapeHtml(zoneTitle(z)) + '</span>'
+          + '  </div>'
+          + '  <span class="hud-label" style="color:var(--faint);">' + zMods.length + ' MODULES</span>'
+          + '</div>'
+          + '<div class="matrix-grid">';
+
+        zMods.forEach(function (m) {
+          var badgeHtml = '<span class="st-chip" data-status="' + m.status + '">' + escapeHtml(statusLabel(m.status, false)) + '</span>';
+          var wishHtml = '';
+          if (m.status === 'candidate') {
+            var added = isWishlisted(m.id);
+            wishHtml = '<button type="button" class="wish-star' + (added ? ' is-added' : '') + '" data-wish="' + m.id + '">' + (added ? '✓' : '+') + '</button>';
+          }
+
+          html += '<article class="m-card" data-id="' + m.id + '" data-status="' + m.status + '">'
+            + '<div class="m-card__head">'
+            + '  <div class="node-badge-row">' + badgeHtml + '</div>'
+            +    wishHtml
+            + '</div>'
+            + '<h3 class="m-card__title">' + escapeHtml(modTitle(m)) + '</h3>'
+            + '<div class="m-card__en">' + escapeHtml(modAltTitle(m)) + '</div>'
+            + '<p class="m-card__desc">' + escapeHtml(state.lang === 'zh' ? m.whatZh : m.whatEn) + '</p>'
+            + '<div class="m-card__foot">'
+            + '  <span>' + escapeHtml(originLabel(m.origin)) + '</span>'
+            + '  <span>' + escapeHtml(m.shortTag.split('·')[0].trim()) + '</span>'
+            + '</div>'
+            + '</article>';
+        });
+
+        html += '</div></section>';
+      });
+
+      if (totalShown === 0) {
+        html = '<div class="matrix-empty">'
+          + '<p>' + escapeHtml(t('matrix.empty')) + '</p>'
+          + '<button type="button" id="matrix-reset-btn" class="btn-block" style="width:auto;display:inline-flex;padding:0 20px;">' + escapeHtml(t('matrix.reset')) + '</button>'
+          + '</div>';
+      }
+
+      shell.innerHTML = html;
+
+      var resetBtn = document.getElementById('matrix-reset-btn');
+      if (resetBtn) resetBtn.addEventListener('click', resetFilters);
+
+      var mCards = shell.querySelectorAll('.m-card');
+      for (var i = 0; i < mCards.length; i++) {
+        (function (card) {
+          var id = card.getAttribute('data-id');
+          card.addEventListener('click', function (ev) {
+            var wishEl = ev.target.closest ? ev.target.closest('[data-wish]') : null;
+            if (wishEl) {
+              ev.stopPropagation();
+              toggleWishlist(id);
+              return;
+            }
+            selectModule(id, true);
+          });
+        })(mCards[i]);
+      }
+    }
+
+    function applyFiltersAndRender() {
+      state.matchIds = MODULES.filter(matchesModule).map(function (m) { return m.id; });
+      state.matchCursor = 0;
+
+      var ind = document.getElementById('match-jump');
+      var clr = document.getElementById('search-clear');
+      if (clr) clr.classList.toggle('is-visible', state.query.length > 0);
+      if (ind) {
+        var active = hasActiveFilter();
+        ind.classList.toggle('is-visible', active);
+        ind.textContent = state.matchIds.length > 0
+          ? t('match.found').replace('{n}', String(state.matchIds.length))
+          : t('match.zero');
+      }
+
+      renderHudStats();
+      updateFocusHighlight();
+      if (state.view === 'matrix') renderMatrixView();
+    }
+
+    function resetFilters() {
+      state.statusFilter = 'all';
+      state.originFilter = 'all';
+      state.query = '';
+      var inp = document.getElementById('search-input');
+      if (inp) inp.value = '';
+      applyFiltersAndRender();
+    }
+
+    function applyTransform(animate) {
+      var world = document.getElementById('world');
+      if (!world) return;
+      world.classList.toggle('is-animating', !!animate);
+      world.style.transform = 'translate(' + state.tx.toFixed(1) + 'px,' + state.ty.toFixed(1) + 'px) scale(' + state.scale.toFixed(4) + ')';
+
+      var readout = document.getElementById('zoom-readout');
+      if (readout) readout.textContent = Math.round(state.scale * 100) + '%';
+
+      updateMinimapViewport();
+    }
+
+    function fitToViewport(animate) {
+      var vp = document.getElementById('viewport');
+      if (!vp) return;
+      var vw = vp.clientWidth || 1200;
+      var vh = vp.clientHeight || 700;
+      var pad = 28;
+      var s = Math.min((vw - pad * 2) / WORLD_W, (vh - pad * 2) / WORLD_H);
+      s = Math.max(0.28, Math.min(1.15, s));
+      state.scale = s;
+      state.tx = (vw - WORLD_W * s) / 2;
+      state.ty = (vh - WORLD_H * s) / 2;
+      state.activeWingId = null;
+      renderWingTabs();
+      applyTransform(animate);
+    }
+
+    function zoomAt(factor, clientX, clientY, animate) {
+      var vp = document.getElementById('viewport');
+      if (!vp) return;
+      var rect = vp.getBoundingClientRect();
+      var cx = clientX !== undefined ? (clientX - rect.left) : rect.width / 2;
+      var cy = clientY !== undefined ? (clientY - rect.top) : rect.height / 2;
+      var prev = state.scale;
+      var next = Math.max(0.25, Math.min(2.1, prev * factor));
+      var wx = (cx - state.tx) / prev;
+      var wy = (cy - state.ty) / prev;
+      state.scale = next;
+      state.tx = cx - wx * next;
+      state.ty = cy - wy * next;
+      applyTransform(animate);
+    }
+
+    function focusRect(x, y, w, h, maxScale) {
+      var vp = document.getElementById('viewport');
+      if (!vp) return;
+      var vw = vp.clientWidth || 1200;
+      var vh = vp.clientHeight || 700;
+      var insp = document.getElementById('inspector-drawer');
+      var rightOffset = (insp && insp.classList.contains('is-open') && window.innerWidth > 960) ? 490 : 0;
+      var availW = Math.max(320, vw - rightOffset);
+      var pad = 42;
+      var s = Math.min((availW - pad * 2) / w, (vh - pad * 2) / h, maxScale || 1.15);
+      s = Math.max(0.45, s);
+      state.scale = s;
+      state.tx = (availW - w * s) / 2 - x * s;
+      state.ty = (vh - h * s) / 2 - y * s;
+      applyTransform(true);
+    }
+
+    function focusWing(zid) {
+      var z = zoneMap[zid];
+      if (!z) return;
+      focusRect(z.x, z.y, z.w, z.h, 1.12);
+    }
+
+    function focusNode(id) {
+      var g = nodeGeom[id];
+      if (!g) return;
+      focusRect(g.x - 140, g.y - 100, g.w + 280, g.h + 200, 1.12);
+    }
+
+    function updateMinimapViewport() {
+      var vp = document.getElementById('viewport');
+      var body = document.getElementById('minimap-body');
+      var box = document.getElementById('minimap-vp');
+      if (!vp || !body || !box) return;
+      var vw = vp.clientWidth || 1200;
+      var vh = vp.clientHeight || 700;
+      var mw = body.clientWidth || 220;
+      var mh = body.clientHeight || 106;
+
+      var visX = -state.tx / state.scale;
+      var visY = -state.ty / state.scale;
+      var visW = vw / state.scale;
+      var visH = vh / state.scale;
+
+      var rx = Math.max(0, Math.min(mw, (visX / WORLD_W) * mw));
+      var ry = Math.max(0, Math.min(mh, (visY / WORLD_H) * mh));
+      var rw = Math.max(10, Math.min(mw - rx, (visW / WORLD_W) * mw));
+      var rh = Math.max(8, Math.min(mh - ry, (visH / WORLD_H) * mh));
+
+      box.style.left = rx.toFixed(1) + 'px';
+      box.style.top = ry.toFixed(1) + 'px';
+      box.style.width = rw.toFixed(1) + 'px';
+      box.style.height = rh.toFixed(1) + 'px';
+    }
+
+    function bindCanvasEvents() {
+      var vp = document.getElementById('viewport');
+      if (!vp) return;
+
+      var dragging = false;
+      var moved = false;
+      var sx = 0, sy = 0, stx = 0, sty = 0;
+
+      vp.addEventListener('pointerdown', function (e) {
+        if (e.button !== 0) return;
+        if (e.target.closest && (e.target.closest('.node-card') || e.target.closest('.minimap'))) return;
+        dragging = true;
+        moved = false;
+        sx = e.clientX;
+        sy = e.clientY;
+        stx = state.tx;
+        sty = state.ty;
+        vp.classList.add('is-panning');
+        try { vp.setPointerCapture(e.pointerId); } catch (err) {}
+      });
+
+      vp.addEventListener('pointermove', function (e) {
+        if (!dragging) return;
+        var dx = e.clientX - sx;
+        var dy = e.clientY - sy;
+        if (Math.abs(dx) > 3 || Math.abs(dy) > 3) moved = true;
+        state.tx = stx + dx;
+        state.ty = sty + dy;
+        applyTransform(false);
+      });
+
+      function endDrag(e) {
+        if (!dragging) return;
+        dragging = false;
+        vp.classList.remove('is-panning');
+        if (e && e.pointerId !== undefined) {
+          try { vp.releasePointerCapture(e.pointerId); } catch (err) {}
+        }
+        if (!moved) closeDrawers();
+      }
+
+      vp.addEventListener('pointerup', endDrag);
+      vp.addEventListener('pointercancel', endDrag);
+
+      vp.addEventListener('wheel', function (e) {
+        e.preventDefault();
+        var factor = e.deltaY < 0 ? 1.13 : 1 / 1.13;
+        zoomAt(factor, e.clientX, e.clientY, false);
+      }, { passive: false });
+
+      vp.addEventListener('dblclick', function (e) {
+        if (e.target.closest && e.target.closest('.node-card')) return;
+        fitToViewport(true);
+      });
+
+      var mm = document.getElementById('minimap-body');
+      var mmDrag = false;
+      function jumpMinimap(e) {
+        var rect = mm.getBoundingClientRect();
+        var relX = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+        var relY = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+        var vw = vp.clientWidth || 1200;
+        var vh = vp.clientHeight || 700;
+        state.tx = vw / 2 - (relX * WORLD_W) * state.scale;
+        state.ty = vh / 2 - (relY * WORLD_H) * state.scale;
+        applyTransform(false);
+      }
+      if (mm) {
+        mm.addEventListener('pointerdown', function (e) {
+          e.stopPropagation();
+          mmDrag = true;
+          jumpMinimap(e);
+        });
+        window.addEventListener('pointermove', function (e) {
+          if (mmDrag) jumpMinimap(e);
+        });
+        window.addEventListener('pointerup', function () { mmDrag = false; });
+      }
+    }
+
+    function selectModule(id, openDrawer) {
+      var m = modMap[id];
+      if (!m) return;
+      state.selectedId = id;
+      state.hoveredId = null;
+      updateFocusHighlight();
+      if (openDrawer) {
+        openInspector(m);
+        if (state.view === 'map' && window.innerWidth > 960) {
+          var vp = document.getElementById('viewport');
+          var g = nodeGeom[id];
+          if (vp && g) {
+            var vw = vp.clientWidth || 1200;
+            var safeRight = vw - 510;
+            var nodeRight = state.tx + (g.x + g.w) * state.scale;
+            if (nodeRight > safeRight) {
+              state.tx -= (nodeRight - safeRight);
+              applyTransform(true);
+            }
+          }
+        }
+      }
+    }
+
+    function openInspector(m) {
+      var drawer = document.getElementById('inspector-drawer');
+      var wishDrawer = document.getElementById('wishlist-drawer');
+      var backdrop = document.getElementById('drawer-backdrop');
+      if (wishDrawer) wishDrawer.classList.remove('is-open');
+
+      var z = zoneMap[m.zone];
+      document.getElementById('insp-eyebrow').textContent = z.code + ' / ' + zoneTitle(z);
+      document.getElementById('insp-title').textContent = modTitle(m);
+      document.getElementById('insp-subtitle').textContent = modAltTitle(m);
+
+      var badges = '<span class="st-chip" data-status="' + m.status + '">' + escapeHtml(statusLabel(m.status, false)) + '</span>'
+        + '<span class="origin-chip">' + escapeHtml(originLabel(m.origin)) + '</span>';
+
+      var ups = upstreamMap[m.id] || [];
+      var downs = downstreamMap[m.id] || [];
+      var relHtml = '';
+      if (ups.length === 0 && downs.length === 0) {
+        relHtml = '<p class="insp-text" style="color:var(--faint);">' + escapeHtml(t('insp.noLinks')) + '</p>';
+      } else {
+        relHtml = '<div class="rel-group">';
+        if (ups.length) {
+          relHtml += '<div><div class="hud-label" style="color:var(--accent-ink);margin-bottom:5px;">← ' + escapeHtml(t('insp.upstreamDir')) + ' (' + ups.length + ')</div><div class="rel-chips">'
+            + ups.map(function (uid) {
+              var um = modMap[uid];
+              return '<button type="button" class="rel-chip" data-jump="' + uid + '">' + escapeHtml(modTitle(um)) + '</button>';
+            }).join('') + '</div></div>';
+        }
+        if (downs.length) {
+          relHtml += '<div><div class="hud-label" style="color:var(--teal);margin-bottom:5px;">→ ' + escapeHtml(t('insp.downstreamDir')) + ' (' + downs.length + ')</div><div class="rel-chips">'
+            + downs.map(function (did) {
+              var dm = modMap[did];
+              return '<button type="button" class="rel-chip rel-chip--down" data-jump="' + did + '">' + escapeHtml(modTitle(dm)) + '</button>';
+            }).join('') + '</div></div>';
+        }
+        relHtml += '</div>';
+      }
+
+      var body = document.getElementById('insp-body');
+      body.innerHTML = ''
+        + '<div class="badge-strip">' + badges + '</div>'
+        + '<div class="insp-sec">'
+        + '  <h3 class="insp-sec__title">' + escapeHtml(t('insp.what')) + '</h3>'
+        + '  <p class="insp-text">' + escapeHtml(state.lang === 'zh' ? m.whatZh : m.whatEn) + '</p>'
+        + '</div>'
+        + '<div class="insp-sec">'
+        + '  <h3 class="insp-sec__title">' + escapeHtml(t('insp.math')) + '</h3>'
+        + '  <p class="insp-text">' + escapeHtml(state.lang === 'zh' ? m.mathZh : m.mathEn) + '</p>'
+        + '</div>'
+        + '<div class="insp-sec">'
+        + '  <h3 class="insp-sec__title">' + escapeHtml(t('insp.placement')) + '</h3>'
+        + '  <div class="kv-list">'
+        + '    <div class="kv-row"><span class="kv-key">' + escapeHtml(t('insp.upstreamSrc')) + '</span><span class="kv-val">' + escapeHtml(m.upstream) + '</span></div>'
+        + '    <div class="kv-row"><span class="kv-key">' + escapeHtml(t('insp.rustCrate')) + '</span><span class="kv-val">' + escapeHtml(m.rust) + '</span></div>'
+        + '    <div class="kv-row"><span class="kv-key">' + escapeHtml(t('insp.pythonApi')) + '</span><span class="kv-val">' + escapeHtml(m.api) + '</span></div>'
+        + '  </div>'
+        + '</div>'
+        + '<div class="insp-sec">'
+        + '  <h3 class="insp-sec__title">' + escapeHtml(t('insp.code')) + '</h3>'
+        + '  <div class="code-box">'
+        + '    <div class="code-box__bar"><span>PYTHON</span><button type="button" class="code-copy" id="insp-copy-code">' + escapeHtml(t('insp.copy')) + '</button></div>'
+        + '    <pre><code>' + highlightPython(m.code) + '</code></pre>'
+        + '  </div>'
+        + '</div>'
+        + '<div class="insp-sec">'
+        + '  <h3 class="insp-sec__title">' + escapeHtml(t('insp.links')) + '</h3>'
+        +    relHtml
+        + '</div>';
+
+      var copyBtn = document.getElementById('insp-copy-code');
+      if (copyBtn) {
+        copyBtn.addEventListener('click', function () {
+          copyText(m.code, function () {
+            copyBtn.textContent = t('insp.copied');
+            showToast(t('toast.copiedCode'));
+            window.setTimeout(function () { copyBtn.textContent = t('insp.copy'); }, 1400);
+          });
+        });
+      }
+
+      var jumps = body.querySelectorAll('[data-jump]');
+      for (var i = 0; i < jumps.length; i++) {
+        jumps[i].addEventListener('click', function () {
+          var targetId = this.getAttribute('data-jump');
+          if (state.view === 'map') focusNode(targetId);
+          selectModule(targetId, true);
+        });
+      }
+
+      var foot = document.getElementById('insp-foot');
+      var footHtml = '';
+      if (m.status === 'candidate') {
+        var added = isWishlisted(m.id);
+        footHtml += '<button type="button" id="insp-wish-toggle" class="btn-block ' + (added ? 'btn-block--added' : 'btn-block--candidate') + '">' + escapeHtml(added ? t('insp.removeWish') : t('insp.addWish')) + '</button>';
+      } else {
+        footHtml += '<a class="btn-block btn-block--primary" href="' + REPO_URL + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(t('insp.viewRepo')) + '</a>';
+      }
+
+      if (state.view === 'matrix') {
+        footHtml += '<button type="button" id="insp-locate-map" class="btn-block" style="flex:0 0 auto;">' + escapeHtml(t('insp.locateMap')) + '</button>';
+      }
+
+      foot.innerHTML = footHtml;
+
+      var wt = document.getElementById('insp-wish-toggle');
+      if (wt) wt.addEventListener('click', function () { toggleWishlist(m.id); });
+
+      var loc = document.getElementById('insp-locate-map');
+      if (loc) {
+        loc.addEventListener('click', function () {
+          switchView('map');
+          window.setTimeout(function () { focusNode(m.id); }, 40);
+        });
+      }
+
+      if (drawer) drawer.classList.add('is-open');
+      if (backdrop) backdrop.classList.add('is-open');
+    }
+
+    function closeDrawers() {
+      var insp = document.getElementById('inspector-drawer');
+      var wish = document.getElementById('wishlist-drawer');
+      var bd = document.getElementById('drawer-backdrop');
+      if (insp) insp.classList.remove('is-open');
+      if (wish) wish.classList.remove('is-open');
+      if (bd) bd.classList.remove('is-open');
+      state.selectedId = null;
+      updateFocusHighlight();
+    }
+
+    function toggleWishlist(id) {
+      var idx = state.wishlist.indexOf(id);
+      if (idx === -1) {
+        state.wishlist.push(id);
+        showToast(t('toast.added'));
+      } else {
+        state.wishlist.splice(idx, 1);
+        showToast(t('toast.removed'));
+      }
+      saveWishlist();
+      renderHudStats();
+      renderCanvasNodes();
+      if (state.view === 'matrix') renderMatrixView();
+      if (state.selectedId === id) {
+        var insp = document.getElementById('inspector-drawer');
+        if (insp && insp.classList.contains('is-open')) openInspector(modMap[id]);
+      }
+      var wd = document.getElementById('wishlist-drawer');
+      if (wd && wd.classList.contains('is-open')) renderWishlistDrawer();
+    }
+
+    function buildAiIssuePrompt() {
+      if (state.wishlist.length === 0) return '';
+      if (state.lang === 'zh') {
+        var lines = [
+          '请帮我把以下从 regionmaskx 交互式架构图谱中挑选的扩展模块提交为 skyborn-org/regionmaskx 的 GitHub Issue：',
+          ''
+        ];
+        state.wishlist.forEach(function (id, i) {
+          var m = modMap[id];
+          var z = zoneMap[m.zone];
+          lines.push((i + 1) + '. [' + z.code + ' · ' + z.titleZh.split('(')[0].trim() + '] ' + m.titleZh + ' (' + m.titleEn + ')');
+          lines.push('   - 需求与价值：' + m.whatZh);
+          lines.push('   - 拟定落位 / API：' + m.rust + ' | ' + m.api);
+        });
+        return lines.join('\n');
+      }
+      var enLines = [
+        'Please file the following selected modules from the regionmaskx Architecture Atlas as GitHub Issues on skyborn-org/regionmaskx:',
+        ''
+      ];
+      state.wishlist.forEach(function (id, i) {
+        var m = modMap[id];
+        var z = zoneMap[m.zone];
+        enLines.push((i + 1) + '. [' + z.code + ' · ' + z.titleEn + '] ' + m.titleEn);
+        enLines.push('   - Motivation: ' + m.whatEn);
+        enLines.push('   - Target / Proposed API: ' + m.rust + ' | ' + m.api);
+      });
+      return enLines.join('\n');
+    }
+
+    function renderWishlistDrawer() {
+      var sub = document.getElementById('wish-sub');
+      var body = document.getElementById('wish-body');
+      var foot = document.getElementById('wish-foot');
+      if (!body || !foot) return;
+
+      var n = state.wishlist.length;
+      if (sub) sub.textContent = n === 0 ? t('wish.subZero') : t('wish.subCount').replace('{n}', String(n));
+
+      if (n === 0) {
+        body.innerHTML = '<p class="insp-text" style="color:var(--muted);">' + escapeHtml(t('wish.empty')) + '</p>';
+        foot.innerHTML = '';
+        return;
+      }
+
+      var itemsHtml = state.wishlist.map(function (id) {
+        var m = modMap[id];
+        var z = zoneMap[m.zone];
+        return '<div class="wish-item">'
+          + '<div class="wish-item__main" data-open="' + id + '">'
+          + '  <div class="wish-item__title">' + escapeHtml(modTitle(m)) + '</div>'
+          + '  <div class="wish-item__meta">' + z.code + ' · ' + escapeHtml(m.shortTag) + '</div>'
+          + '</div>'
+          + '<button type="button" class="wish-rm" data-rm="' + id + '">×</button>'
+          + '</div>';
+      }).join('');
+
+      var promptTxt = buildAiIssuePrompt();
+      body.innerHTML = itemsHtml
+        + '<div class="insp-sec">'
+        + '  <h3 class="insp-sec__title">' + escapeHtml(t('wish.preview')) + '</h3>'
+        + '  <div class="wish-preview">' + escapeHtml(promptTxt) + '</div>'
+        + '</div>';
+
+      foot.innerHTML = ''
+        + '<button type="button" id="wish-copy-btn" class="btn-block btn-block--candidate">' + escapeHtml(t('wish.copyPrompt')) + '</button>'
+        + '<button type="button" id="wish-clear-btn" class="btn-block" style="flex:0 0 auto;">' + escapeHtml(t('wish.clear')) + '</button>';
+
+      var rms = body.querySelectorAll('[data-rm]');
+      for (var i = 0; i < rms.length; i++) {
+        rms[i].addEventListener('click', function () { toggleWishlist(this.getAttribute('data-rm')); });
+      }
+
+      var opens = body.querySelectorAll('[data-open]');
+      for (var j = 0; j < opens.length; j++) {
+        opens[j].addEventListener('click', function () {
+          var id = this.getAttribute('data-open');
+          if (state.view === 'map') focusNode(id);
+          selectModule(id, true);
+        });
+      }
+
+      document.getElementById('wish-copy-btn').addEventListener('click', function () {
+        copyText(buildAiIssuePrompt(), function () { showToast(t('toast.copiedPrompt')); });
+      });
+
+      document.getElementById('wish-clear-btn').addEventListener('click', function () {
+        state.wishlist = [];
+        saveWishlist();
+        renderHudStats();
+        renderCanvasNodes();
+        if (state.view === 'matrix') renderMatrixView();
+        renderWishlistDrawer();
+        showToast(t('toast.cleared'));
+      });
+    }
+
+    function openWishlistDrawer() {
+      var insp = document.getElementById('inspector-drawer');
+      var wish = document.getElementById('wishlist-drawer');
+      var bd = document.getElementById('drawer-backdrop');
+      if (insp) insp.classList.remove('is-open');
+      renderWishlistDrawer();
+      if (wish) wish.classList.add('is-open');
+      if (bd) bd.classList.add('is-open');
+    }
+
+    function switchView(view) {
+      state.view = view === 'matrix' ? 'matrix' : 'map';
+      document.body.classList.toggle('mode-map', state.view === 'map');
+      document.body.classList.toggle('mode-matrix', state.view === 'matrix');
+      document.getElementById('btn-view-map').classList.toggle('is-active', state.view === 'map');
+      document.getElementById('btn-view-matrix').classList.toggle('is-active', state.view === 'matrix');
+      if (state.view === 'matrix') {
+        renderMatrixView();
+      } else {
+        window.requestAnimationFrame(function () { updateMinimapViewport(); });
+      }
+    }
+
+    function applyTheme(theme) {
+      state.theme = theme === 'dark' ? 'dark' : 'light';
+      document.documentElement.setAttribute('data-theme', state.theme);
+      try { localStorage.setItem('regionmaskx-atlas-theme', state.theme); } catch (e) {}
+      var icon = document.getElementById('theme-icon');
+      if (icon) icon.textContent = state.theme === 'dark' ? '☀' : '◐';
+    }
+
+    function applyLanguage(lang) {
+      state.lang = lang === 'zh' ? 'zh' : 'en';
+      document.documentElement.lang = state.lang === 'zh' ? 'zh-CN' : 'en';
+      try { localStorage.setItem('regionmaskx-atlas-lang', state.lang); } catch (e) {}
+
+      var nodes = document.querySelectorAll('[data-i18n]');
+      for (var i = 0; i < nodes.length; i++) {
+        var key = nodes[i].getAttribute('data-i18n');
+        var val = t(key);
+        if (val !== undefined) nodes[i].textContent = val;
+      }
+
+      var searchInp = document.getElementById('search-input');
+      if (searchInp) searchInp.placeholder = t('search.placeholder');
+
+      document.getElementById('lang-zh').classList.toggle('is-active', state.lang === 'zh');
+      document.getElementById('lang-en').classList.toggle('is-active', state.lang === 'en');
+
+      renderWingsAndPlates();
+      renderWingTabs();
+      renderCanvasNodes();
+      applyFiltersAndRender();
+      if (state.selectedId) {
+        var insp = document.getElementById('inspector-drawer');
+        if (insp && insp.classList.contains('is-open')) openInspector(modMap[state.selectedId]);
+      }
+      var wd = document.getElementById('wishlist-drawer');
+      if (wd && wd.classList.contains('is-open')) renderWishlistDrawer();
+    }
+
+    function init() {
+      applyTheme(state.theme);
+      renderConduits();
+      applyLanguage(state.lang);
+      bindCanvasEvents();
+      fitToViewport(false);
+
+      document.getElementById('btn-view-map').addEventListener('click', function () { switchView('map'); });
+      document.getElementById('btn-view-matrix').addEventListener('click', function () { switchView('matrix'); });
+      document.getElementById('brand-reset').addEventListener('click', function () {
+        resetFilters();
+        closeDrawers();
+        switchView('map');
+        fitToViewport(true);
+      });
+
+      document.getElementById('lang-zh').addEventListener('click', function () { applyLanguage('zh'); });
+      document.getElementById('lang-en').addEventListener('click', function () { applyLanguage('en'); });
+      document.getElementById('theme-toggle').addEventListener('click', function () {
+        applyTheme(state.theme === 'dark' ? 'light' : 'dark');
+      });
+
+      document.getElementById('btn-wishlist').addEventListener('click', openWishlistDrawer);
+      document.getElementById('insp-close').addEventListener('click', closeDrawers);
+      document.getElementById('wish-close').addEventListener('click', closeDrawers);
+      document.getElementById('drawer-backdrop').addEventListener('click', closeDrawers);
+
+      document.getElementById('zoom-in').addEventListener('click', function () { zoomAt(1.22, undefined, undefined, true); });
+      document.getElementById('zoom-out').addEventListener('click', function () { zoomAt(1 / 1.22, undefined, undefined, true); });
+      document.getElementById('zoom-100').addEventListener('click', function () {
+        var factor = 1.0 / state.scale;
+        zoomAt(factor, undefined, undefined, true);
+      });
+      document.getElementById('zoom-fit').addEventListener('click', function () { fitToViewport(true); });
+
+      var originSel = document.getElementById('origin-filter');
+      originSel.addEventListener('change', function () {
+        state.originFilter = this.value;
+        applyFiltersAndRender();
+      });
+
+      var searchInp = document.getElementById('search-input');
+      searchInp.addEventListener('input', function () {
+        state.query = this.value.trim();
+        applyFiltersAndRender();
+      });
+      searchInp.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter' && state.matchIds.length > 0) jumpToNextMatch();
+      });
+
+      document.getElementById('search-clear').addEventListener('click', function () {
+        state.query = '';
+        searchInp.value = '';
+        applyFiltersAndRender();
+        searchInp.focus();
+      });
+
+      function jumpToNextMatch() {
+        if (state.matchIds.length === 0) return;
+        var id = state.matchIds[state.matchCursor % state.matchIds.length];
+        state.matchCursor = (state.matchCursor + 1) % state.matchIds.length;
+        if (state.view === 'map') focusNode(id);
+        selectModule(id, true);
+      }
+
+      document.getElementById('match-jump').addEventListener('click', jumpToNextMatch);
+
+      window.addEventListener('resize', function () {
+        if (state.view === 'map') updateMinimapViewport();
+      });
+
+      window.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape') {
+          closeDrawers();
+          return;
+        }
+        if (document.activeElement && (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'SELECT')) {
+          return;
+        }
+        if (e.key === '/' || (e.key === 'k' && (e.metaKey || e.ctrlKey))) {
+          e.preventDefault();
+          searchInp.focus();
+          searchInp.select();
+        } else if (state.view === 'map' && (e.key === '+' || e.key === '=')) {
+          zoomAt(1.2, undefined, undefined, true);
+        } else if (state.view === 'map' && e.key === '-') {
+          zoomAt(1 / 1.2, undefined, undefined, true);
+        } else if (state.view === 'map' && e.key === '0') {
+          fitToViewport(true);
+        }
+      });
+    }
+
+    init();
+  })();
+  </script>
+</body>
+</html>

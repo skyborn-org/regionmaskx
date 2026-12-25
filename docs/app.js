@@ -209,14 +209,15 @@
       'nav.benchmarks': 'BENCHMARKS',
       'nav.code': 'CODE',
       'nav.ref': 'API & INSTALL',
+      'nav.atlas': 'ATLAS ↗',
       'eye.hero': '01 / REGIONMASKX',
       'eye.heroMeta': 'PURE RUST · ZERO GDAL/GEOS · V0.1.0',
       'hero.title': 'Spatial masks, <span class="accent">analytical &amp; fused</span> in pure Rust.',
       'hero.sub': 'Drop-in regionmask replacement for NumPy, xarray, Dask, and HEALPix grids—delivering exact spherical fractional overlap, 16 offline RMXR v2 datasets, and up to 2,070× faster fused zonal stats with zero GDAL or GEOS installs.',
       'hero.ctaInstall': 'PIP INSTALL REGIONMASKX',
-      'hero.ctaVideo': '▶ WATCH 1080P60 REEL',
+      'hero.ctaAtlas': 'ATLAS ↗',
       'hero.ctaGithub': 'VIEW ON GITHUB ↗',
-      'hero.meta': 'APACHE-2.0 · &lt; 3 MIB WHEEL · MACOS · LINUX · WINDOWS',
+      'hero.meta': 'APACHE-2.0 · &lt; 4 MIB WHEEL · MACOS · LINUX · WINDOWS',
       'hero.reelLabel': 'LAUNCH REEL · 1080P60',
       'hero.reelMeta': '22.50 S · SOUND ON VIA CONTROLS',
       'hero.reelCap': 'Natural Earth 110m vector regions, curvilinear tripolar grids, Sutherland–Hodgman 8×8 fractional clipping, Gorski nested HEALPix quadtree (12.58M cells in 507 ms), 16 offline RMXR v2 datasets, and up to 2,070× faster AR6 zonal statistics.',
@@ -283,9 +284,9 @@
       'get.resDesc': 'Browse source crates, architecture guides, upstream notices, and prebuilt release wheels on GitHub and PyPI.',
       'get.repoBtn': 'GITHUB REPO ↗',
       'foot.copy': 'REGIONMASKX · APACHE-2.0 · SKYBORN-ORG',
+      'foot.atlas': 'ATLAS ↗',
       'foot.docs': 'DOCS',
-      'foot.issues': 'ISSUES',
-      'modal.title': 'REGIONMASKX · 1080P60 LAUNCH FILM'
+      'foot.issues': 'ISSUES'
     },
     zh: {
       'nav.hero': 'REGIONMASKX',
@@ -294,14 +295,15 @@
       'nav.benchmarks': '性能基准',
       'nav.code': '代码示例',
       'nav.ref': '接口与安装',
+      'nav.atlas': '架构图谱 ↗',
       'eye.hero': '01 / REGIONMASKX',
       'eye.heroMeta': '纯 RUST 内核 · 零 GDAL/GEOS · V0.1.0',
       'hero.title': '气候空间掩膜，<span class="accent">纯 Rust 解析裁剪</span>。',
       'hero.sub': '面向 NumPy、xarray、Dask 与 HEALPix 的 regionmask 无缝替代品——零 GDAL/GEOS 依赖，内置 16 套 RMXR v2 离线数据集，精确球面面积分数裁剪，融合区域统计提速高达 2,070 倍。',
       'hero.ctaInstall': 'PIP INSTALL REGIONMASKX',
-      'hero.ctaVideo': '▶ 观看 1080P60 宣传片',
+      'hero.ctaAtlas': '架构图谱 ↗',
       'hero.ctaGithub': '访问 GITHUB ↗',
-      'hero.meta': 'APACHE-2.0 · &lt; 3 MIB 轮子 · MACOS · LINUX · WINDOWS',
+      'hero.meta': 'APACHE-2.0 · &lt; 4 MIB 轮子 · MACOS · LINUX · WINDOWS',
       'hero.reelLabel': '发布宣传片 · 1080P60',
       'hero.reelMeta': '22.50 秒 · 播放器内开启原声',
       'hero.reelCap': 'Natural Earth 110m 矢量分区、曲线三极网格、Sutherland–Hodgman 8×8 解析分数裁剪、Gorski 嵌套 HEALPix 四叉树（1258 万格点仅 507 ms）、16 套 RMXR v2 离线分区及 AR6 融合统计 2,070× 加速。',
@@ -368,14 +370,23 @@
       'get.resDesc': '前往 PyPI 与 GitHub 查阅源码架构、许可证声明与预编译发行版。',
       'get.repoBtn': 'GITHUB 仓库 ↗',
       'foot.copy': 'REGIONMASKX · APACHE-2.0 · SKYBORN-ORG',
+      'foot.atlas': '架构图谱 ↗',
       'foot.docs': '在线文档',
-      'foot.issues': '问题反馈',
-      'modal.title': 'REGIONMASKX · 1080P60 发布宣传片'
+      'foot.issues': '问题反馈'
     }
   };
 
+  function getSavedLang() {
+    try {
+      var saved = localStorage.getItem('regionmaskx-lang');
+      return saved === 'zh' ? 'zh' : 'en';
+    } catch (e) {
+      return 'en';
+    }
+  }
+
   var state = {
-    lang: 'en',
+    lang: getSavedLang(),
     theme: document.documentElement.getAttribute('data-theme') || 'light',
     tab: 'migrate',
     cat: 'all',
@@ -526,6 +537,9 @@
   function applyLanguage(lang) {
     state.lang = lang === 'zh' ? 'zh' : 'en';
     document.documentElement.lang = state.lang === 'zh' ? 'zh-CN' : 'en';
+    try {
+      localStorage.setItem('regionmaskx-lang', state.lang);
+    } catch (e) {}
 
     var nodes = document.querySelectorAll('[data-i18n]');
     var dict = I18N[state.lang];
@@ -598,41 +612,8 @@
     }
   }
 
-  function openVideoModal() {
-    var modal = document.getElementById('promo-modal');
-    var video = document.getElementById('promo-modal-video');
-    var stageVideo = document.getElementById('stage-promo-video');
-    if (!modal) {
-      return;
-    }
-    if (stageVideo && stageVideo.pause) {
-      stageVideo.pause();
-    }
-    modal.hidden = false;
-    if (video && video.play) {
-      try {
-        video.currentTime = 0;
-        var p = video.play();
-        if (p && p.catch) {
-          p.catch(function () {});
-        }
-      } catch (e) {}
-    }
-  }
-
-  function closeVideoModal() {
-    var modal = document.getElementById('promo-modal');
-    var video = document.getElementById('promo-modal-video');
-    if (video && video.pause) {
-      video.pause();
-    }
-    if (modal) {
-      modal.hidden = true;
-    }
-  }
-
   /* ========================================================================
-     Interactive Right-Hand Vertical Scroll Ruler
+     Interactive Right-Hand Vertical Scroll Ruler & Scroll Reveal
      ======================================================================== */
 
   var rulerState = {
@@ -642,6 +623,10 @@
     pad: 14,
     topbarH: 48,
     zoomRaf: 0,
+    dragLerpRaf: 0,
+    dragTargetScrollY: 0,
+    dragCurrentScrollY: 0,
+    dragPointerY: null,
     scrollIdleTimer: 0,
     isScrubbing: false,
     activePointerId: null,
@@ -650,6 +635,22 @@
     sectionProgs: [],
     anchorBtns: []
   };
+
+  function collectSections() {
+    var nodes = document.querySelectorAll('.section-band[id]');
+    if (!nodes.length) {
+      return;
+    }
+    var list = [];
+    for (var i = 0; i < nodes.length; i++) {
+      var n = nodes[i];
+      var id = n.id;
+      var en = n.getAttribute('data-anchor-label') || id.toUpperCase();
+      var zh = n.getAttribute('data-anchor-label-zh') || en;
+      list.push({ id: id, en: en, zh: zh });
+    }
+    SECTIONS = list;
+  }
 
   function buildOdometer() {
     var odo = document.getElementById('ruler-odometer');
@@ -867,57 +868,91 @@
     return Math.max(2, (H - 2 * rulerState.pad) / 100);
   }
 
-  function stepRulerZoom() {
-    rulerState.zoomRaf = 0;
-    rulerState.targetPxPerPct = rulerState.isScrubbing
-      ? getOverviewPxPerPct()
-      : rulerState.normalPxPerPct;
+  function stepZoom() {
     var diff = rulerState.targetPxPerPct - rulerState.currentPxPerPct;
     if (Math.abs(diff) < 0.08) {
       rulerState.currentPxPerPct = rulerState.targetPxPerPct;
-    } else {
-      rulerState.currentPxPerPct += diff * 0.42;
-      rulerState.zoomRaf = window.requestAnimationFrame(stepRulerZoom);
+      rulerState.zoomRaf = 0;
+      updateRuler();
+      return;
     }
+    rulerState.currentPxPerPct += diff * 0.28;
     updateRuler();
+    rulerState.zoomRaf = window.requestAnimationFrame(stepZoom);
   }
 
-  function enterScrubMode(pointerId, captureTarget) {
-    if (!rulerState.isScrubbing) {
-      rulerState.isScrubbing = true;
-      isDraggingRuler = true;
-      document.documentElement.setAttribute('data-ruler-scrub', 'on');
-      updateSectionMarks();
-    }
-    if (pointerId !== undefined && captureTarget && captureTarget.setPointerCapture) {
-      rulerState.activePointerId = pointerId;
-      try {
-        captureTarget.setPointerCapture(pointerId);
-      } catch (err) {}
-    }
+  function animateZoomTo(target) {
+    rulerState.targetPxPerPct = target;
     if (!rulerState.zoomRaf) {
-      rulerState.zoomRaf = window.requestAnimationFrame(stepRulerZoom);
+      rulerState.zoomRaf = window.requestAnimationFrame(stepZoom);
     }
   }
 
-  function exitScrubMode(captureTarget) {
+  function enterScrubMode(pointerId, captureEl) {
+    if (rulerState.isScrubbing) {
+      return;
+    }
+    rulerState.isScrubbing = true;
+    isDraggingRuler = true;
+    rulerState.dragTargetScrollY = window.scrollY;
+    rulerState.dragCurrentScrollY = window.scrollY;
+    rulerState.dragPointerY = null;
+    rulerState.activePointerId = pointerId;
+    if (captureEl && captureEl.setPointerCapture && pointerId != null) {
+      try { captureEl.setPointerCapture(pointerId); } catch (e) {}
+    }
+    document.documentElement.setAttribute('data-ruler-scrub', 'on');
+    document.documentElement.classList.add('is-ruler-scrubbing');
+    var rulerEl = document.getElementById('scroll-ruler');
+    if (rulerEl) {
+      rulerEl.classList.add('is-dragging');
+    }
+    updateSectionMarks();
+    animateZoomTo(getOverviewPxPerPct());
+  }
+
+  function exitScrubMode(captureEl) {
     if (!rulerState.isScrubbing && !isDraggingRuler) {
       return;
     }
     rulerState.isScrubbing = false;
     isDraggingRuler = false;
-    document.documentElement.removeAttribute('data-ruler-scrub');
-    window.clearTimeout(rulerState.scrollIdleTimer);
-    document.documentElement.removeAttribute('data-ruler-scrolling');
-    if (rulerState.activePointerId !== null && captureTarget && captureTarget.releasePointerCapture) {
-      try {
-        captureTarget.releasePointerCapture(rulerState.activePointerId);
-      } catch (err) {}
+    rulerState.dragPointerY = null;
+    if (rulerState.dragLerpRaf) {
+      window.cancelAnimationFrame(rulerState.dragLerpRaf);
+      rulerState.dragLerpRaf = 0;
+    }
+    if (captureEl && captureEl.releasePointerCapture && rulerState.activePointerId != null) {
+      try { captureEl.releasePointerCapture(rulerState.activePointerId); } catch (e) {}
     }
     rulerState.activePointerId = null;
-    if (!rulerState.zoomRaf) {
-      rulerState.zoomRaf = window.requestAnimationFrame(stepRulerZoom);
+    document.documentElement.removeAttribute('data-ruler-scrub');
+    document.documentElement.classList.remove('is-ruler-scrubbing');
+    var rulerEl = document.getElementById('scroll-ruler');
+    if (rulerEl) {
+      rulerEl.classList.remove('is-dragging');
     }
+    animateZoomTo(rulerState.normalPxPerPct);
+  }
+
+  function stepDragLerp() {
+    rulerState.dragLerpRaf = 0;
+    if (!rulerState.isScrubbing) {
+      return;
+    }
+    var target = rulerState.dragTargetScrollY;
+    var diff = target - rulerState.dragCurrentScrollY;
+    if (Math.abs(diff) < 0.75) {
+      rulerState.dragCurrentScrollY = target;
+    } else {
+      rulerState.dragCurrentScrollY += diff * 0.24;
+      rulerState.dragLerpRaf = window.requestAnimationFrame(stepDragLerp);
+    }
+    window.scrollTo({
+      top: rulerState.dragCurrentScrollY,
+      behavior: 'auto'
+    });
+    updateRuler();
   }
 
   function updateRuler() {
@@ -937,37 +972,41 @@
       return;
     }
 
-    var H = track.clientHeight || 600;
+    var trackH = track.clientHeight || 600;
     var pad = rulerState.pad;
-    var usable = Math.max(1, H - 2 * pad);
-    var maxScroll = getMaxScroll();
-    var progress = Math.max(0, Math.min(1, window.scrollY / maxScroll));
-    var pxPerPct = rulerState.currentPxPerPct;
-    var needleY = pad + progress * usable;
-    var tapeY = needleY - progress * 100 * pxPerPct;
+    var usable = Math.max(1, trackH - 2 * pad);
+    var p = Math.max(0, Math.min(1, window.scrollY / getMaxScroll()));
+    var y = pad + p * usable;
+    needle.style.top = y.toFixed(1) + 'px';
 
-    tape.style.setProperty('--ruler-step', pxPerPct.toFixed(3) + 'px');
-    tape.style.height = (100 * pxPerPct + 40).toFixed(1) + 'px';
-    tape.style.transform = 'translateY(' + tapeY.toFixed(2) + 'px)';
+    var step = rulerState.currentPxPerPct;
+    tape.style.setProperty('--ruler-step', step.toFixed(3) + 'px');
+    tape.style.height = (100 * step + 40) + 'px';
+    tape.style.transform = 'translateY(' + (y - 100 * p * step).toFixed(2) + 'px)';
 
-    if (scrubBar) {
-      scrubBar.style.top = needleY.toFixed(2) + 'px';
-    }
-    needle.style.top = (needleY + (rulerState.isScrubbing ? 2 : 0)).toFixed(2) + 'px';
-
-    var docH = Math.max(window.innerHeight, document.documentElement.scrollHeight);
-    var bandH = Math.max(22, Math.min(H * 0.45, (window.innerHeight / docH) * (100 * pxPerPct)));
-    var bandTop;
-    if (rulerState.isScrubbing) {
-      bandTop = pad + (window.scrollY / docH) * (100 * pxPerPct);
-    } else {
-      bandTop = Math.max(0, Math.min(H - bandH, needleY - bandH * 0.5));
-    }
-    bandTop = Math.max(0, Math.min(H - bandH, bandTop));
+    var viewFrac = Math.min(1, window.innerHeight / Math.max(window.innerHeight, document.documentElement.scrollHeight));
+    var bandH = Math.max(32, Math.min(usable * 0.42, viewFrac * usable));
+    var bandTop = Math.max(0, Math.min(trackH - bandH, y - bandH * p));
     band.style.top = bandTop.toFixed(1) + 'px';
     band.style.height = bandH.toFixed(1) + 'px';
 
-    var pctInt = Math.round(progress * 100);
+    var scrubY = null;
+    if (scrubBar) {
+      var barY = rulerState.isScrubbing && rulerState.dragPointerY !== null
+        ? rulerState.dragPointerY
+        : Math.min(trackH - 2, bandTop + bandH);
+      scrubY = Math.max(2, Math.min(trackH - 2, barY));
+      scrubBar.style.top = scrubY.toFixed(1) + 'px';
+    }
+
+    var odo = document.getElementById('ruler-odometer');
+    if (odo) {
+      var collidesScrub = scrubY !== null && scrubY >= y - 2 && scrubY <= y + 22;
+      var nearBottom = y > trackH - 26;
+      odo.classList.toggle('is-flipped', (collidesScrub || nearBottom) && y >= 22);
+    }
+
+    var pctInt = Math.round(p * 100);
     setOdometer(pctInt);
     rulerEl.setAttribute('aria-valuenow', String(pctInt));
 
@@ -983,10 +1022,11 @@
     var pad = rulerState.pad;
     var usable = Math.max(1, rect.height - 2 * pad);
     var rel = Math.max(0, Math.min(1, (clientY - rect.top - pad) / usable));
-    window.scrollTo({
-      top: rel * getMaxScroll(),
-      behavior: 'auto'
-    });
+    rulerState.dragPointerY = clientY - rect.top;
+    rulerState.dragTargetScrollY = rel * getMaxScroll();
+    if (!rulerState.dragLerpRaf) {
+      rulerState.dragLerpRaf = window.requestAnimationFrame(stepDragLerp);
+    }
     updateRuler();
   }
 
@@ -995,6 +1035,15 @@
     if (!rulerEl) {
       return;
     }
+
+    rulerEl.addEventListener('pointerenter', function () {
+      document.documentElement.setAttribute('data-ruler-hover', 'on');
+    });
+    rulerEl.addEventListener('pointerleave', function () {
+      if (!rulerState.isScrubbing) {
+        document.documentElement.removeAttribute('data-ruler-hover');
+      }
+    });
 
     rulerEl.addEventListener('pointerdown', function (e) {
       if (e.button !== 0) {
@@ -1046,7 +1095,88 @@
     });
   }
 
+  function revealAllElements() {
+    var all = document.querySelectorAll('[data-reveal]:not(.is-revealed)');
+    for (var i = 0; i < all.length; i++) {
+      all[i].classList.add('is-revealed');
+    }
+    var allLines = document.querySelectorAll('.section-band[data-reveal-line]:not(.is-line-revealed)');
+    for (var l = 0; l < allLines.length; l++) {
+      allLines[l].classList.add('is-line-revealed');
+    }
+  }
+
+  function revealVisibleElements() {
+    var vh = window.innerHeight || 900;
+    var items = document.querySelectorAll('[data-reveal]:not(.is-revealed)');
+    for (var i = 0; i < items.length; i++) {
+      var rect = items[i].getBoundingClientRect();
+      if (rect.top < vh * 0.98) {
+        items[i].classList.add('is-revealed');
+      }
+    }
+    var lines = document.querySelectorAll('.section-band[data-reveal-line]:not(.is-line-revealed)');
+    for (var l = 0; l < lines.length; l++) {
+      var lRect = lines[l].getBoundingClientRect();
+      if (lRect.top < vh * 0.98) {
+        lines[l].classList.add('is-line-revealed');
+      }
+    }
+  }
+
+  function initReveal() {
+    var cells = document.querySelectorAll('.hairline-grid [data-reveal], .split-grid [data-reveal]');
+    for (var c = 0; c < cells.length; c++) {
+      cells[c].style.setProperty('--reveal-delay', ((c % 3) * 70) + 'ms');
+    }
+
+    var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (reduced || !('IntersectionObserver' in window)) {
+      revealAllElements();
+      return;
+    }
+
+    document.documentElement.classList.add('js-reveal');
+
+    var io = new IntersectionObserver(function (entries) {
+      for (var i = 0; i < entries.length; i++) {
+        if (entries[i].isIntersecting) {
+          var t = entries[i].target;
+          if (t.hasAttribute('data-reveal')) {
+            t.classList.add('is-revealed');
+          }
+          if (t.hasAttribute('data-reveal-line')) {
+            t.classList.add('is-line-revealed');
+          }
+          io.unobserve(t);
+        }
+      }
+    }, { threshold: 0.06, rootMargin: '0px 0px -32px 0px' });
+
+    var items = document.querySelectorAll('[data-reveal], .section-band[data-reveal-line]');
+    for (var j = 0; j < items.length; j++) {
+      io.observe(items[j]);
+    }
+    revealVisibleElements();
+    window.setTimeout(revealVisibleElements, 250);
+    window.setTimeout(revealAllElements, 1800);
+  }
+
+  function ensureRulerFrost() {
+    if (!document.querySelector('.ruler-frost')) {
+      var labels = document.getElementById('ruler-labels');
+      if (labels && labels.parentNode) {
+        var frost = document.createElement('div');
+        frost.className = 'ruler-frost';
+        frost.setAttribute('aria-hidden', 'true');
+        labels.parentNode.insertBefore(frost, labels);
+      }
+    }
+  }
+
   function init() {
+    collectSections();
+    ensureRulerFrost();
     applyTheme(state.theme);
     buildOdometer();
     buildRulerTape();
@@ -1125,31 +1255,10 @@
       });
     }
 
-    var openModalBtn = document.getElementById('open-video-modal');
-    var closeModalBtn = document.getElementById('close-video-modal');
-    var modalEl = document.getElementById('promo-modal');
-    if (openModalBtn) {
-      openModalBtn.addEventListener('click', openVideoModal);
-    }
-    if (closeModalBtn) {
-      closeModalBtn.addEventListener('click', closeVideoModal);
-    }
-    if (modalEl) {
-      modalEl.addEventListener('click', function (e) {
-        if (e.target && e.target.getAttribute('data-close-modal') === 'true') {
-          closeVideoModal();
-        }
-      });
-    }
-    document.addEventListener('keydown', function (e) {
-      if (e.key === 'Escape') {
-        closeVideoModal();
-      }
-    });
-
     bindRulerEvents();
     updateSectionMarks();
     updateRuler();
+    initReveal();
 
     var rafPending = false;
     function scheduleUpdate() {

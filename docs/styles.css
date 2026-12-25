@@ -1030,68 +1030,12 @@ pre {
 }
 
 /* ==========================================================================
-   Video Modal
-   ========================================================================== */
-
-.video-modal[hidden] {
-  display: none;
-}
-
-.video-modal {
-  position: fixed;
-  inset: 0;
-  z-index: 100;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-}
-
-.video-modal__backdrop {
-  position: absolute;
-  inset: 0;
-  background: rgba(6, 10, 18, 0.78);
-  backdrop-filter: blur(8px);
-}
-
-.video-modal__dialog {
-  position: relative;
-  z-index: 1;
-  width: 100%;
-  max-width: 1040px;
-  border: 1px solid var(--line-strong);
-  background: var(--bg-raised);
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.48);
-}
-
-.video-modal__bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 12px 18px;
-  border-bottom: 1px solid var(--line);
-  background: var(--bg);
-}
-
-.modal-close {
-  padding: 6px 12px;
-  border: 1px solid var(--line-strong);
-  background: var(--invert-bg);
-  color: var(--invert-fg);
-}
-
-.modal-close:hover {
-  background: var(--teal);
-  border-color: var(--teal);
-  color: #ffffff;
-}
-
-/* ==========================================================================
    Interactive Right-Hand Vertical Scroll Ruler (Desktop >= 1024px)
    ========================================================================== */
 
 .scroll-ruler,
-.ruler-labels {
+.ruler-labels,
+.ruler-frost {
   display: none;
 }
 
@@ -1103,6 +1047,22 @@ html[data-ruler-scrub="on"] {
 }
 
 @media (min-width: 1024px) {
+  .ruler-frost {
+    display: block;
+    position: fixed;
+    top: var(--topbar-h);
+    right: 0;
+    bottom: 0;
+    width: 112px;
+    pointer-events: none;
+    z-index: 44;
+    backdrop-filter: blur(9px);
+    -webkit-backdrop-filter: blur(9px);
+    background: color-mix(in srgb, var(--bg) 55%, transparent);
+    mask-image: linear-gradient(to left, black 40%, transparent 100%);
+    -webkit-mask-image: linear-gradient(to left, black 40%, transparent 100%);
+  }
+
   .scroll-ruler {
     display: block;
     position: fixed;
@@ -1136,6 +1096,8 @@ html[data-ruler-scrub="on"] {
     transition: opacity 160ms ease;
   }
 
+  .scroll-ruler:hover .ruler-viewport-band,
+  html[data-ruler-hover="on"] .ruler-viewport-band,
   html[data-ruler-scrub="on"] .ruler-viewport-band {
     opacity: 1;
   }
@@ -1177,6 +1139,8 @@ html[data-ruler-scrub="on"] {
     font-variant-numeric: tabular-nums;
   }
 
+  .scroll-ruler:hover .ruler-tick-num,
+  html[data-ruler-hover="on"] .ruler-tick-num,
   html[data-ruler-scrub="on"] .ruler-tick-num {
     color: var(--muted);
   }
@@ -1192,69 +1156,75 @@ html[data-ruler-scrub="on"] {
     height: 3px;
     background: var(--ink-strong);
     pointer-events: none;
-    z-index: 5;
+    z-index: 3;
     opacity: 0;
     transform: translateY(-1.5px);
     transition: opacity 140ms ease;
   }
 
+  .scroll-ruler:hover .ruler-scrub-bar,
+  html[data-ruler-hover="on"] .ruler-scrub-bar,
   html[data-ruler-scrub="on"] .ruler-scrub-bar {
     opacity: 1;
   }
 
   .ruler-needle {
     position: absolute;
-    left: 4px;
+    left: 0;
     right: 0;
     height: 1px;
     background: var(--accent);
+    box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 75%, transparent), 0 0 2px var(--accent);
     pointer-events: none;
-    z-index: 4;
+    z-index: 5;
     opacity: 0;
     transition: opacity 220ms ease;
   }
 
-  html[data-ruler-scrolling="on"] .ruler-needle {
-    opacity: 1;
-  }
-
+  .scroll-ruler:hover .ruler-needle,
+  html[data-ruler-hover="on"] .ruler-needle,
+  html[data-ruler-scrolling="on"] .ruler-needle,
   html[data-ruler-scrub="on"] .ruler-needle {
     opacity: 1;
-    background: transparent;
   }
 
   .ruler-odometer {
     position: absolute;
     right: 4px;
-    top: 6px;
+    top: 4px;
     display: inline-flex;
     align-items: center;
     padding: 1px 3px;
-    background: color-mix(in srgb, var(--bg) 82%, transparent);
+    background: color-mix(in srgb, var(--bg) 90%, transparent);
     text-shadow: 0 0 6px var(--bg);
     font-family: var(--font-mono);
-    font-size: 9px;
+    font-size: 9.5px;
     font-weight: 600;
     line-height: 12px;
+    height: 14px;
     color: var(--accent-ink);
     letter-spacing: 0.03em;
     font-variant-numeric: tabular-nums;
+    transition: top 120ms ease;
   }
 
-  html[data-ruler-scrub="on"] .ruler-odometer {
-    background: transparent;
+  .ruler-odometer.is-flipped {
+    top: -18px;
   }
 
   .odo-digit {
     display: inline-block;
+    width: 6.5px;
     height: 12px;
+    line-height: 12px;
+    text-align: center;
     overflow: hidden;
   }
 
   .odo-strip {
     display: flex;
     flex-direction: column;
-    transition: transform 60ms linear;
+    transition: transform 80ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .odo-strip span {
@@ -1263,6 +1233,7 @@ html[data-ruler-scrub="on"] {
     line-height: 12px;
   }
 
+  /* Floating clickable section anchor labels beside the ruler + radial-feathered glass pools */
   .ruler-labels {
     display: flex;
     flex-direction: column;
@@ -1275,11 +1246,35 @@ html[data-ruler-scrub="on"] {
     pointer-events: none;
   }
 
+  .ruler-labels::before,
+  .ruler-labels::after {
+    content: "";
+    position: fixed;
+    right: 34px;
+    width: 188px;
+    height: 116px;
+    z-index: -1;
+    pointer-events: none;
+    backdrop-filter: blur(9px);
+    -webkit-backdrop-filter: blur(9px);
+    background: color-mix(in srgb, var(--bg) 82%, transparent);
+    mask-image: radial-gradient(closest-side, black 55%, transparent 100%);
+    -webkit-mask-image: radial-gradient(closest-side, black 55%, transparent 100%);
+  }
+
+  .ruler-labels::before {
+    top: calc(var(--topbar-h) - 8px);
+  }
+
+  .ruler-labels::after {
+    bottom: -6px;
+  }
+
   .ruler-anchor {
     pointer-events: auto;
     font-family: var(--font-display);
     font-weight: 700;
-    font-size: 24px;
+    font-size: 20px;
     line-height: 0.96;
     letter-spacing: -0.03em;
     text-transform: uppercase;
@@ -1332,6 +1327,50 @@ html[data-ruler-scrub="on"] {
     color: var(--ink-strong);
     opacity: 1;
     margin: 0;
+  }
+}
+
+/* ==========================================================================
+   Blur-to-Clear Scroll Reveal & Hairline Draw-In
+   ========================================================================== */
+
+@media (prefers-reduced-motion: no-preference) {
+  html.js-reveal [data-reveal] {
+    opacity: 0;
+    transform: translateY(28px);
+    filter: blur(8px);
+    transition:
+      opacity 0.85s cubic-bezier(0.22, 1, 0.36, 1),
+      transform 0.85s cubic-bezier(0.22, 1, 0.36, 1),
+      filter 0.85s cubic-bezier(0.22, 1, 0.36, 1);
+    transition-delay: var(--reveal-delay, 0ms);
+    will-change: opacity, transform, filter;
+  }
+
+  html.js-reveal [data-reveal].is-revealed {
+    opacity: 1;
+    transform: translateY(0);
+    filter: blur(0);
+    will-change: auto;
+  }
+
+  html.js-reveal .section-band[data-reveal-line]::before {
+    content: "";
+    position: absolute;
+    top: -1px;
+    left: 0;
+    right: 0;
+    height: 1px;
+    background: var(--line-strong);
+    transform-origin: left center;
+    transform: scaleX(0);
+    transition: transform 0.9s cubic-bezier(0.22, 1, 0.36, 1);
+    pointer-events: none;
+    z-index: 2;
+  }
+
+  html.js-reveal .section-band[data-reveal-line].is-line-revealed::before {
+    transform: scaleX(1);
   }
 }
 

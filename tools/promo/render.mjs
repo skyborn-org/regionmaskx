@@ -26,6 +26,8 @@ const DEFAULT_WAV = path.join(SCRATCH_BASE, 'bgm.wav');
 
 const OUT_MP4 = path.join(ROOT, 'docs', 'assets', 'regionmaskx-promo.mp4');
 const OUT_GIF = path.join(ROOT, 'docs', 'assets', 'regionmaskx-demo.gif');
+const OUT_POSTER = path.join(ROOT, 'docs', 'assets', 'regionmaskx-promo-poster.jpg');
+const POSTER_SEC = getNumArg('--poster-sec=', 9.6);
 
 const args = process.argv.slice(2);
 function getNumArg(prefix, fallback) {
@@ -47,6 +49,7 @@ const GIF_FRAMES = getNumArg('--gif-frames=', 280); // 14.0s showcase sweep acro
 const STILLS_ONLY = args.includes('--stills');
 const GIF_ONLY = args.includes('--gif-only');
 const MP4_ONLY = args.includes('--mp4-only');
+const POSTER_ONLY = args.includes('--poster');
 
 function ensureDirs() {
   for (const dir of [PROFILE_DIR, CACHE_DIR, STILLS_DIR, path.join(SCRATCH_BASE, 'tmp'), path.dirname(OUT_MP4)]) {
@@ -224,8 +227,26 @@ async function renderGifFromChrome(cdp) {
     }
   }
 
-  gifProc.stdin.end();
+  await gifProc.stdin.end();
   await exitPromise;
+}
+
+async function renderPosterFromChrome(cdp) {
+  const buf = await captureFramePng(cdp, POSTER_SEC);
+  await new Promise((resolve, reject) => {
+    const ff = spawn(
+      FFMPEG_BIN,
+      ['-y', '-f', 'image2pipe', '-vcodec', 'png', '-i', '-', '-frames:v', '1', '-update', '1', '-q:v', '2', OUT_POSTER],
+      { stdio: ['pipe', 'ignore', 'pipe'] }
+    );
+    let err = '';
+    ff.stderr.on('data', (d) => { err += d.toString('utf8'); });
+    ff.once('exit', (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`ffmpeg poster encode failed (${code}):\n${err}`));
+    });
+    ff.stdin.end(buf);
+  });
 }
 
 async function main() {
@@ -271,6 +292,13 @@ async function main() {
         fs.writeFileSync(outPath, buf);
         console.log(`Captured ${outPath} @ t=${t}s (${(buf.length / 1024).toFixed(1)} KiB)`);
       }
+      return;
+    }
+
+    if (POSTER_ONLY) {
+      await renderPosterFromChrome(cdp);
+      const posterSize = (fs.statSync(OUT_POSTER).size / 1024).toFixed(1);
+      console.log(`Done (--poster): ${OUT_POSTER} @ t=${POSTER_SEC}s (${posterSize} KiB)`);
       return;
     }
 
@@ -333,10 +361,12 @@ async function main() {
     if (!MP4_ONLY) {
       await renderGifFromChrome(cdp);
     }
+    await renderPosterFromChrome(cdp);
 
     const mp4Size = (fs.statSync(OUT_MP4).size / (1024 * 1024)).toFixed(2);
     const gifInfo = fs.existsSync(OUT_GIF) ? `, regionmaskx-demo.gif=${(fs.statSync(OUT_GIF).size / (1024 * 1024)).toFixed(2)} MiB` : '';
-    console.log(`Done: regionmaskx-promo.mp4=${mp4Size} MiB${gifInfo}`);
+    const posterInfo = fs.existsSync(OUT_POSTER) ? `, regionmaskx-promo-poster.jpg=${(fs.statSync(OUT_POSTER).size / 1024).toFixed(1)} KiB` : '';
+    console.log(`Done: regionmaskx-promo.mp4=${mp4Size} MiB${gifInfo}${posterInfo}`);
   } finally {
     cdp.close();
     chromeProc.kill('SIGTERM');
