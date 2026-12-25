@@ -2113,7 +2113,7 @@ pub fn mask_healpix_3d_bool_active(
     let arena = regions.arena();
     let parts = spatial.parts();
 
-    let active_planes: Vec<(usize, Vec<u8>)> = if let Some(ids) = cell_ids {
+    let mut active_planes: Vec<(usize, Vec<u8>)> = if let Some(ids) = cell_ids {
         let mut g_min_lon = f64::INFINITY;
         let mut g_max_lon = f64::NEG_INFINITY;
         let mut g_min_lat = f64::INFINITY;
@@ -2475,9 +2475,9 @@ pub fn mask_healpix_3d_bool_active(
     if active_planes.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
-    if active_planes.len() == 1 {
-        let (idx, buf) = active_planes.into_iter().next().unwrap();
-        return Ok((vec![idx], buf));
+    if let [single] = active_planes.as_mut_slice() {
+        let buf = std::mem::take(&mut single.1);
+        return Ok((vec![single.0], buf));
     }
 
     let active_indices: Vec<usize> = active_planes.iter().map(|(i, _)| *i).collect();

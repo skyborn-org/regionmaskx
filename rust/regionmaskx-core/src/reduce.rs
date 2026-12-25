@@ -1615,7 +1615,9 @@ impl ReductionPlan {
                     while rem != 0 {
                         let bit = rem.trailing_zeros() as usize;
                         rem &= rem - 1;
-                        let quad = cell_quads[bit].as_ref().unwrap();
+                        let Some(quad) = cell_quads[bit].as_ref() else {
+                            continue;
+                        };
                         let frac = if fast_fill {
                             1.0
                         } else {

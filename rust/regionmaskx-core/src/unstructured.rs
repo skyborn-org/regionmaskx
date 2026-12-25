@@ -1220,16 +1220,16 @@ pub fn mask_curvilinear_3d_bool_active(
 }
 
 fn pack_active_planes(
-    active_planes: Vec<(usize, Vec<u8>)>,
+    mut active_planes: Vec<(usize, Vec<u8>)>,
     plane: usize,
     parallel: bool,
 ) -> Result<(Vec<usize>, Vec<u8>), CoreError> {
     if active_planes.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
-    if active_planes.len() == 1 {
-        let (idx, buf) = active_planes.into_iter().next().unwrap();
-        return Ok((vec![idx], buf));
+    if let [single] = active_planes.as_mut_slice() {
+        let buf = std::mem::take(&mut single.1);
+        return Ok((vec![single.0], buf));
     }
     let active_indices: Vec<usize> = active_planes.iter().map(|(i, _)| *i).collect();
     let total = active_planes

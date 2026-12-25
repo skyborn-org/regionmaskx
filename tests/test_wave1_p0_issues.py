@@ -356,12 +356,13 @@ def test_core_subpackage_shims_and_strict_lazy_imports() -> None:
 
 
 def test_build_wheels_workflow_linux_aarch64_and_subpackage_allowlist() -> None:
-    """#24: CI workflow targets Linux aarch64, allows regionmaskx/core/*.py, and verifies 30 wheels."""
+    """#24/#45: CI workflow targets Linux aarch64, allows regionmaskx/core/*.py, and verifies 35 wheels."""
     wf_path = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "build-wheels.yml"
     text = wf_path.read_text(encoding="utf-8")
     assert "ubuntu-24.04-arm" in text
     assert "manylinux2014_aarch64" in text
-    assert "len(whls) == 30" in text
+    assert "cp314-cp314t" in text
+    assert "len(whls) == 35" in text
 
     pat_matches = re.findall(r'allow = re\.compile\(\s*r"([^"]+)"\s*\)', text)
     assert len(pat_matches) >= 3

@@ -183,8 +183,9 @@ pub fn polygonize_2d_mask_to_arena(
                 pos_map.insert(cur_v, 1);
 
                 while stack_v.len() > 1 {
-                    let tip_v = *stack_v.last().unwrap();
-                    let cur_dir = *stack_dir.last().unwrap();
+                    let (Some(&tip_v), Some(&cur_dir)) = (stack_v.last(), stack_dir.last()) else {
+                        break;
+                    };
                     let next_opt = adj.get_mut(&tip_v).and_then(|list| {
                         // Prefer sharpest right turn: (cur_dir + 3) % 4, cur_dir, (cur_dir + 1) % 4, (cur_dir + 2) % 4
                         let pref = [
@@ -215,7 +216,9 @@ pub fn polygonize_2d_mask_to_arena(
                             let v0 = stack_v[idx + k];
                             let v1 = if k + 1 < m { stack_v[idx + k + 1] } else { nxt };
                             if edge_dirs.last() == Some(&d) {
-                                *grid_pts.last_mut().unwrap() = v1;
+                                if let Some(last_pt) = grid_pts.last_mut() {
+                                    *last_pt = v1;
+                                }
                             } else {
                                 if grid_pts.is_empty() {
                                     grid_pts.push(v0);
@@ -224,10 +227,11 @@ pub fn polygonize_2d_mask_to_arena(
                                 edge_dirs.push(d);
                             }
                         }
-                        if edge_dirs.len() >= 2 && edge_dirs[0] == *edge_dirs.last().unwrap() {
+                        if edge_dirs.len() >= 2 && edge_dirs.first() == edge_dirs.last() {
                             grid_pts.pop();
-                            let last_pt = *grid_pts.last().unwrap();
-                            grid_pts[0] = last_pt;
+                            if let Some(&last_pt) = grid_pts.last() {
+                                grid_pts[0] = last_pt;
+                            }
                         }
 
                         if grid_pts.len() >= 4 {

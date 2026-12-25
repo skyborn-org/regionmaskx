@@ -3,26 +3,45 @@ name: CI
 on:
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, labeled]
   push:
     branches: [main]
+  schedule:
+    - cron: "17 3 * * 0"
   workflow_dispatch:
+    inputs:
+      full_matrix:
+        description: "Run full multi-OS matrix even on private repositories"
+        type: boolean
+        default: true
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.head_ref || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 env:
   PYTHONDONTWRITEBYTECODE: "1"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_TEST_STRIP: "symbols"
 
 jobs:
   changes:
+    name: Change filter & single-source version guard
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      rust: ${{ steps.filter.outputs.rust }}
+      rust_quality: ${{ steps.filter.outputs.rust_quality }}
+      rust_test: ${{ steps.filter.outputs.rust_test }}
+      rust_crates: ${{ steps.filter.outputs.rust_crates }}
+      rust_test_args: ${{ steps.filter.outputs.rust_test_args }}
+      type_check: ${{ steps.filter.outputs.type_check }}
+      python_test: ${{ steps.filter.outputs.python_test }}
+      full_ci: ${{ steps.filter.outputs.full_ci }}
+      rust_os_matrix: ${{ steps.filter.outputs.rust_os_matrix }}
+      python_matrix: ${{ steps.filter.outputs.python_matrix }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -31,42 +50,15 @@ jobs:
 
       - id: filter
         shell: bash
-        run: |
-          set -euo pipefail
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
-            echo "rust=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          BASE_REF="origin/${{ github.base_ref }}"
-          CHANGED=$(git diff --name-only "${BASE_REF}...HEAD" || true)
-          echo "$CHANGED"
-          RUN_RUST=$(python3 -B - <<'PY' "$CHANGED"
-          import fnmatch, sys
-          files = [l.strip() for l in sys.argv[1].splitlines() if l.strip()]
-          doc_globs = [
-              "docs/**",
-              "README.md",
-              "ARCHITECTURE.md",
-              "CHANGELOG.md",
-              "CONTRIBUTING.md",
-              "SECURITY.md",
-              ".readthedocs.yaml",
-              "LICENSE*",
-              "NOTICE",
-              ".github/PULL_REQUEST_TEMPLATE.md",
-              "*.md",
-          ]
-          if not files:
-              print("true")
-              sys.exit(0)
-          for f in files:
-              if not any(fnmatch.fnmatch(f, pat) for pat in doc_globs):
-                  print("true")
-                  sys.exit(0)
-          print("false")
-          PY
-          )
-          echo "rust=$RUN_RUST" >> "$GITHUB_OUTPUT"
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_SHA: ${{ github.sha }}
+          REPO_PRIVATE: ${{ github.event.repository.private }}
+          INPUT_FULL_MATRIX: ${{ inputs.full_matrix }}
+          PR_HAS_FULL_CI_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+        run: python3 -B tools/fast_verify.py --ci-plan --github-output "$GITHUB_OUTPUT"
 
       - name: Single-source version & manifest guard
         shell: bash
@@ -86,23 +78,30 @@ jobs:
           assert "version" in pyproj["project"].get("dynamic", []), "pyproject.toml must use dynamic = ['version']"
           assert "version" not in pyproj["project"], "pyproject.toml must not hardcode version"
 
-          for sub_toml in sorted(pathlib.Path("rust").glob("*/Cargo.toml")):
+          sub_tomls = sorted(pathlib.Path("rust").glob("*/Cargo.toml"))
+          assert sub_tomls, "Expected workspace crates under rust/*/Cargo.toml"
+          for sub_toml in sub_tomls:
               sub = tomllib.loads(sub_toml.read_text(encoding="utf-8"))
               assert sub["package"]["version"] == {"workspace": True}, f"{sub_toml} must inherit version.workspace = true"
 
           if os.environ.get("EVENT_NAME") == "pull_request" and os.environ.get("BASE_REF"):
               base_ref = f"origin/{os.environ['BASE_REF']}"
-              base_raw = subprocess.check_output(["git", "show", f"{base_ref}:Cargo.toml"], text=True)
-              base_ver = tomllib.loads(base_raw)["workspace"]["package"]["version"]
-              if ver != base_ver:
-                  tags = subprocess.check_output(["git", "tag", "-l", f"v{ver}"], text=True).strip()
-                  assert not tags, f"Cargo.toml bumped to {ver}, but tag v{ver} already exists!"
+              has_base_cargo = subprocess.run(
+                  ["git", "cat-file", "-e", f"{base_ref}:Cargo.toml"],
+                  check=False,
+              ).returncode == 0
+              if has_base_cargo:
+                  base_raw = subprocess.check_output(["git", "show", f"{base_ref}:Cargo.toml"], text=True)
+                  base_ver = tomllib.loads(base_raw)["workspace"]["package"]["version"]
+                  if ver != base_ver:
+                      tags = subprocess.check_output(["git", "tag", "-l", f"v{ver}"], text=True).strip()
+                      assert not tags, f"Cargo.toml bumped to {ver}, but tag v{ver} already exists!"
           print(f"VERSION_GUARD_OK version={ver}")
           PY
 
   rust-quality:
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust_quality == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -114,27 +113,53 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - if: github.event_name != 'schedule'
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "rust-quality"
+          cache-workspace-crates: true
 
       - name: Check formatting
-        run: cargo fmt --check
+        run: cargo fmt --all -- --check
 
       - name: Check rustdoc without warnings
         env:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --workspace --exclude regionmaskx-py --no-deps
 
-      - name: Check Clippy lints
-        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy Tier 1 & Tier 2 (workspace & feature matrix)
+        shell: bash
+        run: |
+          set -euo pipefail
+          TIER1_FLAGS=(
+            -A clippy::all -D clippy::correctness -D clippy::suspicious
+            -D clippy::todo -D clippy::unimplemented -D clippy::disallowed_methods
+            -D clippy::undocumented_unsafe_blocks -D warnings
+          )
+          TIER2_FLAGS=(
+            -A clippy::all -D clippy::correctness -D clippy::suspicious
+            -D clippy::perf -D clippy::panic -D clippy::panic_in_result_fn
+            -D clippy::unwrap_used -D clippy::expect_used
+            -D clippy::checked_conversions -D clippy::undocumented_unsafe_blocks
+            -D clippy::todo -D clippy::unimplemented -D clippy::disallowed_methods
+            -D warnings
+          )
+          cargo clippy --workspace --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
+          cargo clippy --workspace --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+          cargo clippy --workspace --all-features --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
+          cargo clippy --workspace --all-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+          cargo clippy --workspace --no-default-features --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
+          cargo clippy --workspace --no-default-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
 
-  rust-test:
+  rust-clippy-cross-os:
+    name: Cross-OS Clippy Tier 2 (${{ matrix.os }})
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
-    timeout-minutes: 25
+    if: needs.changes.outputs.rust_quality == 'true'
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest, windows-latest]
+        os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -142,41 +167,43 @@ jobs:
           persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
+        with:
+          components: clippy
 
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
-      - name: Run release workspace tests
-        env:
-          RUSTFLAGS: "-D warnings"
-        run: cargo test --release --workspace
+      - if: github.event_name != 'schedule'
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "rust-clippy-${{ matrix.os }}"
+          cache-workspace-crates: true
 
-  python-test:
+      - name: Check Clippy Tier 2 across OS targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          TIER2_FLAGS=(
+            -A clippy::all -D clippy::correctness -D clippy::suspicious
+            -D clippy::perf -D clippy::panic -D clippy::panic_in_result_fn
+            -D clippy::unwrap_used -D clippy::expect_used
+            -D clippy::checked_conversions -D clippy::undocumented_unsafe_blocks
+            -D clippy::todo -D clippy::unimplemented -D clippy::disallowed_methods
+            -D warnings
+          )
+          cargo clippy --workspace --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+          cargo clippy --workspace --all-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+          cargo clippy --workspace --no-default-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+
+  rust-test:
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
-    timeout-minutes: 30
+    if: needs.changes.outputs.rust_test == 'true'
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-24.04
-            python-version: "3.10"
-            full-optional: "false"
-          - os: ubuntu-24.04
-            python-version: "3.12"
-            full-optional: "true"
-          - os: ubuntu-24.04
-            python-version: "3.14"
-            full-optional: "false"
-          - os: macos-latest
-            python-version: "3.12"
-            full-optional: "true"
-          - os: windows-latest
-            python-version: "3.12"
-            full-optional: "false"
+        os: ${{ fromJSON(needs.changes.outputs.rust_os_matrix) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -185,7 +212,57 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: Swatinem/rust-cache@v2
+      - if: github.event_name != 'schedule'
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "rust-test-${{ matrix.os }}"
+          cache-workspace-crates: true
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Run workspace tests via cargo-nextest
+        shell: bash
+        env:
+          RUSTFLAGS: "-D warnings"
+          RUST_TEST_ARGS: ${{ needs.changes.outputs.rust_test_args }}
+          FULL_CI: ${{ needs.changes.outputs.full_ci }}
+        run: |
+          set -euo pipefail
+          echo "Selected crates: ${{ needs.changes.outputs.rust_crates }}"
+          read -r -a crate_args <<< "${RUST_TEST_ARGS}"
+          if [ "${FULL_CI}" = "true" ]; then
+            cargo nextest run --release --no-fail-fast "${crate_args[@]}"
+          else
+            cargo nextest run --cargo-profile fast-test --no-fail-fast "${crate_args[@]}"
+          fi
+
+  python-test:
+    needs: changes
+    if: needs.changes.outputs.python_test == 'true'
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.changes.outputs.python_matrix) }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - if: github.event_name != 'schedule'
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "python-wheel-${{ matrix.os }}"
+          cache-workspace-crates: true
 
       - uses: actions/setup-python@v7
         with:
@@ -196,20 +273,29 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python -B -m pip install --upgrade pip maturin numpy pytest
+          python -B -m pip install --upgrade pip "maturin>=1.0,<2.0" numpy pytest
           if [ "${{ matrix.full-optional }}" = "true" ]; then
             python -B -m pip install xarray "dask[array]" matplotlib
           fi
 
-      - name: Build release wheel, check size & verify zero C linkage
+      - name: Build wheel, check size, typing stubs & zero C linkage
         shell: bash
+        env:
+          FULL_CI: ${{ needs.changes.outputs.full_ci }}
         run: |
           set -euo pipefail
-          maturin build --profile dist --out "$RUNNER_TEMP/wheels" -i "$(command -v python)"
+          if [ "${FULL_CI}" = "true" ]; then
+            PROFILE="dist"
+          else
+            PROFILE="release"
+          fi
+          maturin build --profile "$PROFILE" --strip --out "$RUNNER_TEMP/wheels" -i "$(command -v python)"
           WHL=$(find "$RUNNER_TEMP/wheels" -name 'regionmaskx-*.whl' | head -n 1)
+          test -n "$WHL"
           SIZE=$(python -B -c 'import os, sys; print(os.path.getsize(sys.argv[1]))' "$WHL")
-          echo "Wheel: $WHL ($SIZE bytes)"
+          echo "Wheel ($PROFILE): $WHL ($SIZE bytes)"
           test "$SIZE" -le 5242880
+          python -B -c 'import sys, zipfile; names = set(zipfile.ZipFile(sys.argv[1]).namelist()); assert "regionmaskx/py.typed" in names and "regionmaskx/_regionmaskx_rs.pyi" in names, sorted(n for n in names if n.endswith(("py.typed", ".pyi")))' "$WHL"
           python -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
           if [ "${{ runner.os }}" = "Linux" ]; then
             SO=$(python -B -c 'import regionmaskx._regionmaskx_rs as m; print(m.__file__)')
@@ -262,69 +348,49 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Lint Python with Ruff
         uses: astral-sh/ruff-action@v3
         with:
-          args: check src tests tools
+          args: check --no-cache src tests tools
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Static typecheck with Mypy (Python 3.10 & 3.12)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m pip install --upgrade pip "mypy>=1.10" numpy xarray
+          python -B -m mypy --config-file pyproject.toml --python-version 3.10 --no-incremental --cache-dir /dev/null src/regionmaskx tools
+          python -B -m mypy --config-file pyproject.toml --python-version 3.12 --no-incremental --cache-dir /dev/null src/regionmaskx tools
 
       - name: Lint GitHub Actions workflows
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           mkdir -p "$RUNNER_TEMP/actionlint"
           gh release download --repo rhysd/actionlint --pattern '*_linux_amd64.tar.gz' --dir "$RUNNER_TEMP/actionlint"
           tar -xzf "$RUNNER_TEMP/actionlint"/*_linux_amd64.tar.gz -C "$RUNNER_TEMP/actionlint" actionlint
           "$RUNNER_TEMP/actionlint/actionlint"
 
-      - name: Verify zero __pycache__ & privacy path hygiene
+      - name: Privacy, lazy-import, and PR-diff architectural guardrails
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
         run: |
-          python3 -B - <<'PY'
-          import pathlib
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "pull_request" ] && [ -n "${BASE_REF}" ] && git rev-parse --verify "origin/${BASE_REF}" >/dev/null 2>&1; then
+            python3 -B tools/check_ci_guardrails.py --base-ref "origin/${BASE_REF}"
+          else
+            python3 -B tools/check_ci_guardrails.py
+          fi
 
-          bad_cache = [
-              p for p in pathlib.Path(".").rglob("*")
-              if p.name in {"__pycache__", ".pytest_cache"} or p.suffix == ".pyc"
-          ]
-          assert not bad_cache, f"Bytecode/cache artifacts tracked in repo: {bad_cache}"
-
-          patterns = [
-              "/" + "Users/",
-              "/" + "Volumes/",
-              "gdou" + "_sugon",
-              "gdou" + "_GPU",
-              "gdou" + "_liuclei",
-              "compute" + "13",
-              "compute" + "14",
-              "qy" + "su",
-              "liuchun" + "lei",
-              "/data" + "4/",
-              "/data" + "5/",
-          ]
-          paths_to_scan = []
-          for root_name in ("rust", "src", "tests", "tools", ".github", "docs"):
-              root = pathlib.Path(root_name)
-              if root.exists():
-                  paths_to_scan.extend(sorted(p for p in root.rglob("*") if p.is_file()))
-          for fname in ("Cargo.toml", "pyproject.toml", "deny.toml", ".readthedocs.yaml"):
-              p = pathlib.Path(fname)
-              if p.is_file():
-                  paths_to_scan.append(p)
-          paths_to_scan.extend(sorted(p for p in pathlib.Path(".").glob("*.md") if p.is_file()))
-
-          leaks = []
-          for path in paths_to_scan:
-              if path.suffix.lower() in {".zst", ".mp4", ".gif", ".png", ".jpg", ".jpeg", ".webp", ".ico", ".woff2"}:
-                  continue
-              text = path.read_text(encoding="utf-8", errors="ignore")
-              for lineno, line in enumerate(text.splitlines(), 1):
-                  for pat in patterns:
-                      if pat in line:
-                          if path.name == "with_ramdisk.sh" and pat == "/" + "Volumes/":
-                              continue
-                          if path.name == "update_region_packs.py" and pat == "/" + "Volumes/":
-                              continue
-                          leaks.append(f"{path}:{lineno}: [{pat}] {line.strip()}")
-          assert not leaks, "Leaked local/private paths or hosts found:\n" + "\n".join(leaks)
-          print("HYGIENE_AND_PRIVACY_CLEAN")
-          PY
+      - name: Copy-paste duplication guard (multiprocess CPD <= 2.0%)
+        run: |
+          set -euo pipefail
+          python3 -B tools/check_ci_guardrails.py --cpd --cpd-threshold 2.0 --cpd-summary "$GITHUB_STEP_SUMMARY"

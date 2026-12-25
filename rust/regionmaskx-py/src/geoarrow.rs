@@ -450,7 +450,9 @@ fn array_is_valid(array: &ArrowArray, logical_idx: usize) -> Result<bool, String
 
 #[inline]
 unsafe fn read_unaligned_at<T: Copy>(base: *const u8, elem_idx: usize) -> T {
+    // SAFETY: Caller guarantees `base` is valid for reads of `T` at element index `elem_idx`.
     let ptr = unsafe { (base as *const T).add(elem_idx) };
+    // SAFETY: `ptr` points within the caller-validated Arrow buffer.
     unsafe { std::ptr::read_unaligned(ptr) }
 }
 
@@ -508,6 +510,7 @@ fn read_binary_item<'a>(
             if item_len <= 12 {
                 // SAFETY: Inline bytes sit inside `views_ptr + phys*16 + 4` for `item_len <= 12`.
                 let inline_ptr = unsafe { views_ptr.add(phys * 16 + 4) };
+                // SAFETY: `inline_ptr` covers `item_len <= 12` inline bytes within the view slot.
                 Ok(unsafe { std::slice::from_raw_parts(inline_ptr, item_len) })
             } else {
                 let buf_idx = i32::from_le_bytes([view[8], view[9], view[10], view[11]]);
@@ -562,6 +565,7 @@ fn read_list_range(
         "+l" => {
             // SAFETY: `+l` offsets buffer holds `i32` entries up to `offset + length`.
             let start = unsafe { read_unaligned_at::<i32>(off_ptr, phys) };
+            // SAFETY: `phys + 1 <= offset + length`.
             let end = unsafe { read_unaligned_at::<i32>(off_ptr, phys + 1) };
             if start < 0 || end < start {
                 return Err(format!("invalid Arrow +l list offsets [{start}, {end})"));
@@ -571,6 +575,7 @@ fn read_list_range(
         "+L" => {
             // SAFETY: `+L` offsets buffer holds `i64` entries up to `offset + length`.
             let start = unsafe { read_unaligned_at::<i64>(off_ptr, phys) };
+            // SAFETY: `phys + 1 <= offset + length`.
             let end = unsafe { read_unaligned_at::<i64>(off_ptr, phys + 1) };
             if start < 0 || end < start {
                 return Err(format!("invalid Arrow +L list offsets [{start}, {end})"));
@@ -1075,14 +1080,34 @@ fn read_scalar_as_string(
 fn read_integer_at(fmt: &str, array: &ArrowArray, phys: usize) -> Result<i64, String> {
     let ptr = buffer_ptr(array, 1)?;
     match fmt {
-        // SAFETY: Each branch matches Arrow's exact scalar physical type for `fmt`.
-        "c" => Ok(i64::from(unsafe { read_unaligned_at::<i8>(ptr, phys) })),
-        "C" => Ok(i64::from(unsafe { read_unaligned_at::<u8>(ptr, phys) })),
-        "s" => Ok(i64::from(unsafe { read_unaligned_at::<i16>(ptr, phys) })),
-        "S" => Ok(i64::from(unsafe { read_unaligned_at::<u16>(ptr, phys) })),
-        "i" => Ok(i64::from(unsafe { read_unaligned_at::<i32>(ptr, phys) })),
-        "I" => Ok(i64::from(unsafe { read_unaligned_at::<u32>(ptr, phys) })),
-        "l" => Ok(unsafe { read_unaligned_at::<i64>(ptr, phys) }),
+        "c" => {
+            // SAFETY: Format `"c"` guarantees signed 8-bit integer elements at valid index `phys`.
+            Ok(i64::from(unsafe { read_unaligned_at::<i8>(ptr, phys) }))
+        }
+        "C" => {
+            // SAFETY: Format `"C"` guarantees unsigned 8-bit integer elements at valid index `phys`.
+            Ok(i64::from(unsafe { read_unaligned_at::<u8>(ptr, phys) }))
+        }
+        "s" => {
+            // SAFETY: Format `"s"` guarantees signed 16-bit integer elements at valid index `phys`.
+            Ok(i64::from(unsafe { read_unaligned_at::<i16>(ptr, phys) }))
+        }
+        "S" => {
+            // SAFETY: Format `"S"` guarantees unsigned 16-bit integer elements at valid index `phys`.
+            Ok(i64::from(unsafe { read_unaligned_at::<u16>(ptr, phys) }))
+        }
+        "i" => {
+            // SAFETY: Format `"i"` guarantees signed 32-bit integer elements at valid index `phys`.
+            Ok(i64::from(unsafe { read_unaligned_at::<i32>(ptr, phys) }))
+        }
+        "I" => {
+            // SAFETY: Format `"I"` guarantees unsigned 32-bit integer elements at valid index `phys`.
+            Ok(i64::from(unsafe { read_unaligned_at::<u32>(ptr, phys) }))
+        }
+        "l" => {
+            // SAFETY: Format `"l"` guarantees signed 64-bit integer elements at valid index `phys`.
+            Ok(unsafe { read_unaligned_at::<i64>(ptr, phys) })
+        }
         other => Err(format!("unsupported Arrow integer format '{other}'")),
     }
 }

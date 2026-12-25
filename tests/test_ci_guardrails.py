@@ -1,0 +1,108 @@
+"""Tests for CI routing planner and repository architectural guardrails."""
+
+from __future__ import annotations
+
+import pathlib
+import sys
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+TOOLS_DIR = REPO_ROOT / "tools"
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import check_ci_guardrails as guardrails  # noqa: E402
+import fast_verify  # noqa: E402
+
+
+def test_fast_verify_docs_only_pr():
+    plan = fast_verify.build_verification_plan(
+        ["README.md", "docs/index.html", "docs/atlas.html"],
+        event_name="pull_request",
+    )
+    assert plan.tier == "docs"
+    assert not plan.rust_quality
+    assert not plan.rust_test
+    assert not plan.type_check
+    assert not plan.python_test
+    assert not plan.full_ci
+
+
+def test_fast_verify_single_crate_core_and_defc():
+    plan_core = fast_verify.build_verification_plan(
+        ["rust/regionmaskx-core/src/reduce.rs"],
+        event_name="pull_request",
+    )
+    assert plan_core.tier == "L2"
+    assert plan_core.rust_quality
+    assert plan_core.rust_test
+    assert plan_core.rust_crates == ("regionmaskx-core",)
+    assert plan_core.rust_test_args == "-p regionmaskx-core"
+    assert plan_core.python_test
+    assert not plan_core.type_check
+
+    plan_defc = fast_verify.build_verification_plan(
+        ["rust/regionmaskx-defc/src/lib.rs"],
+        event_name="pull_request",
+    )
+    assert plan_defc.rust_crates == (
+        "regionmaskx-core",
+        "regionmaskx-defc",
+        "regionmaskx-registry",
+    )
+    assert plan_defc.rust_test_args == "--workspace --exclude regionmaskx-py"
+
+
+def test_fast_verify_python_only_and_full_ci_escalation():
+    plan_py = fast_verify.build_verification_plan(
+        ["src/regionmaskx/core/__init__.py"],
+        event_name="pull_request",
+    )
+    assert plan_py.tier == "L1"
+    assert not plan_py.rust_quality
+    assert not plan_py.rust_test
+    assert plan_py.type_check
+    assert plan_py.python_test
+    assert plan_py.rust_os_matrix == ("ubuntu-24.04",)
+    assert len(plan_py.python_matrix) == 1
+
+    plan_label = fast_verify.build_verification_plan(
+        ["src/regionmaskx/core/__init__.py"],
+        event_name="pull_request",
+        pr_has_full_ci_label=True,
+    )
+    assert plan_label.full_ci
+    assert plan_label.rust_quality
+    assert plan_label.rust_test
+    assert plan_label.rust_os_matrix == ("ubuntu-24.04", "macos-latest", "windows-latest")
+    assert len(plan_label.python_matrix) == 5
+
+    plan_main = fast_verify.build_verification_plan(
+        ["README.md"],
+        event_name="push",
+    )
+    assert plan_main.full_ci
+    assert plan_main.rust_os_matrix == ("ubuntu-24.04", "macos-latest", "windows-latest")
+
+
+def test_guardrails_repo_clean_and_rules_enforced():
+    assert guardrails.scan_privacy_and_local_paths(REPO_ROOT) == []
+    assert guardrails.scan_lazy_imports(REPO_ROOT) == []
+    assert guardrails.scan_internal_lib_helper_names(REPO_ROOT) == []
+
+    lazy_errs = guardrails.check_lazy_imports_source(
+        "import xarray as xr\n", "src/regionmaskx/demo.py"
+    )
+    assert len(lazy_errs) == 1
+
+    diff_allow_err = guardrails.check_diff_added_line(
+        "rust/regionmaskx-core/src/lib.rs", "10", "#[allow(clippy::unwrap_used)]"
+    )
+    assert diff_allow_err is not None
+    diff_dead_err = guardrails.check_diff_added_line(
+        "rust/regionmaskx-core/src/lib.rs", "12", "#[allow(dead_code)]"
+    )
+    assert diff_dead_err is not None
+    diff_local_err = guardrails.check_diff_added_line(
+        "src/regionmaskx/demo.py", "5", 'PATH = "/' + 'Users/example/data"'
+    )
+    assert diff_local_err is not None

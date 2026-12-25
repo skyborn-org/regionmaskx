@@ -26,6 +26,8 @@ import tempfile
 import urllib.request
 import zipfile
 
+from typing import Any
+
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_OUT = REPO_ROOT / "rust" / "regionmaskx-registry" / "assets" / "builtin-regions.rmx.zst"
 DEFAULT_MAX_BYTES = 1_572_864  # 1.5 MiB strict Tier 1 budget
@@ -41,7 +43,7 @@ PROXY_ENV_KEYS = (
     "FTP_PROXY",
 )
 
-UPSTREAM_SOURCES = {
+UPSTREAM_SOURCES: dict[str, dict[str, Any]] = {
     "ar6_v4": {
         "url": "https://github.com/regionmask/regionmask/raw/main/data/IPCC-WGI-reference-regions-v4.zip",
         "fname": "IPCC-WGI-reference-regions-v4.zip",
@@ -84,7 +86,7 @@ UPSTREAM_SOURCES = {
     },
 }
 
-TIER2_SOURCES = {
+TIER2_SOURCES: dict[str, dict[str, Any]] = {
     "ne_512_countries_10": {
         "url": "https://naturalearth.s3.amazonaws.com/5.1.2/10m_cultural/ne_10m_admin_0_countries.zip",
         "fname": "ne_5.1.2_10m_admin_0_countries.zip",

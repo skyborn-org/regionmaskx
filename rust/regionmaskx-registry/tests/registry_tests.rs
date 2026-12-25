@@ -127,7 +127,8 @@ fn registry_o1_lookups_and_overlay_override() {
     let single = from_rmx_pack_dataset(&pack_path, Some("giorgi")).unwrap();
     assert_eq!(single.regions[0].abbrev, "OVR");
 
-    let _ = fs::remove_dir_all(&tmp);
+    let _ = fs::remove_file(&pack_path);
+    let _ = fs::remove_dir(&tmp);
 }
 
 #[test]
@@ -171,7 +172,8 @@ fn pure_rust_file_and_wkb_loaders() {
     assert_eq!(ds_wkb.regions[0].number, 42);
     assert_eq!(ds_wkb.regions[0].name, "WkbRegion");
 
-    let _ = fs::remove_dir_all(&tmp);
+    let _ = fs::remove_file(&gj_path);
+    let _ = fs::remove_dir(&tmp);
 }
 
 #[test]

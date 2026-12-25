@@ -9,7 +9,7 @@ import os
 import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -49,6 +49,13 @@ def _try_import_xarray() -> Any | None:
         return xr
     except ImportError:
         return None
+
+
+def _require_xarray() -> Any:
+    xr = _try_import_xarray()
+    if xr is None:  # pragma: no cover
+        raise ImportError("xarray is required for xarray inputs")
+    return xr
 
 
 def _build_key_indices(
@@ -345,18 +352,32 @@ def _is_multi_spatial_chunk(da_ordered: Any, grid: GridCoords) -> bool:
     return any(len(c) > 1 for c in chunks[-sdim:])
 
 
-def _coerce_reduction_array(raw: Any) -> NDArray[np.float32] | NDArray[np.float64]:
-    """Convert numeric or MaskedArray input into float32/float64 with masked entries as NaN."""
+def _coerce_reduction_array(
+    raw: Any,
+    grid: GridCoords | None = None,
+    n_cells: int | None = None,
+) -> NDArray[np.float32] | NDArray[np.float64]:
+    """Convert numeric or MaskedArray input into float32/float64 and optionally flatten N-D grids."""
     if isinstance(raw, np.ma.MaskedArray):
-        dt = np.float32 if raw.dtype == np.float32 else np.float64
         if np.ma.is_masked(raw) and np.any(np.ma.getmaskarray(raw)):
-            return np.ascontiguousarray(np.ma.filled(raw.astype(dt, copy=False), np.nan), dtype=dt)
-        arr = np.asarray(np.ma.getdata(raw))
+            is_f32 = raw.dtype == np.float32
+            dtype_t: Any = np.float32 if is_f32 else np.float64
+            filled: NDArray[Any] = np.ascontiguousarray(
+                np.ma.filled(raw.astype(dtype_t, copy=False), np.nan), dtype=dtype_t
+            )
+        else:
+            arr = np.asarray(np.ma.getdata(raw))
+            is_f32 = arr.dtype == np.float32
+            filled = np.asarray(arr, dtype=np.float32 if is_f32 else np.float64)
     else:
         arr = np.asarray(raw)
-    if arr.dtype not in (np.float32, np.float64):
-        arr = arr.astype(np.float64, copy=False)
-    return arr
+        is_f32 = arr.dtype == np.float32
+        filled = np.asarray(arr, dtype=np.float32 if is_f32 else np.float64)
+    if grid is not None and grid.kind == "nd" and grid.spatial_shape is not None:
+        cells = grid.lon.size if n_cells is None else n_cells
+        n_lead = filled.ndim - len(grid.spatial_shape)
+        filled = filled.reshape((*filled.shape[:n_lead], cells))
+    return np.asarray(filled, dtype=np.float32) if is_f32 else np.asarray(filled, dtype=np.float64)
 
 
 def _coerce_categorical_array(raw: Any, nodata: int | None) -> tuple[NDArray[Any], int | None]:
@@ -979,7 +1000,7 @@ def _finalize_drop_and_wrap(
         out = out[..., keep_indices]
 
     if is_xr:
-        xr = _try_import_xarray()
+        xr = _require_xarray()
         lead_coords = {
             cname: cval
             for cname, cval in da_ordered.coords.items()
@@ -1427,10 +1448,7 @@ class ReductionPlan:
             )
             return set_region_indexes(res) if index_coords else res
 
-        arr_np = _coerce_reduction_array(da_ordered.data)
-        if self._grid.kind == "nd" and self._grid.spatial_shape is not None:
-            n_lead = arr_np.ndim - len(self._grid.spatial_shape)
-            arr_np = np.reshape(arr_np, (*arr_np.shape[:n_lead], self._rs_plan.n_cells))
+        arr_np = _coerce_reduction_array(da_ordered.data, self._grid, self._rs_plan.n_cells)
         out = self._rs_plan.reduce(
             arr_np, kind=kind, ddof=ddof, q=q, min_valid_frac=mvf, parallel=parallel
         )
@@ -1503,10 +1521,7 @@ class ReductionPlan:
             )
             return set_region_indexes(ds_res) if index_coords else ds_res
 
-        arr_np = _coerce_reduction_array(da_ordered.data)
-        if self._grid.kind == "nd" and self._grid.spatial_shape is not None:
-            n_lead = arr_np.ndim - len(self._grid.spatial_shape)
-            arr_np = np.reshape(arr_np, (*arr_np.shape[:n_lead], self._rs_plan.n_cells))
+        arr_np = _coerce_reduction_array(da_ordered.data, self._grid, self._rs_plan.n_cells)
         raw = self._rs_plan.reduce_multi(
             arr_np, rust_kinds, ddof=ddof, min_valid_frac=mvf, parallel=parallel
         )
@@ -1552,7 +1567,7 @@ class ReductionPlan:
         if not is_xr:
             return {name: np.ascontiguousarray(raw[i]) for i, name in enumerate(stat_names)}
 
-        xr = _try_import_xarray()
+        xr = _require_xarray()
         lead_coords = {
             cname: cval
             for cname, cval in da_ordered.coords.items()
@@ -1593,7 +1608,7 @@ class ReductionPlan:
         mvf = _validate_min_valid_frac(min_valid_frac)
         if is_xarray_object(data):
             if hasattr(data, "data_vars"):
-                xr = _try_import_xarray()
+                xr = _require_xarray()
                 out_vars: dict[Any, Any] = {}
                 reduced_any = False
                 sdim = len(self.grid_shape)
@@ -1646,10 +1661,7 @@ class ReductionPlan:
             raise TypeError(
                 "Pass an xarray.DataArray wrapping the Dask array (with matching dims) to reduce lazily"
             )
-        arr_np = _coerce_reduction_array(data)
-        if self._grid.kind == "nd" and self._grid.spatial_shape is not None:
-            n_lead = arr_np.ndim - len(self._grid.spatial_shape)
-            arr_np = np.reshape(arr_np, (*arr_np.shape[:n_lead], self._rs_plan.n_cells))
+        arr_np = _coerce_reduction_array(data, self._grid, self._rs_plan.n_cells)
         parallel = bool(get_options()["parallel"])
         out = self._rs_plan.reduce(
             arr_np, kind=kind, ddof=ddof, q=q, min_valid_frac=mvf, parallel=parallel
@@ -1675,7 +1687,7 @@ class ReductionPlan:
 
         if is_xarray_object(data):
             if hasattr(data, "data_vars"):
-                xr = _try_import_xarray()
+                xr = _require_xarray()
                 out_vars: dict[Any, Any] = {}
                 reduced_any = False
                 sdim = len(self.grid_shape)
@@ -1730,10 +1742,7 @@ class ReductionPlan:
             raise TypeError(
                 "Pass an xarray.DataArray wrapping the Dask array (with matching dims) to reduce lazily"
             )
-        arr_np = _coerce_reduction_array(data)
-        if self._grid.kind == "nd" and self._grid.spatial_shape is not None:
-            n_lead = arr_np.ndim - len(self._grid.spatial_shape)
-            arr_np = np.reshape(arr_np, (*arr_np.shape[:n_lead], self._rs_plan.n_cells))
+        arr_np = _coerce_reduction_array(data, self._grid, self._rs_plan.n_cells)
         parallel = bool(get_options()["parallel"])
         raw = self._rs_plan.reduce_multi(
             arr_np, rust_kinds, ddof=ddof, min_valid_frac=mvf, parallel=parallel
@@ -2045,14 +2054,11 @@ class ReductionPlan:
         index_coords: bool,
         include_metadata: bool | Sequence[str],
     ) -> Any:
-        xr = _try_import_xarray()
+        xr = _require_xarray()
         if is_dask_collection(da):
             da = da.compute()
         da_ordered, lead_dims = self._order_xarray_for_plan(da)
-        arr_np = _coerce_reduction_array(da_ordered.data)
-        if self._grid.kind == "nd" and self._grid.spatial_shape is not None:
-            n_lead = arr_np.ndim - len(self._grid.spatial_shape)
-            arr_np = np.reshape(arr_np, (*arr_np.shape[:n_lead], self._rs_plan.n_cells))
+        arr_np = _coerce_reduction_array(da_ordered.data, self._grid, self._rs_plan.n_cells)
         parallel = bool(get_options()["parallel"])
         vals, flat_idx = self._rs_plan.reduce_arg_extrema(
             arr_np, is_max=is_max, min_valid_frac=mvf, parallel=parallel
@@ -2096,7 +2102,7 @@ class ReductionPlan:
         mvf = _validate_min_valid_frac(min_valid_frac)
         if is_xarray_object(data):
             if hasattr(data, "data_vars"):
-                xr = _try_import_xarray()
+                xr = _require_xarray()
                 out_vars: dict[Any, Any] = {}
                 reduced_any = False
                 sdim = len(self.grid_shape)
@@ -2140,10 +2146,7 @@ class ReductionPlan:
             raise TypeError(
                 "Pass an xarray.DataArray wrapping the Dask array (with matching dims) to reduce lazily"
             )
-        arr_np = _coerce_reduction_array(data)
-        if self._grid.kind == "nd" and self._grid.spatial_shape is not None:
-            n_lead = arr_np.ndim - len(self._grid.spatial_shape)
-            arr_np = np.reshape(arr_np, (*arr_np.shape[:n_lead], self._rs_plan.n_cells))
+        arr_np = _coerce_reduction_array(data, self._grid, self._rs_plan.n_cells)
         parallel = bool(get_options()["parallel"])
         vals, flat_idx = self._rs_plan.reduce_arg_extrema(
             arr_np, is_max=is_max, min_valid_frac=mvf, parallel=parallel
@@ -2329,7 +2332,7 @@ class ReductionPlan:
         if use_pure_rust_sum or use_csr_direct:
             if is_xarray_object(data):
                 if hasattr(data, "data_vars"):
-                    xr = _try_import_xarray()
+                    xr = _require_xarray()
                     out_vars: dict[Any, Any] = {}
                     reduced_any = False
                     sdim = len(self.grid_shape)
@@ -2607,8 +2610,9 @@ class ReductionPlan:
             src_grid = bitmask._grid
             is_xr = bool(bitmask._is_xarray)
         elif is_xarray_object(bitmask):
+            bitmask_xr: Any = bitmask
             is_xr = True
-            attrs = dict(getattr(bitmask, "attrs", {}))
+            attrs = dict(getattr(bitmask_xr, "attrs", {}))
             if n_regions is not None:
                 eff_n_reg = int(n_regions)
             elif "n_regions" in attrs:
@@ -2623,12 +2627,12 @@ class ReductionPlan:
                 inferred_names = [str(v) for v in attrs["region_names"]]
             if inferred_abbrevs is None and "region_abbrevs" in attrs:
                 inferred_abbrevs = [str(v) for v in attrs["region_abbrevs"]]
-            packed_arr = np.ascontiguousarray(bitmask.values, dtype=np.uint8)
-            if bitmask.ndim >= 2:
-                sdims = tuple(str(d) for d in bitmask.dims[1:])
+            packed_arr = np.ascontiguousarray(bitmask_xr.values, dtype=np.uint8)
+            if bitmask_xr.ndim >= 2:
+                sdims = tuple(str(d) for d in bitmask_xr.dims[1:])
                 scoords = {
                     k: v
-                    for k, v in getattr(bitmask, "coords", {}).items()
+                    for k, v in getattr(bitmask_xr, "coords", {}).items()
                     if all(d in sdims for d in getattr(v, "dims", ()))
                 }
                 src_grid = GridCoords(
@@ -2778,7 +2782,7 @@ class ReductionPlan:
         index_coords: bool,
         include_metadata: bool | Sequence[str],
     ) -> Any:
-        xr = _try_import_xarray()
+        xr = _require_xarray()
         if is_dask_collection(da):
             da = da.compute()
         da_ordered, lead_dims = self._order_xarray_for_plan(da)
@@ -2834,7 +2838,7 @@ class ReductionPlan:
         mvf = _validate_min_valid_frac(min_valid_frac)
         if is_xarray_object(data):
             if hasattr(data, "data_vars"):
-                xr = _try_import_xarray()
+                xr = _require_xarray()
                 out_vars: dict[Any, Any] = {}
                 reduced_any = False
                 sdim = len(self.grid_shape)
@@ -2945,7 +2949,7 @@ class ReductionPlan:
         mvf = _validate_min_valid_frac(min_valid_frac)
         if is_xarray_object(data):
             if hasattr(data, "data_vars"):
-                xr = _try_import_xarray()
+                xr = _require_xarray()
                 out_vars: dict[Any, Any] = {}
                 reduced_any = False
                 sdim = len(self.grid_shape)
@@ -4120,7 +4124,7 @@ class Regions:
 
     @property
     def coords(self) -> list[NDArray[np.float64]]:
-        return [self[i].coords for i in self._numbers]
+        return [cast(_OneRegion, self[i]).coords for i in self._numbers]
 
     def __len__(self) -> int:
         return len(self._numbers)
@@ -4340,11 +4344,10 @@ class Regions:
         iso_a3: str | None = None,
     ) -> Regions:
         """Merge selected regions into a single dissolved :class:`Regions` object."""
-        key_list = (
-            [keys]
-            if isinstance(keys, (int, np.integer, str)) and not isinstance(keys, bool)
-            else list(keys)
-        )
+        if isinstance(keys, (int, np.integer, str)) and not isinstance(keys, bool):
+            key_list: list[int | str] = [int(keys) if isinstance(keys, np.integer) else keys]
+        else:
+            key_list = list(cast(Iterable[int | str], keys))
         if not key_list:
             raise ValueError("merge keys must not be empty")
         indices = list(dict.fromkeys(self._resolve_single_key(k) for k in key_list))
@@ -5691,11 +5694,12 @@ class Regions:
                     "max_distance_km must be a non-negative float or None, "
                     f"got {type(max_distance_km).__name__}"
                 )
-            max_dist_val: float | None = float(max_distance_km)
-            if not np.isfinite(max_dist_val) or max_dist_val < 0.0:
+            max_dist_cand = float(max_distance_km)
+            if not np.isfinite(max_dist_cand) or max_dist_cand < 0.0:
                 raise ValueError(
                     f"max_distance_km must be finite and >= 0.0, got {max_distance_km!r}"
                 )
+            max_dist_val: float | None = max_dist_cand
         else:
             max_dist_val = None
 
@@ -6684,7 +6688,9 @@ class Regions:
             )
             lb_use = lb_arr if all_fin else _filter_1d_bounds(lb_arr, lon_fin)
             pb_use = pb_arr if all_fin else _filter_1d_bounds(pb_arr, lat_fin)
-            out_np_dtype = np.float64 if is_f64 else np.float32
+            out_np_dtype: Any = np.float64 if is_f64 else np.float32
+            arr: NDArray[Any]
+            sub: NDArray[Any]
             if not all_fin and (lo_use.size == 0 or la_use.size == 0):
                 keep_indices = [] if drop else list(range(len(self)))
                 arr = np.zeros((len(keep_indices), grid.lat.size, grid.lon.size), dtype=out_np_dtype)
@@ -6752,7 +6758,7 @@ class Regions:
         else:
             if drop:
                 if is_f64:
-                    keep_indices, arr = self._prepared.mask_curvilinear_3d_frac_f64_active(
+                    keep_indices, arr_curv = self._prepared.mask_curvilinear_3d_frac_f64_active(
                         grid.lon,
                         grid.lat,
                         lon_b=lb_arr,
@@ -6763,8 +6769,9 @@ class Regions:
                         use_overlap_resolution=use_ov_res,
                         parallel=parallel,
                     )
+                    arr = arr_curv
                 else:
-                    keep_indices, arr = self._prepared.mask_curvilinear_3d_frac_active(
+                    keep_indices, arr_curv32 = self._prepared.mask_curvilinear_3d_frac_active(
                         grid.lon,
                         grid.lat,
                         lon_b=lb_arr,
@@ -6775,6 +6782,7 @@ class Regions:
                         use_overlap_resolution=use_ov_res,
                         parallel=parallel,
                     )
+                    arr = arr_curv32
             else:
                 keep_indices = list(range(len(self)))
                 if is_f64:
@@ -6790,7 +6798,7 @@ class Regions:
                         parallel=parallel,
                     )
                 else:
-                    arr = self._prepared.mask_curvilinear_3d_frac(
+                    arr_curv32 = self._prepared.mask_curvilinear_3d_frac(
                         grid.lon,
                         grid.lat,
                         lon_b=lb_arr,
@@ -6801,6 +6809,7 @@ class Regions:
                         use_overlap_resolution=use_ov_res,
                         parallel=parallel,
                     )
+                    arr = arr_curv32
 
         if as_numpy is True:
             return arr
@@ -7060,7 +7069,7 @@ class Regions:
         grid_crs: Any = None,
     ) -> Any:
         mvf = _validate_min_valid_frac(min_valid_frac)
-        xr = _try_import_xarray()
+        xr = _require_xarray()
         if not ds.data_vars:
             return xr.Dataset({}, attrs=dict(ds.attrs))
 
@@ -7474,7 +7483,12 @@ class Regions:
 
         if grid.kind == "nd" and grid.spatial_shape is not None:
             n_lead = arr_np.ndim - len(grid.spatial_shape)
-            arr_np = np.reshape(arr_np, (*arr_np.shape[:n_lead], grid.lon.size))
+            reshaped: NDArray[Any] = arr_np.reshape((*arr_np.shape[:n_lead], grid.lon.size))
+            arr_np = (
+                np.asarray(reshaped, dtype=np.float32)
+                if arr_np.dtype == np.float32
+                else np.asarray(reshaped, dtype=np.float64)
+            )
 
         w_norm, cos_lat, eff_frac, eff_area_mode = _normalize_weights_for_grid(
             weights, grid, fractional, area_mode
@@ -8065,7 +8079,7 @@ class Regions:
     ) -> Any:
         mvf = _validate_min_valid_frac(min_valid_frac)
         if is_xarray_object(data) and hasattr(data, "data_vars"):
-            xr = _try_import_xarray()
+            xr = _require_xarray()
             if not data.data_vars:
                 return xr.Dataset({}, attrs=dict(data.attrs))
             out_vars: dict[Any, Any] = {}
@@ -8403,7 +8417,7 @@ class Regions:
             )
 
         if is_xarray_object(eff_data) and hasattr(eff_data, "data_vars"):
-            xr = _try_import_xarray()
+            xr = _require_xarray()
             if not eff_data.data_vars:
                 raw_grid = extract_grid_coords(
                     eff_data if (eff_lon is None and eff_lat is None) else eff_lon,
@@ -8411,25 +8425,25 @@ class Regions:
                     use_cf=use_cf,
                     unstructured=unstructured,
                 )
-                lb_raw, pb_raw = _resolve_grid_bounds(raw_grid, eff_data, lon_b, lat_b, use_cf)
-                grid, wrap, lb_arr, pb_arr = self._prepare_grid_for_regions(
+                lb_empty, pb_empty = _resolve_grid_bounds(raw_grid, eff_data, lon_b, lat_b, use_cf)
+                grid_empty, wrap_empty, lb_arr_empty, pb_arr_empty = self._prepare_grid_for_regions(
                     raw_grid,
                     grid_crs=grid_crs,
                     wrap_lon=wrap_lon,
-                    lon_b=lb_raw,
-                    lat_b=pb_raw,
+                    lon_b=lb_empty,
+                    lat_b=pb_empty,
                     infer_bounds_if_transformed=True,
                 )
-                cell_areas = _compute_grid_cell_areas_km2(grid, lb_arr, pb_arr)
+                cell_areas = _compute_grid_cell_areas_km2(grid_empty, lb_arr_empty, pb_arr_empty)
                 area_plan = self._compile_reducer_from_grid(
-                    grid,
-                    lon_b=lb_arr,
-                    lat_b=pb_arr,
+                    grid_empty,
+                    lon_b=lb_arr_empty,
+                    lat_b=pb_arr_empty,
                     weights=cell_areas,
                     fractional=fractional,
                     area_mode=area_mode,
                     edge_rule=edge_rule,
-                    wrap_lon=wrap,
+                    wrap_lon=wrap_empty,
                     overlap=overlap,
                     pre_validated=True,
                 )
@@ -8500,25 +8514,25 @@ class Regions:
         raw_grid = extract_grid_coords(
             grid_src, eff_lat, use_cf=use_cf, unstructured=unstructured
         )
-        lb_raw, pb_raw = _resolve_grid_bounds(raw_grid, grid_src, lon_b, lat_b, use_cf)
-        grid, wrap, lb_arr, pb_arr = self._prepare_grid_for_regions(
+        lb_raw_d, pb_raw_d = _resolve_grid_bounds(raw_grid, grid_src, lon_b, lat_b, use_cf)
+        grid_d, wrap_d, lb_arr_d, pb_arr_d = self._prepare_grid_for_regions(
             raw_grid,
             grid_crs=grid_crs,
             wrap_lon=wrap_lon,
-            lon_b=lb_raw,
-            lat_b=pb_raw,
+            lon_b=lb_raw_d,
+            lat_b=pb_raw_d,
             infer_bounds_if_transformed=True,
         )
-        cell_areas = _compute_grid_cell_areas_km2(grid, lb_arr, pb_arr)
+        cell_areas = _compute_grid_cell_areas_km2(grid_d, lb_arr_d, pb_arr_d)
         area_plan = self._compile_reducer_from_grid(
-            grid,
-            lon_b=lb_arr,
-            lat_b=pb_arr,
+            grid_d,
+            lon_b=lb_arr_d,
+            lat_b=pb_arr_d,
             weights=cell_areas,
             fractional=fractional,
             area_mode=area_mode,
             edge_rule=edge_rule,
-            wrap_lon=wrap,
+            wrap_lon=wrap_d,
             overlap=overlap,
             pre_validated=True,
         )
@@ -8561,7 +8575,7 @@ class Regions:
         infer_b_xform = bool(fractional or (isinstance(weights, str) and weights.lower() == "area"))
 
         if is_xarray_object(data) and hasattr(data, "data_vars"):
-            xr = _try_import_xarray()
+            xr = _require_xarray()
             if not data.data_vars:
                 return xr.Dataset({}, attrs=dict(data.attrs))
             out_vars: dict[Any, Any] = {}
@@ -9114,7 +9128,7 @@ def flatten_3D_mask(
             out[arr[i]] = int(num)
 
     if is_xr:
-        xr = _try_import_xarray()
+        xr = _require_xarray()
         spatial_dims = tuple(d for d in mask_3D.dims if d != "region")
         spatial_coords = {
             k: v

@@ -14,12 +14,13 @@ import argparse
 import json
 from pathlib import Path
 import sys
+from typing import Any
 
 sys.dont_write_bytecode = True
 
-import shapefile  # type: ignore
-from shapely.geometry import MultiPolygon, Polygon, box, shape  # type: ignore
-from shapely.ops import unary_union  # type: ignore
+import shapefile
+from shapely.geometry import MultiPolygon, Polygon, box, shape
+from shapely.ops import unary_union
 
 DEFAULT_LAND_SHP = (
     Path.home() / ".local/share/cartopy/shapefiles/natural_earth/physical/ne_110m_land.shp"
@@ -105,7 +106,7 @@ def export_world_geom(land_shp: Path, countries_shp: Path, out_js: Path) -> dict
         if g.area >= 6.0:
             border_rings.extend(_extract_poly_rings(g, min_area=6.0, tol=1.15))
 
-    regions_out = []
+    regions_out: list[dict[str, Any]] = []
     for code, label, pred in MACRO_REGION_SPECS:
         parts = [g for rec, g in country_records if pred(rec)]
         if not parts:
