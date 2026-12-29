@@ -7,6 +7,7 @@ pub mod fgb;
 pub mod fractional;
 pub mod geometry;
 pub mod healpix;
+mod overlap;
 pub mod points;
 pub mod polygonize;
 pub mod reduce;
@@ -309,6 +310,15 @@ impl PreparedRegions {
 
     pub fn is_empty(&self) -> bool {
         self.arena.is_empty()
+    }
+
+    /// Returns `true` if any two polygon parts from different regions have a 2D interior
+    /// intersection, using the R-tree spatial index with early exit.
+    pub fn has_overlap(&self) -> bool {
+        if self.len() <= 1 {
+            return false;
+        }
+        self.spatial_index.has_overlap(self.len())
     }
 
     /// Computes a compact 2D `i32` region-index mask (`-1` sentinel outside all regions)

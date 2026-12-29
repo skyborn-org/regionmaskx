@@ -2214,6 +2214,19 @@ impl PyPreparedRegions {
             .collect()
     }
 
+    /// Returns `True` if any two regions have overlapping 2D polygon interiors.
+    fn has_overlap(&self, py: Python<'_>) -> bool {
+        if self.inner.len() <= 1 {
+            return false;
+        }
+        let inner = Arc::clone(&self.inner);
+        if inner.spatial_index().parts().len() > 64 {
+            py.detach(move || inner.has_overlap())
+        } else {
+            inner.has_overlap()
+        }
+    }
+
     /// Returns parts -> rings -> `(lons, lats)` for region at `region_idx`.
     fn ring_coords(&self, region_idx: usize) -> PyResult<RegionRingCoords> {
         let arena = self.inner.arena();

@@ -346,6 +346,7 @@ pub struct RegionSpatialIndex {
     slab_edge_ids: Vec<u32>,
     polar_parts: Vec<u32>,
     global_bbox: Option<BBox>,
+    is_projected: bool,
     spherical_index: OnceLock<SphericalIndex>,
 }
 
@@ -703,6 +704,7 @@ impl RegionSpatialIndex {
             slab_edge_ids,
             polar_parts,
             global_bbox,
+            is_projected: arena_is_projected,
             spherical_index: OnceLock::new(),
         }
     }
@@ -764,6 +766,11 @@ impl RegionSpatialIndex {
     #[inline]
     pub fn global_bbox(&self) -> Option<BBox> {
         self.global_bbox
+    }
+
+    #[inline]
+    pub(crate) fn is_projected(&self) -> bool {
+        self.is_projected
     }
 
     #[inline]
@@ -866,6 +873,46 @@ impl RegionSpatialIndex {
         }
     }
 
+    /// Visits candidate edges of `part` from the Y-slabs covering `[y_min, y_max]`
+    /// (or all part edges when unslabbed), stopping early when `visit` returns `true`.
+    ///
+    /// When `y_min == y_max`, at most one slab is scanned so every edge is visited at most once.
+    #[inline]
+    pub(crate) fn for_each_part_edge_in_y_range<F>(
+        &self,
+        part: &PreparedPart,
+        y_min: f64,
+        y_max: f64,
+        mut visit: F,
+    ) -> bool
+    where
+        F: FnMut(&Edge2D) -> bool,
+    {
+        if y_max < part.bbox.min_lat || y_min > part.bbox.max_lat {
+            return false;
+        }
+        if part.slab_count == 0 {
+            for e in self.part_edges(part) {
+                if visit(e) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        let s0 = (((y_min - part.slab_lat_min) * part.slab_inv_height).floor() as isize)
+            .clamp(0, (part.slab_count - 1) as isize) as usize;
+        let s1 = (((y_max - part.slab_lat_min) * part.slab_inv_height).floor() as isize)
+            .clamp(0, (part.slab_count - 1) as isize) as usize;
+        for s in s0..=s1 {
+            for &e_idx in self.slab_edge_ids(part, s) {
+                if visit(&self.edges[e_idx as usize]) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Returns `true` if any edge (exterior or hole) of `part` intersects the closed box
     /// `[rx0, rx1] × [ry0, ry1]` in unwrapped `(lon, lat)` space.
     pub(crate) fn part_any_edge_intersects_aabb(
@@ -876,36 +923,13 @@ impl RegionSpatialIndex {
         rx1: f64,
         ry1: f64,
     ) -> bool {
-        if part.slab_count == 0 {
-            for e in self.part_edges(part) {
-                if e.y_max < ry0 || e.y_min > ry1 || e.x_max < rx0 || e.x_min > rx1 {
-                    continue;
-                }
-                if segment_intersects_aabb(e.x0, e.y0, e.x1, e.y1, rx0, ry0, rx1, ry1) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        let s0 = (((ry0 - part.slab_lat_min) * part.slab_inv_height).floor() as isize)
-            .clamp(0, (part.slab_count - 1) as isize) as usize;
-        let s1 = (((ry1 - part.slab_lat_min) * part.slab_inv_height).floor() as isize)
-            .clamp(0, (part.slab_count - 1) as isize) as usize;
-        for s in s0..=s1 {
-            let off_idx = (part.slab_offset_start as usize) + s;
-            let start = self.slab_offsets[off_idx] as usize;
-            let end = self.slab_offsets[off_idx + 1] as usize;
-            for &e_idx in &self.slab_edge_ids[start..end] {
-                let e = &self.edges[e_idx as usize];
-                if e.y_max < ry0 || e.y_min > ry1 || e.x_max < rx0 || e.x_min > rx1 {
-                    continue;
-                }
-                if segment_intersects_aabb(e.x0, e.y0, e.x1, e.y1, rx0, ry0, rx1, ry1) {
-                    return true;
-                }
-            }
-        }
-        false
+        self.for_each_part_edge_in_y_range(part, ry0, ry1, |e| {
+            e.y_max >= ry0
+                && e.y_min <= ry1
+                && e.x_max >= rx0
+                && e.x_min <= rx1
+                && segment_intersects_aabb(e.x0, e.y0, e.x1, e.y1, rx0, ry0, rx1, ry1)
+        })
     }
 
     /// Returns candidate edge range or Y-slab indices for `part` at latitude `y`.
@@ -991,5 +1015,15 @@ impl RegionSpatialIndex {
             PoleMode::Both => ((crossings_above & 1) == 1) || ((crossings_below & 1) == 1),
             PoleMode::None => false,
         }
+    }
+
+    /// Returns `true` if any two polygon parts belonging to **different** regions have a
+    /// non-empty 2D interior intersection (positive-area overlap), using the R-tree to prune
+    /// candidate pairs and exiting early on the first confirmed overlap.
+    ///
+    /// Adjacent polygons that only touch along shared edges or vertices return `false`.
+    /// Accounts for holes, geographic `360°` antimeridian wrapping, and polar-cap parts.
+    pub fn has_overlap(&self, n_regions: usize) -> bool {
+        crate::overlap::has_overlap(self, n_regions)
     }
 }
