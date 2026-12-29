@@ -3547,3 +3547,307 @@ fn test_fgb_write_read_and_bbox_pushdown() {
     assert!(write_fgb_polygons(&features, None, 1).is_err());
     assert!(read_fgb_bytes(b"not_fgb!", None).is_err());
 }
+
+#[test]
+fn test_curvilinear_tile_preclip_exact_parity_across_modes_and_edges() {
+    let mut b = RegionArenaBuilder::new();
+
+    // 0: High-vertex concave coastal polygon with an interior hole
+    let n_v = 600usize;
+    let mut ext_x = Vec::with_capacity(n_v + 1);
+    let mut ext_y = Vec::with_capacity(n_v + 1);
+    for i in 0..n_v {
+        let th = 2.0 * std::f64::consts::PI * (i as f64) / (n_v as f64);
+        let r = 1.0 + 0.22 * (5.0 * th).sin() + 0.11 * (17.0 * th).cos();
+        ext_x.push(-35.0 + 28.0 * r * th.cos());
+        ext_y.push(15.0 + 22.0 * r * th.sin());
+    }
+    ext_x.push(ext_x[0]);
+    ext_y.push(ext_y[0]);
+
+    let hole_x = vec![-42.0, -28.0, -28.0, -42.0, -42.0];
+    let hole_y = vec![8.0, 8.0, 22.0, 22.0, 8.0];
+    b.push_region(
+        0,
+        "CoastalWithHole",
+        "CH",
+        None,
+        &[(&ext_x, &ext_y, vec![(hole_x.as_slice(), hole_y.as_slice())])],
+    )
+    .unwrap();
+
+    // 1: Multi-part region with edges exactly collinear with 8x8 tile boundaries
+    // On a 24x32 grid over [-120, 120] x [-80, 80], tile boundaries fall at
+    // lon = -120 + 8*7.5 = -60, 0, 60 and lat = -80 + 8*(160/24) = -80 + 53.333...
+    b.push_region(
+        1,
+        "MultiPartCollinear",
+        "MP",
+        None,
+        &[
+            (
+                &[0.0, 60.0, 60.0, 0.0, 0.0],
+                &[-40.0, -40.0, 10.0, 10.0, -40.0],
+                vec![],
+            ),
+            (
+                &[75.0, 105.0, 105.0, 75.0, 75.0],
+                &[20.0, 20.0, 45.0, 45.0, 20.0],
+                vec![],
+            ),
+        ],
+    )
+    .unwrap();
+
+    // 2: North polar cap
+    b.push_region(
+        2,
+        "Arctic",
+        "AR",
+        None,
+        &[(
+            &[-180.0, -90.0, 0.0, 90.0, 170.0],
+            &[68.0, 72.0, 66.0, 70.0, 68.0],
+            vec![],
+        )],
+    )
+    .unwrap();
+
+    // 3: South polar cap
+    b.push_region(
+        3,
+        "Antarctica",
+        "AQ",
+        None,
+        &[(
+            &[-180.0, -90.0, 0.0, 90.0, 170.0],
+            &[-68.0, -72.0, -66.0, -70.0, -68.0],
+            vec![],
+        )],
+    )
+    .unwrap();
+
+    // 4: Disjoint region outside grid (verifies active-region drop=True)
+    b.push_region(
+        4,
+        "Disjoint",
+        "DJ",
+        None,
+        &[(
+            &[150.0, 155.0, 155.0, 150.0, 150.0],
+            &[-10.0, -10.0, -5.0, -5.0, -10.0],
+            vec![],
+        )],
+    )
+    .unwrap();
+
+    let regions = PreparedRegions::new(b.build()).unwrap();
+    let n_regions = regions.len();
+
+    // Build a 24x32 curvilinear grid covering non-straddling and antimeridian-straddling tiles
+    // plus a 0..360 wrapped grid.
+    let n_lat = 24usize;
+    let n_lon = 32usize;
+    let n_cells = n_lat * n_lon;
+    let b_rows = n_lat + 1;
+    let b_cols = n_lon + 1;
+
+    let make_grid = |lon_start: f64, lon_end: f64, warp: bool| -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+        let mut lon_b = Vec::with_capacity(b_rows * b_cols);
+        let mut lat_b = Vec::with_capacity(b_rows * b_cols);
+        for r in 0..b_rows {
+            let v = -85.0 + 170.0 * (r as f64) / (n_lat as f64);
+            for c in 0..b_cols {
+                let u = lon_start + (lon_end - lon_start) * (c as f64) / (n_lon as f64);
+                let (x, y) = if warp {
+                    (
+                        u + 1.2 * (v * 0.05).sin(),
+                        (v + 0.8 * (u * 0.03).cos()).clamp(-89.5, 89.5),
+                    )
+                } else {
+                    (u, v)
+                };
+                lon_b.push(x);
+                lat_b.push(y);
+            }
+        }
+        let mut quads = Vec::with_capacity(n_cells * 8);
+        for r in 0..n_lat {
+            for c in 0..n_lon {
+                let i00 = r * b_cols + c;
+                let i01 = i00 + 1;
+                let i10 = (r + 1) * b_cols + c;
+                let i11 = i10 + 1;
+                quads.extend_from_slice(&[
+                    lon_b[i00], lat_b[i00], lon_b[i01], lat_b[i01], lon_b[i11], lat_b[i11],
+                    lon_b[i10], lat_b[i10],
+                ]);
+            }
+        }
+        (lon_b, lat_b, quads)
+    };
+
+    let grids = [
+        // Exact tile-boundary collinear grid
+        make_grid(-120.0, 120.0, false),
+        // Warped 0..360 curvilinear grid (tests wrap_lon shifts)
+        make_grid(200.0, 440.0, true),
+    ];
+
+    let data: Vec<f64> = (0..n_cells)
+        .map(|i| 1.0 + ((i % 29) as f64) * 0.5)
+        .collect();
+
+    for (lon_b, lat_b, quads) in &grids {
+        for area_mode in [AreaMode::Planar, AreaMode::Spherical] {
+            for parallel in [false, true] {
+                let opts = MaskOptions {
+                    area_mode,
+                    wrap_lon: true,
+                    parallel,
+                    ..Default::default()
+                };
+
+                // Reference: unclipped per-quad evaluation via mask_quads_3d_frac_f64_into
+                let mut ref_frac = vec![0.0f64; n_regions * n_cells];
+                regionmaskx_core::fractional::mask_quads_3d_frac_f64_into(
+                    &regions,
+                    quads,
+                    n_cells,
+                    opts,
+                    &mut ref_frac,
+                )
+                .unwrap();
+
+                // 1. Tile-clipped 3D f64 fractional mask
+                let got_frac = regionmaskx_core::fractional::mask_curvilinear_3d_frac_f64(
+                    &regions,
+                    lon_b,
+                    lat_b,
+                    (n_lat, n_lon),
+                    opts,
+                )
+                .unwrap();
+                let mut max_diff = 0.0f64;
+                for (a, b) in got_frac.iter().zip(ref_frac.iter()) {
+                    max_diff = max_diff.max((a - b).abs());
+                }
+                assert!(
+                    max_diff <= 1e-12,
+                    "tile-clipped 3D frac mismatch ({area_mode:?}, par={parallel}): max_diff={max_diff}"
+                );
+
+                // 2. Active-region detection + packed 3D f64 mask
+                let (act, packed) =
+                    regionmaskx_core::fractional::mask_curvilinear_3d_frac_f64_active(
+                        &regions,
+                        lon_b,
+                        lat_b,
+                        (n_lat, n_lon),
+                        opts,
+                    )
+                    .unwrap();
+                let expected_act: Vec<usize> = (0..n_regions)
+                    .filter(|&r| {
+                        ref_frac[r * n_cells..(r + 1) * n_cells]
+                            .iter()
+                            .any(|&v| v > 0.0)
+                    })
+                    .collect();
+                assert_eq!(act, expected_act);
+                for (ai, &r) in act.iter().enumerate() {
+                    for c in 0..n_cells {
+                        let d = (packed[ai * n_cells + c] - ref_frac[r * n_cells + c]).abs();
+                        assert!(d <= 1e-12, "packed active frac mismatch r={r} c={c} d={d}");
+                    }
+                }
+
+                // 3. 2D i32 min_frac mask
+                let min_frac = 0.35;
+                let mut got_i32 = vec![-1i32; n_cells];
+                regionmaskx_core::fractional::mask_curvilinear_i32_min_frac_into(
+                    &regions,
+                    lon_b,
+                    lat_b,
+                    (n_lat, n_lon),
+                    min_frac,
+                    opts,
+                    &mut got_i32,
+                )
+                .unwrap();
+                for c in 0..n_cells {
+                    let expected = (0..n_regions)
+                        .find(|&r| ref_frac[r * n_cells + c] >= min_frac)
+                        .map_or(-1i32, |r| r as i32);
+                    assert_eq!(
+                        got_i32[c], expected,
+                        "2D min_frac mismatch at cell {c} ({area_mode:?}, par={parallel})"
+                    );
+                }
+
+                // 4. 3D bool min_frac active mask
+                let (act_mf, packed_mf) =
+                    regionmaskx_core::fractional::mask_curvilinear_3d_bool_min_frac_active(
+                        &regions,
+                        lon_b,
+                        lat_b,
+                        (n_lat, n_lon),
+                        min_frac,
+                        opts,
+                    )
+                    .unwrap();
+                let expected_act_mf: Vec<usize> = (0..n_regions)
+                    .filter(|&r| {
+                        ref_frac[r * n_cells..(r + 1) * n_cells]
+                            .iter()
+                            .any(|&v| v >= min_frac)
+                    })
+                    .collect();
+                assert_eq!(act_mf, expected_act_mf);
+                for (ai, &r) in act_mf.iter().enumerate() {
+                    for c in 0..n_cells {
+                        let exp = u8::from(ref_frac[r * n_cells + c] >= min_frac);
+                        assert_eq!(packed_mf[ai * n_cells + c], exp);
+                    }
+                }
+
+                // 5. ReductionPlan::build_curvilinear_frac (cos_lat = false, use_cell_area = false)
+                let plan = ReductionPlan::build_curvilinear_frac(
+                    &regions,
+                    lon_b,
+                    lat_b,
+                    (n_lat, n_lon),
+                    None,
+                    false,
+                    false,
+                    opts,
+                )
+                .unwrap();
+                let got_means = plan
+                    .reduce_f64(&data, 1, ReductionKind::Mean, parallel)
+                    .unwrap();
+                for r in 0..n_regions {
+                    let mut num = 0.0;
+                    let mut den = 0.0;
+                    for c in 0..n_cells {
+                        let w = ref_frac[r * n_cells + c];
+                        if w > 0.0 {
+                            num += w * data[c];
+                            den += w;
+                        }
+                    }
+                    if den == 0.0 {
+                        assert!(got_means[r].is_nan());
+                    } else {
+                        let exp_mean = num / den;
+                        assert!(
+                            (got_means[r] - exp_mean).abs() <= 1e-12,
+                            "reduction mean mismatch r={r}: got={} exp={exp_mean}",
+                            got_means[r]
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
