@@ -279,6 +279,7 @@
       'status.copied': 'Copied to clipboard',
       'aria.themeToggle': 'Toggle color theme',
       'aria.langSwitch': 'Language switcher',
+      'aria.mobileNav': 'Toggle navigation menu',
       'aria.codeTabs': 'Code examples',
       'aria.catalogFilters': 'Dataset category filter',
       'aria.datasetSearch': 'Filter offline datasets',
@@ -375,6 +376,7 @@
       'status.copied': '已复制到剪贴板',
       'aria.themeToggle': '切换深浅色主题',
       'aria.langSwitch': '语言切换',
+      'aria.mobileNav': '切换导航菜单',
       'aria.codeTabs': '代码示例',
       'aria.catalogFilters': '数据集分类筛选',
       'aria.datasetSearch': '筛选内置离线数据集',
@@ -577,6 +579,14 @@
       }
     }
 
+    var ariaNodes = document.querySelectorAll('[data-i18n-aria]');
+    for (var a = 0; a < ariaNodes.length; a++) {
+      var ariaKey = ariaNodes[a].getAttribute('data-i18n-aria');
+      if (dict[ariaKey] !== undefined) {
+        ariaNodes[a].setAttribute('aria-label', dict[ariaKey]);
+      }
+    }
+
     var enBtn = document.getElementById('lang-en');
     var zhBtn = document.getElementById('lang-zh');
     if (enBtn && zhBtn) {
@@ -586,35 +596,11 @@
       zhBtn.setAttribute('aria-pressed', state.lang === 'zh' ? 'true' : 'false');
     }
 
-    var themeBtn = document.getElementById('theme-toggle');
-    if (themeBtn && dict['aria.themeToggle']) {
-      themeBtn.setAttribute('aria-label', dict['aria.themeToggle']);
-    }
-    var langGroup = enBtn ? enBtn.parentNode : null;
-    if (langGroup && dict['aria.langSwitch']) {
-      langGroup.setAttribute('aria-label', dict['aria.langSwitch']);
-    }
-    var codeTabsEl = document.querySelector('.code-tabs');
-    if (codeTabsEl && dict['aria.codeTabs']) {
-      codeTabsEl.setAttribute('aria-label', dict['aria.codeTabs']);
-    }
-    var catalogFiltersEl = document.querySelector('.catalog-filters');
-    if (catalogFiltersEl && dict['aria.catalogFilters']) {
-      catalogFiltersEl.setAttribute('aria-label', dict['aria.catalogFilters']);
-    }
-    var benchGroup = document.querySelector('#bench-explorer .seg-group');
-    if (benchGroup && dict['aria.benchMode']) {
-      benchGroup.setAttribute('aria-label', dict['aria.benchMode']);
-    }
-
     var searchEl = document.getElementById('dataset-search');
     if (searchEl) {
       searchEl.placeholder = state.lang === 'zh'
         ? '搜索数据集（如 ar6、htap、countries）...'
         : 'Filter datasets (e.g. ar6, htap, countries)...';
-      if (dict['aria.datasetSearch']) {
-        searchEl.setAttribute('aria-label', dict['aria.datasetSearch']);
-      }
     }
 
     renderCodeTab(state.tab);
@@ -656,13 +642,18 @@
     }
   }
 
+  var statusTimer = 0;
   function announceStatus(msg) {
     var el = document.getElementById('a11y-status');
     if (!el || !msg) {
       return;
     }
+    if (statusTimer) {
+      window.clearTimeout(statusTimer);
+    }
     el.textContent = '';
-    window.setTimeout(function () {
+    statusTimer = window.setTimeout(function () {
+      statusTimer = 0;
       el.textContent = msg;
     }, 20);
   }
