@@ -10,9 +10,12 @@ on:
         type: boolean
         default: false
 
+concurrency:
+  group: upstream-sync-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 env:
   PYTHONDONTWRITEBYTECODE: "1"
@@ -76,15 +79,42 @@ jobs:
         run: |
           set -euo pipefail
           RUSTFLAGS="-D warnings" cargo test --release --workspace
-          python3 -B -m pip install --no-cache-dir ruff numpy pytest maturin
-          ruff check src tests tools
+          python3 -B -m pip install --no-cache-dir "ruff==0.17.6" numpy pytest "maturin>=1.0,<2.0"
+          ruff check --no-cache src tests tools
+          ruff format --check --no-cache src tests tools
           maturin build --release --out "$RUNNER_TEMP/wheels" -i "$(command -v python3)"
           WHL=$(find "$RUNNER_TEMP/wheels" -name 'regionmaskx-*.whl' | head -n 1)
           python3 -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
           python3 -B -m pytest -p no:cacheprovider -v tests/
 
-      - name: Open or update upstream region pack PR
+      - name: Upload compiled RMXR v2 region pack artifact
         if: inputs.dry_run != true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: builtin-regions-rmx
+          path: rust/regionmaskx-registry/assets/builtin-regions.rmx.zst
+          if-no-files-found: error
+
+  open-pr:
+    needs: sync
+    if: inputs.dry_run != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download compiled RMXR v2 region pack artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: builtin-regions-rmx
+          path: rust/regionmaskx-registry/assets
+
+      - name: Open or update upstream region pack PR
         uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
         with:
           branch: chore/sync-region-packs
@@ -97,7 +127,7 @@ jobs:
             Automated monthly synchronization of upstream IPCC AR6 WGI v4 and Natural Earth (`v5.1.2` / `v5.0.0`) boundary packs.
 
             - Compiled `rust/regionmaskx-registry/assets/builtin-regions.rmx.zst` in **RMXR v2** format (`<= 1.5 MiB` budget verified)
-            - Verified `cargo test --release --workspace`, `ruff check`, and `pytest -p no:cacheprovider`
+            - Verified `cargo test --release --workspace`, `ruff check`, `ruff format --check`, and `pytest -p no:cacheprovider`
           labels: |
             dependencies
             upstream-sync

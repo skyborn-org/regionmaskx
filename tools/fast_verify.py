@@ -60,10 +60,12 @@ GLOBAL_TRIGGER_GLOBS: tuple[str, ...] = (
     "Cargo.toml",
     "Cargo.lock",
     "clippy.toml",
+    "deny.toml",
     "pyproject.toml",
     ".cargo/*",
     ".cargo/**",
     ".github/workflows/ci.yml",
+    "tools/fast_verify.py",
 )
 
 FULL_RUST_OS_MATRIX: tuple[str, ...] = (
@@ -532,6 +534,7 @@ def build_hygiene_commands(
     guardrail_argv.extend(["--cpd", "--cpd-threshold", CPD_THRESHOLD])
     if cpd_summary is not None:
         guardrail_argv.extend(["--cpd-summary", str(cpd_summary)])
+    specs.append(CommandSpec(argv=(py_exe, "-B", "tools/check_contrast.py")))
     specs.append(CommandSpec(argv=tuple(guardrail_argv)))
     return specs
 
