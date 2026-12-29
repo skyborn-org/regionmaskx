@@ -326,8 +326,7 @@ def plot_regions_axes(
 
     pc = PolyCollection(segments, closed=True, **lk)
     ax.add_collection(pc)
-    if ax_proj is None:
-        ax.autoscale_view()
+    ax.autoscale_view()
 
     if add_label:
         _draw_labels(
@@ -335,7 +334,7 @@ def plot_regions_axes(
             regions,
             label=label,
             text_kws=text_kws,
-            transform=data_crs,
+            transform=line_crs,
             label_offset=label_offset,
             label_multipolygon=label_multipolygon,
         )
@@ -396,7 +395,17 @@ def plot_regions_cartopy(
         if hasattr(ax, "set_global"):
             ax.set_global()
 
-    max_deg = _resolve_tolerance(tolerance, getattr(ax, "projection", None), data_crs)
+    lk = _normalize_line_kws(
+        {
+            "edgecolors": "0.15",
+            "facecolors": "none",
+            "linewidths": 0.9,
+            "transform": data_crs,
+        },
+        line_kws,
+    )
+    line_crs = lk.get("transform", data_crs)
+    max_deg = _resolve_tolerance(tolerance, getattr(ax, "projection", None), line_crs)
 
     if (add_ocean or add_land) and hasattr(ax, "add_feature"):
         cfeature = import_optional_dependency(
@@ -424,17 +433,9 @@ def plot_regions_cartopy(
         ax.coastlines(**ckws)
 
     segments, _ = _build_closed_segments(regions, max_deg=max_deg)
-    lk = _normalize_line_kws(
-        {
-            "edgecolors": "0.15",
-            "facecolors": "none",
-            "linewidths": 0.9,
-            "transform": data_crs,
-        },
-        line_kws,
-    )
     pc = PolyCollection(segments, closed=True, **lk)
     ax.add_collection(pc)
+    ax.autoscale_view()
 
     if add_label:
         _draw_labels(
@@ -442,7 +443,7 @@ def plot_regions_cartopy(
             regions,
             label=label,
             text_kws=text_kws,
-            transform=data_crs,
+            transform=line_crs,
             label_offset=label_offset,
             label_multipolygon=label_multipolygon,
         )

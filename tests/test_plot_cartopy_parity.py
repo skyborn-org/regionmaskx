@@ -426,12 +426,41 @@ def test_plot_regions_positional_ax_and_geoaxes_transforms() -> None:
     finally:
         plt.close(fig)
 
-    # Explicit line_kws["transform"] override is preserved instead of forcing PlateCarree().
+    # Explicit line_kws["transform"] override applies to both outlines and labels, while
+    # explicit text_kws["transform"] still takes precedence for labels.
     fig, geo_ax_lk = plt.subplots(subplot_kw={"projection": ccrs.Robinson()})
     try:
-        r.plot_regions(geo_ax_lk, line_kws={"transform": custom_crs}, add_label=False)
+        r.plot_regions(geo_ax_lk, line_kws={"transform": custom_crs})
         expected_custom_tr = custom_crs._as_mpl_transform(geo_ax_lk)
         assert geo_ax_lk.collections[0].get_transform() == expected_custom_tr
+        assert len(geo_ax_lk.texts) == 2
+        for txt in geo_ax_lk.texts:
+            assert txt.get_transform() == expected_custom_tr
+    finally:
+        plt.close(fig)
+
+    other_crs = ccrs.PlateCarree(central_longitude=90.0)
+    fig, geo_ax_split = plt.subplots(subplot_kw={"projection": ccrs.Robinson()})
+    try:
+        r.plot_regions(
+            geo_ax_split,
+            line_kws={"transform": custom_crs},
+            text_kws={"transform": other_crs},
+        )
+        assert geo_ax_split.collections[0].get_transform() == custom_crs._as_mpl_transform(geo_ax_split)
+        for txt in geo_ax_split.texts:
+            assert txt.get_transform() == other_crs._as_mpl_transform(geo_ax_split)
+    finally:
+        plt.close(fig)
+
+    # Cartopy plot() also synchronizes line_kws["transform"] with label transforms.
+    fig, geo_ax_plot_lk = plt.subplots(subplot_kw={"projection": ccrs.Robinson()})
+    try:
+        r.plot(ax=geo_ax_plot_lk, add_coastlines=False, line_kws={"transform": custom_crs})
+        expected_custom_tr = custom_crs._as_mpl_transform(geo_ax_plot_lk)
+        assert geo_ax_plot_lk.collections[0].get_transform() == expected_custom_tr
+        for txt in geo_ax_plot_lk.texts:
+            assert txt.get_transform() == expected_custom_tr
     finally:
         plt.close(fig)
 
@@ -521,6 +550,39 @@ def test_plot_regions_preserves_geoaxes_extent_and_autoscales_plain_axes() -> No
         r.plot_regions(ax_rob, add_label=False)
         np.testing.assert_allclose(ax_rob.get_xlim(), before_xlim, rtol=1e-6)
         np.testing.assert_allclose(ax_rob.get_ylim(), before_ylim, rtol=1e-6)
+    finally:
+        plt.close(fig)
+
+    # Fresh Cartopy GeoAxes without prior set_extent/set_global autoscales to encompass regions.
+    for proj in (
+        ccrs.PlateCarree(),
+        ccrs.Robinson(),
+        ccrs.LambertConformal(central_longitude=10.0, central_latitude=15.0),
+    ):
+        fig, fresh_ax = plt.subplots(subplot_kw={"projection": proj})
+        try:
+            r.plot_regions(fresh_ax, add_label=False)
+            xlim = fresh_ax.get_xlim()
+            ylim = fresh_ax.get_ylim()
+            assert not (np.allclose(xlim, (0.0, 1.0)) and np.allclose(ylim, (0.0, 1.0)))
+            sample_lons = np.array([-20.0, 0.0, 10.0, 30.0, 44.0], dtype=np.float64)
+            sample_lats = np.array([10.0, 30.0, 0.0, 20.0, 4.0], dtype=np.float64)
+            pts = proj.transform_points(ccrs.PlateCarree(), sample_lons, sample_lats)
+            assert xlim[0] <= float(np.min(pts[:, 0])) + 1e-6
+            assert xlim[1] >= float(np.max(pts[:, 0])) - 1e-6
+            assert ylim[0] <= float(np.min(pts[:, 1])) + 1e-6
+            assert ylim[1] >= float(np.max(pts[:, 1])) - 1e-6
+        finally:
+            plt.close(fig)
+
+    # Fresh Cartopy GeoAxes passed to plot(ax=..., add_coastlines=False) also autoscales cleanly.
+    fig, fresh_plot_ax = plt.subplots(subplot_kw={"projection": ccrs.PlateCarree()})
+    try:
+        r.plot(ax=fresh_plot_ax, add_coastlines=False, add_label=False)
+        xlim = fresh_plot_ax.get_xlim()
+        ylim = fresh_plot_ax.get_ylim()
+        assert xlim[0] <= -20.0 and xlim[1] >= 44.0
+        assert ylim[0] <= 0.0 and ylim[1] >= 30.0
     finally:
         plt.close(fig)
 
