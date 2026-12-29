@@ -1,0 +1,33 @@
+WEBVTT
+
+00:00:00.000 --> 00:00:04.500
+[Bright glass-marimba chime opens an uplifting 128 BPM D-major marimba, electric-piano pad, and soft pulse-kick groove]
+regionmaskx launch reel: pure-Rust spatial masking and fused zonal statistics with zero GDAL or GEOS dependencies.
+
+00:00:04.500 --> 00:00:06.800
+[Harmonic transition chime with warm bass, brushed shaker, and crisp woodblock ticks]
+Isometric four-layer stack expands: Layer 1 Natural Earth 110m coastlines and 16 offline RMXR v2 region packs (< 0.6 ms decode).
+
+00:00:06.800 --> 00:00:09.000
+[Glass chime accented by sparkling plucked-synth arpeggios]
+Layer 2 morphs from regular lat-lon to curvilinear tripolar grids; Layer 3 runs parallel Rust 8x8 tile sweeps and Sutherland-Hodgman mask_3D_frac weights.
+
+00:00:09.000 --> 00:00:11.500
+[Rising transition chime over rhythmic marimba and plucked synth]
+Layer 4 reveals the nested HEALPix quadtree (12.58M cells, zero lon/lat allocation) alongside live ReductionPlan zonal statistics.
+
+00:00:11.500 --> 00:00:14.060
+[Bright chime and fuller pulse kick as layers compress together]
+One fused pass with zero 3D intermediate allocation.
+
+00:00:14.060 --> 00:00:17.500
+[High chime accent and bright D-major harmonic lift]
+Multi-core Linux benchmarks: 2,070x faster Ensemble AR6 mean, 27.2x less RAM, 245x faster mask_3D_frac, and 507 ms HEALPix zoom=10.
+
+00:00:17.500 --> 00:00:20.625
+[Transition chime into warm marimba and upright bass groove]
+One-line drop-in migration: import regionmaskx as regionmask — pip install regionmaskx.
+
+00:00:20.625 --> 00:00:22.500
+[Soft settling chime as percussion eases off into a gentle D-major fade-out]
+Seamless loop return to regionmaskx emblem.

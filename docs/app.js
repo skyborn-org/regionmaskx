@@ -223,7 +223,17 @@
       'hero.meta': 'APACHE-2.0 · &lt; 4 MIB WHEEL · MACOS · LINUX · WINDOWS',
       'hero.reelLabel': 'LAUNCH REEL · 1080P60',
       'hero.reelMeta': '22.50 S · SOUND ON VIA CONTROLS',
+      'hero.videoLabel': 'regionmaskx launch reel: pure-Rust spatial masking and fused zonal statistics walkthrough',
       'hero.reelCap': 'Natural Earth 110m vector regions, curvilinear tripolar grids, Sutherland–Hodgman 8×8 fractional clipping, Gorski nested HEALPix quadtree (12.58M cells in 507 ms), 16 offline RMXR v2 datasets, and up to 2,070× faster AR6 zonal statistics.',
+      'hero.transcriptSummary': 'VIDEO TRANSCRIPT &amp; AUDIO CUES',
+      'hero.transcriptBody':
+        '<p><span class="promo-transcript__time">00:00–00:04</span>[Bright glass-marimba chime opens an uplifting 128 BPM D-major marimba, electric-piano pad, and soft pulse-kick groove] regionmaskx launch reel: pure-Rust spatial masking and fused zonal statistics with zero GDAL or GEOS dependencies.</p>' +
+        '<p><span class="promo-transcript__time">00:04–00:06</span>[Harmonic transition chime with warm bass, brushed shaker, and woodblock ticks] Isometric four-layer stack expands: Layer 1 Natural Earth 110m coastlines and 16 offline RMXR v2 region packs (&lt; 0.6 ms decode).</p>' +
+        '<p><span class="promo-transcript__time">00:06–00:09</span>[Glass chime accented by sparkling plucked-synth arpeggios] Layer 2 morphs from regular lat-lon to curvilinear tripolar grids; Layer 3 runs parallel Rust 8×8 tile sweeps and Sutherland–Hodgman mask_3D_frac weights.</p>' +
+        '<p><span class="promo-transcript__time">00:09–00:11</span>[Rising transition chime over rhythmic marimba and plucked synth] Layer 4 reveals the nested HEALPix quadtree (12.58M cells, zero lon/lat allocation) alongside live ReductionPlan zonal statistics.</p>' +
+        '<p><span class="promo-transcript__time">00:11–00:14</span>[Bright chime and fuller pulse kick as layers compress] One fused pass with zero 3D intermediate allocation.</p>' +
+        '<p><span class="promo-transcript__time">00:14–00:17</span>[High chime accent and bright D-major harmonic lift] Multi-core Linux benchmarks: 2,070× faster Ensemble AR6 mean, 27.2× less RAM, 245× faster mask_3D_frac, and 507 ms HEALPix zoom=10.</p>' +
+        '<p><span class="promo-transcript__time">00:17–00:22</span>[Transition chime, warm marimba groove, and soft settling chime fade-out] One-line drop-in migration: import regionmaskx as regionmask — pip install regionmaskx, returning seamlessly to the regionmaskx emblem.</p>',
       'eye.highlights': '02 / HIGHLIGHTS',
       'eye.highlightsMeta': 'ZERO C LIBS · 13.6 MS IMPORT',
       'hl.title': 'Built for <span class="accent">climate scale.</span>',
@@ -312,7 +322,17 @@
       'hero.meta': 'APACHE-2.0 · &lt; 4 MIB 轮子 · MACOS · LINUX · WINDOWS',
       'hero.reelLabel': '发布宣传片 · 1080P60',
       'hero.reelMeta': '22.50 秒 · 播放器内开启原声',
+      'hero.videoLabel': 'regionmaskx 发布宣传片：纯 Rust 空间掩膜与融合区域统计导览',
       'hero.reelCap': 'Natural Earth 110m 矢量分区、曲线三极网格、Sutherland–Hodgman 8×8 解析分数裁剪、Gorski 嵌套 HEALPix 四叉树（1258 万格点仅 507 ms）、16 套 RMXR v2 离线分区及 AR6 融合统计 2,070× 加速。',
+      'hero.transcriptSummary': '视频文字稿与音效提示',
+      'hero.transcriptBody':
+        '<p><span class="promo-transcript__time">00:00–00:04</span>[清澈玻璃马林巴钟声开启 128 BPM D 大调马林巴、电钢琴铺底与柔和脉冲底鼓] regionmaskx 发布宣传片：纯 Rust 空间掩膜与融合区域统计，零 GDAL 或 GEOS 依赖。</p>' +
+        '<p><span class="promo-transcript__time">00:04–00:06</span>[和声过渡钟声伴随温暖低音、轻柔沙锤与清脆木鱼节拍] 等轴测四层架构展开：第一层 Natural Earth 110m 海岸线与 16 套离线 RMXR v2 分区数据包（冷解码 &lt; 0.6 ms）。</p>' +
+        '<p><span class="promo-transcript__time">00:06–00:09</span>[玻璃钟声配以明亮拨弦合成器琶音] 第二层从规则经纬网格平滑形变为曲线三极网格；第三层执行并行 Rust 8×8 分块扫描与 Sutherland–Hodgman mask_3D_frac 面积权重。</p>' +
+        '<p><span class="promo-transcript__time">00:09–00:11</span>[上扬过渡钟声叠加律动马林巴与拨弦合成器] 第四层呈现嵌套 HEALPix 四叉树（1258 万格点、零经纬度分配）以及 ReductionPlan 实时区域统计。</p>' +
+        '<p><span class="promo-transcript__time">00:11–00:14</span>[明亮钟声与饱满脉冲底鼓响起，四层结构压缩融合] 单次融合遍历，零三维中间数组分配。</p>' +
+        '<p><span class="promo-transcript__time">00:14–00:17</span>[高音钟声重音与明亮 D 大调和声抬升] 多核 Linux 基准实测：AR6 集合均值提速 2,070×、内存降低 27.2×、mask_3D_frac 提速 245×、HEALPix zoom=10 仅 507 ms。</p>' +
+        '<p><span class="promo-transcript__time">00:17–00:22</span>[过渡钟声、温暖马林巴律动与柔和收尾钟声淡出] 一行代码无缝迁移：import regionmaskx as regionmask — pip install regionmaskx，平滑循环返回 regionmaskx 徽标。</p>',
       'eye.highlights': '02 / 核心特性',
       'eye.highlightsMeta': '零 C 依赖 · 13.6 MS 冷导入',
       'hl.title': '专为<span class="accent">海量气候网格</span>而生。',
@@ -541,6 +561,41 @@
     }).join('');
   }
 
+  function syncPromoVideoLanguage(lang) {
+    var targetLang = lang === 'zh' ? 'zh-CN' : 'en';
+    var dict = I18N[lang === 'zh' ? 'zh' : 'en'];
+    var videos = document.querySelectorAll('video.promo-video');
+    for (var v = 0; v < videos.length; v++) {
+      var video = videos[v];
+      if (dict && dict['hero.videoLabel']) {
+        video.setAttribute('aria-label', dict['hero.videoLabel']);
+      }
+      var trackEls = video.querySelectorAll('track[kind="captions"]');
+      for (var t = 0; t < trackEls.length; t++) {
+        trackEls[t].default = trackEls[t].srclang === targetLang;
+      }
+      var textTracks = video.textTracks;
+      if (!textTracks || !textTracks.length) {
+        continue;
+      }
+      var hasShowing = false;
+      for (var i = 0; i < textTracks.length; i++) {
+        if ((textTracks[i].kind === 'captions' || textTracks[i].kind === 'subtitles') && textTracks[i].mode === 'showing') {
+          hasShowing = true;
+          break;
+        }
+      }
+      if (hasShowing) {
+        for (var j = 0; j < textTracks.length; j++) {
+          var tr = textTracks[j];
+          if (tr.kind === 'captions' || tr.kind === 'subtitles') {
+            tr.mode = tr.language === targetLang ? 'showing' : 'disabled';
+          }
+        }
+      }
+    }
+  }
+
   function applyLanguage(lang) {
     state.lang = lang === 'zh' ? 'zh' : 'en';
     document.documentElement.lang = state.lang === 'zh' ? 'zh-CN' : 'en';
@@ -571,9 +626,12 @@
         : 'Filter datasets (e.g. ar6, htap, countries)...';
     }
 
+    syncPromoVideoLanguage(state.lang);
     renderCodeTab(state.tab);
     renderCatalog();
     updateRulerLabelsLanguage();
+    updateSectionMarks();
+    updateRuler();
   }
 
   function renderCodeTab(tabName) {
@@ -1317,6 +1375,14 @@
       copyInstallBtn.addEventListener('click', function () {
         var cmd = document.getElementById('install-cmd');
         copyWithFeedback(copyInstallBtn, cmd ? cmd.textContent : 'pip install regionmaskx');
+      });
+    }
+
+    var transcripts = document.querySelectorAll('.promo-transcript');
+    for (var td = 0; td < transcripts.length; td++) {
+      transcripts[td].addEventListener('toggle', function () {
+        updateSectionMarks();
+        updateRuler();
       });
     }
 

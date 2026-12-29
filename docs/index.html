@@ -101,12 +101,34 @@
               <span class="hud-label" data-i18n="hero.reelLabel">LAUNCH REEL · 1080P60</span>
               <span class="hud-label promo-stage__meta" data-i18n="hero.reelMeta">22.50 S · SOUND ON VIA CONTROLS</span>
             </div>
-            <video id="stage-promo-video" class="promo-video" controls playsinline preload="none" poster="assets/regionmaskx-promo-poster.jpg?v=0.1.1">
+            <video
+              id="stage-promo-video"
+              class="promo-video"
+              controls
+              playsinline
+              preload="none"
+              poster="assets/regionmaskx-promo-poster.jpg?v=0.1.1"
+              aria-label="regionmaskx launch reel: pure-Rust spatial masking and fused zonal statistics walkthrough"
+            >
               <source src="assets/regionmaskx-promo.mp4?v=0.1.1" type="video/mp4" />
+              <track kind="captions" src="assets/regionmaskx-promo.en.vtt" srclang="en" label="English" default />
+              <track kind="captions" src="assets/regionmaskx-promo.zh-CN.vtt" srclang="zh-CN" label="简体中文" />
             </video>
             <figcaption class="promo-stage__cap" data-i18n="hero.reelCap">
               Natural Earth 110m vector regions, curvilinear tripolar grids, Sutherland–Hodgman 8×8 fractional clipping, Gorski nested HEALPix quadtree (12.58M cells in 507 ms), 16 offline RMXR v2 datasets, and up to 2,070× faster AR6 zonal statistics.
             </figcaption>
+            <details class="promo-transcript">
+              <summary class="promo-transcript__summary hud-label" data-i18n="hero.transcriptSummary">VIDEO TRANSCRIPT &amp; AUDIO CUES</summary>
+              <div class="promo-transcript__body" data-i18n="hero.transcriptBody">
+                <p><span class="promo-transcript__time">00:00–00:04</span>[Bright glass-marimba chime opens an uplifting 128 BPM D-major marimba, electric-piano pad, and soft pulse-kick groove] regionmaskx launch reel: pure-Rust spatial masking and fused zonal statistics with zero GDAL or GEOS dependencies.</p>
+                <p><span class="promo-transcript__time">00:04–00:06</span>[Harmonic transition chime with warm bass, brushed shaker, and woodblock ticks] Isometric four-layer stack expands: Layer 1 Natural Earth 110m coastlines and 16 offline RMXR v2 region packs (&lt; 0.6 ms decode).</p>
+                <p><span class="promo-transcript__time">00:06–00:09</span>[Glass chime accented by sparkling plucked-synth arpeggios] Layer 2 morphs from regular lat-lon to curvilinear tripolar grids; Layer 3 runs parallel Rust 8×8 tile sweeps and Sutherland–Hodgman mask_3D_frac weights.</p>
+                <p><span class="promo-transcript__time">00:09–00:11</span>[Rising transition chime over rhythmic marimba and plucked synth] Layer 4 reveals the nested HEALPix quadtree (12.58M cells, zero lon/lat allocation) alongside live ReductionPlan zonal statistics.</p>
+                <p><span class="promo-transcript__time">00:11–00:14</span>[Bright chime and fuller pulse kick as layers compress] One fused pass with zero 3D intermediate allocation.</p>
+                <p><span class="promo-transcript__time">00:14–00:17</span>[High chime accent and bright D-major harmonic lift] Multi-core Linux benchmarks: 2,070× faster Ensemble AR6 mean, 27.2× less RAM, 245× faster mask_3D_frac, and 507 ms HEALPix zoom=10.</p>
+                <p><span class="promo-transcript__time">00:17–00:22</span>[Transition chime, warm marimba groove, and soft settling chime fade-out] One-line drop-in migration: import regionmaskx as regionmask — pip install regionmaskx, returning seamlessly to the regionmaskx emblem.</p>
+              </div>
+            </details>
           </figure>
         </div>
       </div>
