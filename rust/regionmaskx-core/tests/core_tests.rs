@@ -3547,3 +3547,351 @@ fn test_fgb_write_read_and_bbox_pushdown() {
     assert!(write_fgb_polygons(&features, None, 1).is_err());
     assert!(read_fgb_bytes(b"not_fgb!", None).is_err());
 }
+
+fn brute_force_nearest_boundary(
+    prepared: &PreparedRegions,
+    px: f64,
+    py: f64,
+    max_distance: Option<f64>,
+    planar_metric: bool,
+) -> (i32, f64) {
+    let spatial = prepared.spatial_index();
+    let mut best_dist = f64::INFINITY;
+    let mut best_region = -1i32;
+    for part in spatial.parts() {
+        let reg_idx = part.region_idx as i32;
+        for e in spatial.part_edges(part) {
+            let d = if planar_metric {
+                regionmaskx_core::planar_point_to_segment_dist(px, py, e.x0, e.y0, e.x1, e.y1)
+            } else {
+                regionmaskx_core::spherical_point_to_segment_km(px, py, e.x0, e.y0, e.x1, e.y1)
+            };
+            if d < best_dist - 1e-12 {
+                best_dist = d;
+                best_region = reg_idx;
+            } else if (d - best_dist).abs() <= 1e-12 {
+                if d < best_dist {
+                    best_dist = d;
+                }
+                if best_region < 0 || reg_idx < best_region {
+                    best_region = reg_idx;
+                }
+            }
+        }
+    }
+    if best_region < 0 {
+        return (-1, f64::NAN);
+    }
+    if let Some(lim) = max_distance {
+        if best_dist > lim {
+            return (-1, f64::NAN);
+        }
+    }
+    (best_region, best_dist)
+}
+
+fn make_ring(cx: f64, cy: f64, rx: f64, ry: f64, n_verts: usize) -> (Vec<f64>, Vec<f64>) {
+    let mut xs = Vec::with_capacity(n_verts);
+    let mut ys = Vec::with_capacity(n_verts);
+    for k in 0..n_verts {
+        let theta = std::f64::consts::TAU * (k as f64) / (n_verts as f64);
+        let wobble = 1.0 + 0.12 * (3.0 * theta).sin();
+        xs.push(cx + rx * wobble * theta.cos());
+        ys.push(cy + ry * wobble * theta.sin());
+    }
+    (xs, ys)
+}
+
+#[test]
+fn test_bnb_nearest_boundary_matches_brute_force_planar_and_spherical() {
+    // 1. Planar multi-region with >64 vertices per ring (activates Y-slabs) + interior hole
+    let mut planar_builder = RegionArenaBuilder::new();
+    for r in 0..16usize {
+        let gx = (r % 4) as f64;
+        let gy = (r / 4) as f64;
+        let cx = gx * 500.0 - 750.0;
+        let cy = gy * 500.0 - 750.0;
+        let (ext_x, ext_y) = make_ring(cx, cy, 120.0, 120.0, 96);
+        let (hole_x, hole_y) = make_ring(cx, cy, 45.0, 45.0, 64);
+        planar_builder
+            .push_region(
+                r as i32,
+                format!("P{r}"),
+                format!("P{r}"),
+                None,
+                &[(&ext_x, &ext_y, vec![(&hole_x, &hole_y)])],
+            )
+            .unwrap();
+    }
+    let planar_regions = PreparedRegions::new(planar_builder.build()).unwrap();
+    assert!(
+        planar_regions
+            .spatial_index()
+            .parts()
+            .iter()
+            .all(|p| p.slab_count > 0),
+        "expected Y-slabs to be active for 96+64 vertex parts"
+    );
+
+    let mut p_xs = Vec::new();
+    let mut p_ys = Vec::new();
+    // Sample exterior points, points inside holes, and far exterior points.
+    for ix in -10..=10 {
+        for iy in -10..=10 {
+            p_xs.push((ix as f64) * 105.0);
+            p_ys.push((iy as f64) * 105.0);
+        }
+    }
+    // Include centers of holes explicitly.
+    for r in 0..16usize {
+        p_xs.push((r % 4) as f64 * 500.0 - 750.0);
+        p_ys.push((r / 4) as f64 * 500.0 - 750.0);
+    }
+
+    let opts_seq = MaskOptions {
+        wrap_lon: true,
+        parallel: false,
+        ..Default::default()
+    };
+    let (p_idx_unb, p_dist_unb) = planar_regions
+        .mask_points_i32_with_distance(&p_xs, &p_ys, true, None, true, opts_seq)
+        .unwrap();
+    let (p_idx_bnd, p_dist_bnd) = planar_regions
+        .mask_points_i32_with_distance(&p_xs, &p_ys, false, Some(150.0), true, opts_seq)
+        .unwrap();
+    let (strict_p, _) = planar_regions
+        .mask_points_i32_with_distance(&p_xs, &p_ys, false, None, true, opts_seq)
+        .unwrap();
+
+    for i in 0..p_xs.len() {
+        if strict_p[i] >= 0 {
+            assert_eq!(p_idx_unb[i], strict_p[i]);
+            assert_eq!(p_dist_unb[i], 0.0);
+            continue;
+        }
+        let (bf_idx, bf_d) =
+            brute_force_nearest_boundary(&planar_regions, p_xs[i], p_ys[i], None, true);
+        assert_eq!(p_idx_unb[i], bf_idx, "planar unbounded idx mismatch at {i}");
+        assert!(
+            (p_dist_unb[i] - bf_d).abs() <= 1e-11,
+            "planar unbounded dist mismatch at {i}: {} vs {bf_d}",
+            p_dist_unb[i]
+        );
+
+        let (bf_b_idx, bf_b_d) =
+            brute_force_nearest_boundary(&planar_regions, p_xs[i], p_ys[i], Some(150.0), true);
+        assert_eq!(p_idx_bnd[i], bf_b_idx, "planar bounded idx mismatch at {i}");
+        if bf_b_idx >= 0 {
+            assert!((p_dist_bnd[i] - bf_b_d).abs() <= 1e-11);
+        } else {
+            assert!(p_dist_bnd[i].is_nan());
+        }
+    }
+
+    // 2. Spherical wrap_lon=true with multi-vertex coastal rings (Y-slabs active),
+    //    antimeridian-adjacent rings, and interior holes.
+    let mut geo_builder = RegionArenaBuilder::new();
+    let centers = [
+        (-177.0, 10.0),
+        (177.5, 10.0),
+        (-120.0, 35.0),
+        (-60.0, -25.0),
+        (15.0, 45.0),
+        (110.0, -15.0),
+        (140.0, 35.0),
+        (-10.0, 5.0),
+    ];
+    for (r, &(cx, cy)) in centers.iter().enumerate() {
+        let (ext_x, ext_y) = make_ring(cx, cy, 2.0, 2.0, 96);
+        let (hole_x, hole_y) = make_ring(cx, cy, 0.7, 0.7, 64);
+        geo_builder
+            .push_region(
+                r as i32,
+                format!("G{r}"),
+                format!("G{r}"),
+                None,
+                &[(&ext_x, &ext_y, vec![(&hole_x, &hole_y)])],
+            )
+            .unwrap();
+    }
+    let geo_regions = PreparedRegions::new(geo_builder.build()).unwrap();
+
+    let mut g_lons = Vec::new();
+    let mut g_lats = Vec::new();
+    for ilon in -12..=12 {
+        for ilat in -5..=5 {
+            g_lons.push((ilon as f64) * 15.0);
+            g_lats.push((ilat as f64) * 13.0);
+        }
+    }
+    // Add antimeridian-wrapping and hole-center points.
+    g_lons.extend_from_slice(&[-179.5, 179.8, 180.5, -180.5, -177.0, 177.5, 15.0]);
+    g_lats.extend_from_slice(&[10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 45.0]);
+
+    let (g_idx_unb, g_dist_unb) = geo_regions
+        .mask_points_i32_with_distance(&g_lons, &g_lats, true, None, false, opts_seq)
+        .unwrap();
+    let (g_idx_bnd, g_dist_bnd) = geo_regions
+        .mask_points_i32_with_distance(&g_lons, &g_lats, false, Some(600.0), false, opts_seq)
+        .unwrap();
+    let (strict_g, _) = geo_regions
+        .mask_points_i32_with_distance(&g_lons, &g_lats, false, None, false, opts_seq)
+        .unwrap();
+
+    for i in 0..g_lons.len() {
+        if strict_g[i] >= 0 {
+            assert_eq!(g_idx_unb[i], strict_g[i]);
+            assert_eq!(g_dist_unb[i], 0.0);
+            continue;
+        }
+        let (bf_idx, bf_d) =
+            brute_force_nearest_boundary(&geo_regions, g_lons[i], g_lats[i], None, false);
+        assert_eq!(
+            g_idx_unb[i], bf_idx,
+            "spherical wrap_lon=true unbounded idx mismatch at {i} ({}, {})",
+            g_lons[i], g_lats[i]
+        );
+        assert!(
+            (g_dist_unb[i] - bf_d).abs() <= 1e-9,
+            "spherical wrap_lon=true unbounded dist mismatch at {i}: {} vs {bf_d}",
+            g_dist_unb[i]
+        );
+
+        let (bf_b_idx, bf_b_d) =
+            brute_force_nearest_boundary(&geo_regions, g_lons[i], g_lats[i], Some(600.0), false);
+        assert_eq!(
+            g_idx_bnd[i], bf_b_idx,
+            "spherical wrap_lon=true bounded idx mismatch at {i}"
+        );
+        if bf_b_idx >= 0 {
+            assert!((g_dist_bnd[i] - bf_b_d).abs() <= 1e-9);
+        } else {
+            assert!(g_dist_bnd[i].is_nan());
+        }
+    }
+}
+
+#[test]
+fn test_bnb_spherical_nowrap_antimeridian_polar_caps_and_tie_breaking() {
+    // 1. Spherical wrap_lon=false across the antimeridian:
+    //    Region 0 at [170, 179] x [0, 10]; query at (-179.5, 5.0) is 1.5 deg (~166 km) across seam
+    //    when wrap_lon=true, but must NOT wrap within 200 km when wrap_lon=false.
+    let mut am_builder = RegionArenaBuilder::new();
+    let rx = [170.0, 179.0, 179.0, 170.0];
+    let ry = [0.0, 0.0, 10.0, 10.0];
+    am_builder
+        .push_region(0, "East", "E", None, &[(&rx, &ry, vec![])])
+        .unwrap();
+    let am_regions = PreparedRegions::new(am_builder.build()).unwrap();
+
+    let opts_nowrap = MaskOptions {
+        wrap_lon: false,
+        parallel: false,
+        ..Default::default()
+    };
+    let (idx_nw, dist_nw) = am_regions
+        .mask_points_i32_with_distance(&[-179.5], &[5.0], false, Some(200.0), false, opts_nowrap)
+        .unwrap();
+    assert_eq!(idx_nw[0], -1);
+    assert!(dist_nw[0].is_nan());
+
+    let opts_wrap = MaskOptions {
+        wrap_lon: true,
+        parallel: false,
+        ..Default::default()
+    };
+    let (idx_w, dist_w) = am_regions
+        .mask_points_i32_with_distance(&[-179.5], &[5.0], false, Some(200.0), false, opts_wrap)
+        .unwrap();
+    assert_eq!(idx_w[0], 0);
+    assert!(dist_w[0] > 155.0 && dist_w[0] < 175.0);
+
+    // 2. Polar caps (North and South) + mid-latitude polygon: exact agreement with brute-force.
+    let mut polar_builder = RegionArenaBuilder::new();
+    let n_pts = 72usize;
+    let mut ncap_x = Vec::with_capacity(n_pts + 2);
+    let mut ncap_y = Vec::with_capacity(n_pts + 2);
+    let mut scap_x = Vec::with_capacity(n_pts + 2);
+    let mut scap_y = Vec::with_capacity(n_pts + 2);
+    for k in 0..=n_pts {
+        let lon = -180.0 + 360.0 * (k as f64) / (n_pts as f64);
+        ncap_x.push(lon);
+        ncap_y.push(80.0);
+        scap_x.push(lon);
+        scap_y.push(-80.0);
+    }
+    // Close caps along ±90°
+    ncap_x.push(180.0);
+    ncap_y.push(90.0);
+    ncap_x.push(-180.0);
+    ncap_y.push(90.0);
+    scap_x.push(180.0);
+    scap_y.push(-90.0);
+    scap_x.push(-180.0);
+    scap_y.push(-90.0);
+
+    polar_builder
+        .push_region(0, "NorthCap", "NC", None, &[(&ncap_x, &ncap_y, vec![])])
+        .unwrap();
+    polar_builder
+        .push_region(1, "SouthCap", "SC", None, &[(&scap_x, &scap_y, vec![])])
+        .unwrap();
+    let (mid_x, mid_y) = make_ring(20.0, 10.0, 3.0, 3.0, 64);
+    polar_builder
+        .push_region(2, "Mid", "MD", None, &[(&mid_x, &mid_y, vec![])])
+        .unwrap();
+    let polar_regions = PreparedRegions::new(polar_builder.build()).unwrap();
+    assert!(
+        !polar_regions
+            .spatial_index()
+            .polar_part_indices()
+            .is_empty(),
+        "expected polar_parts to be populated"
+    );
+
+    let test_lons = [-170.0, -45.0, 20.0, 135.0, 200.0];
+    let test_lats = [75.0, -76.0, 78.0, -72.0, 74.0];
+    let (p_idx, p_dist) = polar_regions
+        .mask_points_i32_with_distance(&test_lons, &test_lats, true, None, false, opts_wrap)
+        .unwrap();
+    for i in 0..test_lons.len() {
+        let (bf_idx, bf_d) =
+            brute_force_nearest_boundary(&polar_regions, test_lons[i], test_lats[i], None, false);
+        assert_eq!(p_idx[i], bf_idx, "polar cap idx mismatch at {i}");
+        assert!(
+            (p_dist[i] - bf_d).abs() <= 1e-9,
+            "polar cap dist mismatch at {i}: {} vs {bf_d}",
+            p_dist[i]
+        );
+    }
+
+    // 3. Equal-distance tie-breaking: smaller region_idx must always win (planar and spherical).
+    let mut tie_builder = RegionArenaBuilder::new();
+    // Region 0 on the right [10, 20] x [-5, 5], Region 1 on the left [-20, -10] x [-5, 5].
+    // Query at (0, 0) is equidistant from both -> region 0 must win.
+    let r0x = [10.0, 20.0, 20.0, 10.0];
+    let r0y = [-5.0, -5.0, 5.0, 5.0];
+    let r1x = [-20.0, -10.0, -10.0, -20.0];
+    let r1y = [-5.0, -5.0, 5.0, 5.0];
+    tie_builder
+        .push_region(10, "Right", "R", None, &[(&r0x, &r0y, vec![])])
+        .unwrap();
+    tie_builder
+        .push_region(20, "Left", "L", None, &[(&r1x, &r1y, vec![])])
+        .unwrap();
+    let tie_regions = PreparedRegions::new(tie_builder.build()).unwrap();
+
+    let (t_idx_p, t_dist_p) = tie_regions
+        .mask_points_i32_with_distance(&[0.0], &[0.0], true, None, true, opts_wrap)
+        .unwrap();
+    assert_eq!(t_idx_p[0], 0);
+    assert!((t_dist_p[0] - 10.0).abs() <= 1e-12);
+
+    let (t_idx_s, t_dist_s) = tie_regions
+        .mask_points_i32_with_distance(&[0.0], &[0.0], true, None, false, opts_wrap)
+        .unwrap();
+    assert_eq!(t_idx_s[0], 0);
+    let expected_km =
+        regionmaskx_core::spherical_point_to_segment_km(0.0, 0.0, 10.0, -5.0, 10.0, 5.0);
+    assert!((t_dist_s[0] - expected_km).abs() <= 1e-9);
+}

@@ -1,9 +1,11 @@
 //! Spatial indexing (`rstar::RTree`) over polygon parts, unwrapped edge storage,
 //! and per-part Y-slab edge indices for sub-linear scanline and point queries.
 
+use std::f64::consts::PI;
 use std::ops::Range;
+use std::sync::OnceLock;
 
-use rstar::{RTree, RTreeObject, AABB};
+use rstar::{ParentNode, RTree, RTreeObject, AABB};
 
 use crate::geometry::{
     compute_bbox, infer_pole_mode, lon_wrap_shift_range, ring_crosses_antimeridian,
@@ -103,6 +105,65 @@ pub struct PreparedPart {
     pub slab_inv_height: f64,
 }
 
+const DEG2RAD: f64 = PI / 180.0;
+
+/// Lazily cached 3D unit-sphere arc geometry for a single [`Edge2D`],
+/// avoiding repeated `sin`/`cos` evaluations during spherical nearest-boundary queries.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SphericalEdgeArc {
+    pub a: [f64; 3],
+    pub b: [f64; 3],
+    pub n_hat: [f64; 3],
+    pub w_a: [f64; 3],
+    pub w_b: [f64; 3],
+    pub degenerate: bool,
+}
+
+impl SphericalEdgeArc {
+    #[inline]
+    pub fn from_edge(e: &Edge2D) -> Self {
+        let to_unit = |lon_deg: f64, lat_deg: f64| -> [f64; 3] {
+            let phi = lat_deg.clamp(-90.0, 90.0) * DEG2RAD;
+            let lam = lon_deg * DEG2RAD;
+            let cphi = phi.cos();
+            [cphi * lam.cos(), cphi * lam.sin(), phi.sin()]
+        };
+        let cross3 = |u: [f64; 3], v: [f64; 3]| -> [f64; 3] {
+            [
+                u[1] * v[2] - u[2] * v[1],
+                u[2] * v[0] - u[0] * v[2],
+                u[0] * v[1] - u[1] * v[0],
+            ]
+        };
+        let a = to_unit(e.x0, e.y0);
+        let b = to_unit(e.x1, e.y1);
+        let n = cross3(a, b);
+        let n_norm2 = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+        if n_norm2 < 1e-24 {
+            return Self {
+                a,
+                b,
+                n_hat: [0.0; 3],
+                w_a: [0.0; 3],
+                w_b: [0.0; 3],
+                degenerate: true,
+            };
+        }
+        let inv_n = 1.0 / n_norm2.sqrt();
+        let n_hat = [n[0] * inv_n, n[1] * inv_n, n[2] * inv_n];
+        let w_a = cross3(n_hat, a);
+        let w_b = cross3(b, n_hat);
+        Self {
+            a,
+            b,
+            n_hat,
+            w_a,
+            w_b,
+            degenerate: false,
+        }
+    }
+}
+
 /// Spatial index supporting fast candidate-part pruning, Y-slab edge lookups,
 /// antimeridian wrapping, and polar-cap topology.
 #[derive(Debug, Clone)]
@@ -117,6 +178,7 @@ pub struct RegionSpatialIndex {
     slab_edge_ids: Vec<u32>,
     polar_parts: Vec<u32>,
     global_bbox: Option<BBox>,
+    spherical_edges: OnceLock<Vec<SphericalEdgeArc>>,
 }
 
 impl RegionSpatialIndex {
@@ -473,6 +535,7 @@ impl RegionSpatialIndex {
             slab_edge_ids,
             polar_parts,
             global_bbox,
+            spherical_edges: OnceLock::new(),
         }
     }
 
@@ -533,6 +596,27 @@ impl RegionSpatialIndex {
     #[inline]
     pub fn global_bbox(&self) -> Option<BBox> {
         self.global_bbox
+    }
+
+    #[inline]
+    pub(crate) fn tree_root(&self) -> &ParentNode<IndexedPart> {
+        self.tree.root()
+    }
+
+    /// Lazily builds and returns per-edge 3D spherical arc vectors aligned 1:1 with `all_edges()`.
+    #[inline]
+    pub fn spherical_edges(&self) -> &[SphericalEdgeArc] {
+        self.spherical_edges
+            .get_or_init(|| self.edges.iter().map(SphericalEdgeArc::from_edge).collect())
+    }
+
+    /// Returns the global edge indices stored in slab `slab_idx` of `part`.
+    #[inline]
+    pub fn slab_edge_ids(&self, part: &PreparedPart, slab_idx: usize) -> &[u32] {
+        let off_idx = (part.slab_offset_start as usize) + slab_idx;
+        let start = self.slab_offsets[off_idx] as usize;
+        let end = self.slab_offsets[off_idx + 1] as usize;
+        &self.slab_edge_ids[start..end]
     }
 
     /// Returns the slice of global edge indices stored in the Y-slab covering latitude `y`
