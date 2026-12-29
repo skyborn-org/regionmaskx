@@ -11,7 +11,7 @@
   --ink: #101014;
   --ink-strong: #000000;
   --muted: rgba(16, 16, 20, 0.62);
-  --faint: rgba(16, 16, 20, 0.42);
+  --faint: rgba(16, 16, 20, 0.60);
   --line: rgba(16, 16, 20, 0.16);
   --line-strong: rgba(16, 16, 20, 0.40);
   --accent: #036ba0;
@@ -24,8 +24,8 @@
   --specular: rgba(255, 255, 255, 0.65);
   --syn-kw: #0d4f8b;
   --syn-fn: #1659c4;
-  --syn-str: #b45309;
-  --syn-cmt: rgba(16, 16, 20, 0.45);
+  --syn-str: #a64b08;
+  --syn-cmt: rgba(16, 16, 20, 0.64);
   color-scheme: light;
 }
 
@@ -36,7 +36,7 @@
   --ink: #f2f1ee;
   --ink-strong: #ffffff;
   --muted: rgba(242, 241, 238, 0.62);
-  --faint: rgba(242, 241, 238, 0.40);
+  --faint: rgba(242, 241, 238, 0.58);
   --line: rgba(242, 241, 238, 0.15);
   --line-strong: rgba(242, 241, 238, 0.40);
   --accent: #38bdf8;
@@ -50,7 +50,7 @@
   --syn-kw: #38bdf8;
   --syn-fn: #74aaff;
   --syn-str: #f4a82c;
-  --syn-cmt: rgba(242, 241, 238, 0.44);
+  --syn-cmt: rgba(242, 241, 238, 0.60);
   color-scheme: dark;
 }
 
