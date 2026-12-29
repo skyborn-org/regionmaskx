@@ -5,6 +5,7 @@ mod geoarrow;
 mod ingest;
 mod reduce;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -587,6 +588,186 @@ fn c_contiguous_slice_2d<'a, T: numpy::Element>(
     } else {
         None
     }
+}
+
+#[inline]
+fn extract_1d_f64_cow<'a>(arr: &'a PyReadonlyArray1<'_, f64>) -> Cow<'a, [f64]> {
+    if let Ok(s) = arr.as_slice() {
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(arr.as_array().to_vec())
+    }
+}
+
+#[inline]
+fn extract_2d_f64_cow<'a>(arr: &'a PyReadonlyArray2<'_, f64>) -> Cow<'a, [f64]> {
+    if let Some(s) = c_contiguous_slice_2d(arr) {
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(arr.as_array().iter().copied().collect())
+    }
+}
+
+struct PreparedCurvilinearInput<'a> {
+    shape: (usize, usize),
+    opts: MaskOptions,
+    lon: Cow<'a, [f64]>,
+    lat: Cow<'a, [f64]>,
+}
+
+fn prepare_curvilinear_input<'a>(
+    lon: &'a PyReadonlyArray2<'_, f64>,
+    lat: &'a PyReadonlyArray2<'_, f64>,
+    area_mode: &str,
+    edge_rule: &str,
+    wrap_lon: bool,
+    use_overlap_resolution: bool,
+    parallel: bool,
+) -> PyResult<PreparedCurvilinearInput<'a>> {
+    let shape = lon.shape();
+    if shape != lat.shape() {
+        return Err(PyValueError::new_err(format!(
+            "curvilinear lon shape {:?} != lat shape {:?}",
+            shape,
+            lat.shape()
+        )));
+    }
+    let opts = build_mask_options(
+        area_mode,
+        edge_rule,
+        wrap_lon,
+        use_overlap_resolution,
+        parallel,
+    )?;
+    Ok(PreparedCurvilinearInput {
+        shape: (shape[0], shape[1]),
+        opts,
+        lon: extract_2d_f64_cow(lon),
+        lat: extract_2d_f64_cow(lat),
+    })
+}
+
+struct PreparedUnstructuredInput<'a> {
+    n_cells: usize,
+    opts: MaskOptions,
+    lon: Cow<'a, [f64]>,
+    lat: Cow<'a, [f64]>,
+}
+
+fn prepare_unstructured_input<'a>(
+    lon: &'a PyReadonlyArray1<'_, f64>,
+    lat: &'a PyReadonlyArray1<'_, f64>,
+    area_mode: &str,
+    edge_rule: &str,
+    wrap_lon: bool,
+    use_overlap_resolution: bool,
+    parallel: bool,
+) -> PyResult<PreparedUnstructuredInput<'a>> {
+    let n_cells = lon.len();
+    if n_cells != lat.len() {
+        return Err(PyValueError::new_err(
+            "unstructured lon and lat lengths differ",
+        ));
+    }
+    let opts = build_mask_options(
+        area_mode,
+        edge_rule,
+        wrap_lon,
+        use_overlap_resolution,
+        parallel,
+    )?;
+    Ok(PreparedUnstructuredInput {
+        n_cells,
+        opts,
+        lon: extract_1d_f64_cow(lon),
+        lat: extract_1d_f64_cow(lat),
+    })
+}
+
+struct PreparedRectilinearFracInput<'a> {
+    opts: MaskOptions,
+    lon: Cow<'a, [f64]>,
+    lat: Cow<'a, [f64]>,
+    n_lat: usize,
+    n_lon: usize,
+    lon_b: Option<Vec<f64>>,
+    lat_b: Option<Vec<f64>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_rectilinear_frac_input<'a>(
+    lon: &'a PyReadonlyArray1<'_, f64>,
+    lat: &'a PyReadonlyArray1<'_, f64>,
+    area_mode: &str,
+    edge_rule: &str,
+    wrap_lon: bool,
+    use_overlap_resolution: bool,
+    parallel: bool,
+    lon_b: Option<&Bound<'_, PyAny>>,
+    lat_b: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PreparedRectilinearFracInput<'a>> {
+    let opts = build_mask_options(
+        area_mode,
+        edge_rule,
+        wrap_lon,
+        use_overlap_resolution,
+        parallel,
+    )?;
+    let lon = extract_1d_f64_cow(lon);
+    let lat = extract_1d_f64_cow(lat);
+    let n_lat = lat.len();
+    let n_lon = lon.len();
+    let lon_b = extract_optional_bounds_1d(lon_b, n_lon, "lon_b")?;
+    let lat_b = extract_optional_bounds_1d(lat_b, n_lat, "lat_b")?;
+    Ok(PreparedRectilinearFracInput {
+        opts,
+        lon,
+        lat,
+        n_lat,
+        n_lon,
+        lon_b,
+        lat_b,
+    })
+}
+
+struct PreparedReductionInput<'a> {
+    rkind: ReductionKind,
+    mvf: Option<f64>,
+    opts: MaskOptions,
+    lon: Cow<'a, [f64]>,
+    lat: Cow<'a, [f64]>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_reduction_input<'a>(
+    lon: &'a PyReadonlyArray1<'_, f64>,
+    lat: &'a PyReadonlyArray1<'_, f64>,
+    kind: &str,
+    area_mode: &str,
+    edge_rule: &str,
+    wrap_lon: bool,
+    use_overlap_resolution: bool,
+    ddof: u8,
+    q: Option<f64>,
+    min_valid_frac: Option<f64>,
+    parallel: bool,
+) -> PyResult<PreparedReductionInput<'a>> {
+    let rkind = parse_reduction_kind(kind, ddof, q)?;
+    let mvf = validate_min_valid_frac(min_valid_frac).map_err(core_err_to_py)?;
+    let opts = build_mask_options(
+        area_mode,
+        edge_rule,
+        wrap_lon,
+        use_overlap_resolution,
+        parallel,
+    )?;
+    Ok(PreparedReductionInput {
+        rkind,
+        mvf,
+        opts,
+        lon: extract_1d_f64_cow(lon),
+        lat: extract_1d_f64_cow(lat),
+    })
 }
 
 fn extract_optional_f64_vec(
@@ -2741,34 +2922,25 @@ impl PyPreparedRegions {
         lon_b: Option<&Bound<'py, PyAny>>,
         lat_b: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<(Vec<usize>, Bound<'py, PyArray3<f32>>)> {
-        let opts = build_mask_options(
+        let prepared = prepare_rectilinear_frac_input(
+            &lon,
+            &lat,
             area_mode,
             edge_rule,
             wrap_lon,
             use_overlap_resolution,
             parallel,
+            lon_b,
+            lat_b,
         )?;
-        let lon_owned;
-        let lon_slice = if let Ok(s) = lon.as_slice() {
-            s
-        } else {
-            lon_owned = lon.as_array().to_vec();
-            lon_owned.as_slice()
-        };
-        let lat_owned;
-        let lat_slice = if let Ok(s) = lat.as_slice() {
-            s
-        } else {
-            lat_owned = lat.as_array().to_vec();
-            lat_owned.as_slice()
-        };
-        let n_lat = lat_slice.len();
-        let n_lon = lon_slice.len();
-        let lb_vec = extract_optional_bounds_1d(lon_b, n_lon, "lon_b")?;
-        let pb_vec = extract_optional_bounds_1d(lat_b, n_lat, "lat_b")?;
-        let has_bounds = lb_vec.is_some() || pb_vec.is_some();
-        let lb_ref = lb_vec.as_deref();
-        let pb_ref = pb_vec.as_deref();
+        let opts = prepared.opts;
+        let lon_slice = prepared.lon.as_ref();
+        let lat_slice = prepared.lat.as_ref();
+        let n_lat = prepared.n_lat;
+        let n_lon = prepared.n_lon;
+        let has_bounds = prepared.lon_b.is_some() || prepared.lat_b.is_some();
+        let lb_ref = prepared.lon_b.as_deref();
+        let pb_ref = prepared.lat_b.as_deref();
         let work = self.inner.len().max(1) * n_lat * n_lon;
         let prep = Arc::clone(&self.inner);
         let active_indices = maybe_detach(py, work, || {
@@ -2899,34 +3071,25 @@ impl PyPreparedRegions {
         lon_b: Option<&Bound<'py, PyAny>>,
         lat_b: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<(Vec<usize>, Bound<'py, PyArray3<f64>>)> {
-        let opts = build_mask_options(
+        let prepared = prepare_rectilinear_frac_input(
+            &lon,
+            &lat,
             area_mode,
             edge_rule,
             wrap_lon,
             use_overlap_resolution,
             parallel,
+            lon_b,
+            lat_b,
         )?;
-        let lon_owned;
-        let lon_slice = if let Ok(s) = lon.as_slice() {
-            s
-        } else {
-            lon_owned = lon.as_array().to_vec();
-            lon_owned.as_slice()
-        };
-        let lat_owned;
-        let lat_slice = if let Ok(s) = lat.as_slice() {
-            s
-        } else {
-            lat_owned = lat.as_array().to_vec();
-            lat_owned.as_slice()
-        };
-        let n_lat = lat_slice.len();
-        let n_lon = lon_slice.len();
-        let lb_vec = extract_optional_bounds_1d(lon_b, n_lon, "lon_b")?;
-        let pb_vec = extract_optional_bounds_1d(lat_b, n_lat, "lat_b")?;
-        let has_bounds = lb_vec.is_some() || pb_vec.is_some();
-        let lb_ref = lb_vec.as_deref();
-        let pb_ref = pb_vec.as_deref();
+        let opts = prepared.opts;
+        let lon_slice = prepared.lon.as_ref();
+        let lat_slice = prepared.lat.as_ref();
+        let n_lat = prepared.n_lat;
+        let n_lon = prepared.n_lon;
+        let has_bounds = prepared.lon_b.is_some() || prepared.lat_b.is_some();
+        let lb_ref = prepared.lon_b.as_deref();
+        let pb_ref = prepared.lat_b.as_deref();
         let work = self.inner.len().max(1) * n_lat * n_lon;
         let prep = Arc::clone(&self.inner);
         let active_indices = maybe_detach(py, work, || {
@@ -3177,36 +3340,19 @@ impl PyPreparedRegions {
         parallel: bool,
         min_frac: Option<f64>,
     ) -> PyResult<Bound<'py, PyArray2<i16>>> {
-        let shape = lon.shape();
-        if shape != lat.shape() {
-            return Err(PyValueError::new_err(format!(
-                "curvilinear lon shape {:?} != lat shape {:?}",
-                shape,
-                lat.shape()
-            )));
-        }
-        let (n_lat, n_lon) = (shape[0], shape[1]);
-        let opts = build_mask_options(
+        let prepared = prepare_curvilinear_input(
+            &lon,
+            &lat,
             area_mode,
             edge_rule,
             wrap_lon,
             use_overlap_resolution,
             parallel,
         )?;
-        let lon_owned;
-        let lon_slice = if let Some(s) = c_contiguous_slice_2d(&lon) {
-            s
-        } else {
-            lon_owned = lon.as_array().iter().copied().collect::<Vec<f64>>();
-            lon_owned.as_slice()
-        };
-        let lat_owned;
-        let lat_slice = if let Some(s) = c_contiguous_slice_2d(&lat) {
-            s
-        } else {
-            lat_owned = lat.as_array().iter().copied().collect::<Vec<f64>>();
-            lat_owned.as_slice()
-        };
+        let (n_lat, n_lon) = prepared.shape;
+        let opts = prepared.opts;
+        let lon_slice = prepared.lon.as_ref();
+        let lat_slice = prepared.lat.as_ref();
         let n_cells = n_lat * n_lon;
         // SAFETY: `out` is uniquely owned and fully overwritten by `map_indices_to_i16` before return.
         let out = unsafe { PyArray2::<i16>::new(py, [n_lat, n_lon], false) };
@@ -3249,36 +3395,19 @@ impl PyPreparedRegions {
         parallel: bool,
         min_frac: Option<f64>,
     ) -> PyResult<Bound<'py, PyArray2<i32>>> {
-        let shape = lon.shape();
-        if shape != lat.shape() {
-            return Err(PyValueError::new_err(format!(
-                "curvilinear lon shape {:?} != lat shape {:?}",
-                shape,
-                lat.shape()
-            )));
-        }
-        let (n_lat, n_lon) = (shape[0], shape[1]);
-        let opts = build_mask_options(
+        let prepared = prepare_curvilinear_input(
+            &lon,
+            &lat,
             area_mode,
             edge_rule,
             wrap_lon,
             use_overlap_resolution,
             parallel,
         )?;
-        let lon_owned;
-        let lon_slice = if let Some(s) = c_contiguous_slice_2d(&lon) {
-            s
-        } else {
-            lon_owned = lon.as_array().iter().copied().collect::<Vec<f64>>();
-            lon_owned.as_slice()
-        };
-        let lat_owned;
-        let lat_slice = if let Some(s) = c_contiguous_slice_2d(&lat) {
-            s
-        } else {
-            lat_owned = lat.as_array().iter().copied().collect::<Vec<f64>>();
-            lat_owned.as_slice()
-        };
+        let (n_lat, n_lon) = prepared.shape;
+        let opts = prepared.opts;
+        let lon_slice = prepared.lon.as_ref();
+        let lat_slice = prepared.lat.as_ref();
         let prep = Arc::clone(&self.inner);
         let numbers = Arc::clone(&self.cached_numbers);
 
@@ -3313,36 +3442,19 @@ impl PyPreparedRegions {
         parallel: bool,
         min_frac: Option<f64>,
     ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let shape = lon.shape();
-        if shape != lat.shape() {
-            return Err(PyValueError::new_err(format!(
-                "curvilinear lon shape {:?} != lat shape {:?}",
-                shape,
-                lat.shape()
-            )));
-        }
-        let (n_lat, n_lon) = (shape[0], shape[1]);
-        let opts = build_mask_options(
+        let prepared = prepare_curvilinear_input(
+            &lon,
+            &lat,
             area_mode,
             edge_rule,
             wrap_lon,
             use_overlap_resolution,
             parallel,
         )?;
-        let lon_owned;
-        let lon_slice = if let Some(s) = c_contiguous_slice_2d(&lon) {
-            s
-        } else {
-            lon_owned = lon.as_array().iter().copied().collect::<Vec<f64>>();
-            lon_owned.as_slice()
-        };
-        let lat_owned;
-        let lat_slice = if let Some(s) = c_contiguous_slice_2d(&lat) {
-            s
-        } else {
-            lat_owned = lat.as_array().iter().copied().collect::<Vec<f64>>();
-            lat_owned.as_slice()
-        };
+        let (n_lat, n_lon) = prepared.shape;
+        let opts = prepared.opts;
+        let lon_slice = prepared.lon.as_ref();
+        let lat_slice = prepared.lat.as_ref();
         let n_cells = n_lat * n_lon;
         // SAFETY: `out` is uniquely owned and fully overwritten by `map_indices_to_f64` before return.
         let out = unsafe { PyArray2::<f64>::new(py, [n_lat, n_lon], false) };
@@ -3444,33 +3556,19 @@ impl PyPreparedRegions {
         use_overlap_resolution: bool,
         parallel: bool,
     ) -> PyResult<Bound<'py, PyArray1<i32>>> {
-        let n_cells = lon.len();
-        if n_cells != lat.len() {
-            return Err(PyValueError::new_err(
-                "unstructured lon and lat lengths differ",
-            ));
-        }
-        let opts = build_mask_options(
+        let prepared = prepare_unstructured_input(
+            &lon,
+            &lat,
             area_mode,
             edge_rule,
             wrap_lon,
             use_overlap_resolution,
             parallel,
         )?;
-        let lon_owned;
-        let lon_slice = if let Ok(s) = lon.as_slice() {
-            s
-        } else {
-            lon_owned = lon.as_array().to_vec();
-            lon_owned.as_slice()
-        };
-        let lat_owned;
-        let lat_slice = if let Ok(s) = lat.as_slice() {
-            s
-        } else {
-            lat_owned = lat.as_array().to_vec();
-            lat_owned.as_slice()
-        };
+        let n_cells = prepared.n_cells;
+        let opts = prepared.opts;
+        let lon_slice = prepared.lon.as_ref();
+        let lat_slice = prepared.lat.as_ref();
         let prep = Arc::clone(&self.inner);
         let numbers = Arc::clone(&self.cached_numbers);
 
@@ -3557,36 +3655,19 @@ impl PyPreparedRegions {
         parallel: bool,
         min_frac: Option<f64>,
     ) -> PyResult<Bound<'py, PyArray3<bool>>> {
-        let shape = lon.shape();
-        if shape != lat.shape() {
-            return Err(PyValueError::new_err(format!(
-                "curvilinear lon shape {:?} != lat shape {:?}",
-                shape,
-                lat.shape()
-            )));
-        }
-        let (n_lat, n_lon) = (shape[0], shape[1]);
-        let opts = build_mask_options(
+        let prepared = prepare_curvilinear_input(
+            &lon,
+            &lat,
             area_mode,
             edge_rule,
             wrap_lon,
             use_overlap_resolution,
             parallel,
         )?;
-        let lon_owned;
-        let lon_slice = if let Some(s) = c_contiguous_slice_2d(&lon) {
-            s
-        } else {
-            lon_owned = lon.as_array().iter().copied().collect::<Vec<f64>>();
-            lon_owned.as_slice()
-        };
-        let lat_owned;
-        let lat_slice = if let Some(s) = c_contiguous_slice_2d(&lat) {
-            s
-        } else {
-            lat_owned = lat.as_array().iter().copied().collect::<Vec<f64>>();
-            lat_owned.as_slice()
-        };
+        let (n_lat, n_lon) = prepared.shape;
+        let opts = prepared.opts;
+        let lon_slice = prepared.lon.as_ref();
+        let lat_slice = prepared.lat.as_ref();
         let n_reg = self.inner.len();
         let total = n_reg * n_lat * n_lon;
         // SAFETY: `out` is uniquely owned and fully overwritten by `mask_curvilinear_3d_bool*_into`.
@@ -3636,33 +3717,19 @@ impl PyPreparedRegions {
         use_overlap_resolution: bool,
         parallel: bool,
     ) -> PyResult<Bound<'py, PyArray2<bool>>> {
-        let n_cells = lon.len();
-        if n_cells != lat.len() {
-            return Err(PyValueError::new_err(
-                "unstructured lon and lat lengths differ",
-            ));
-        }
-        let opts = build_mask_options(
+        let prepared = prepare_unstructured_input(
+            &lon,
+            &lat,
             area_mode,
             edge_rule,
             wrap_lon,
             use_overlap_resolution,
             parallel,
         )?;
-        let lon_owned;
-        let lon_slice = if let Ok(s) = lon.as_slice() {
-            s
-        } else {
-            lon_owned = lon.as_array().to_vec();
-            lon_owned.as_slice()
-        };
-        let lat_owned;
-        let lat_slice = if let Ok(s) = lat.as_slice() {
-            s
-        } else {
-            lat_owned = lat.as_array().to_vec();
-            lat_owned.as_slice()
-        };
+        let n_cells = prepared.n_cells;
+        let opts = prepared.opts;
+        let lon_slice = prepared.lon.as_ref();
+        let lat_slice = prepared.lat.as_ref();
         let n_reg = self.inner.len();
         let total = n_reg * n_cells;
         // SAFETY: `out` is uniquely owned and fully overwritten by `mask_unstructured_3d_bool_into`.
@@ -3694,36 +3761,19 @@ impl PyPreparedRegions {
         parallel: bool,
         min_frac: Option<f64>,
     ) -> PyResult<(Vec<usize>, Bound<'py, PyArray3<bool>>)> {
-        let shape = lon.shape();
-        if shape != lat.shape() {
-            return Err(PyValueError::new_err(format!(
-                "curvilinear lon shape {:?} != lat shape {:?}",
-                shape,
-                lat.shape()
-            )));
-        }
-        let (n_lat, n_lon) = (shape[0], shape[1]);
-        let opts = build_mask_options(
+        let prepared = prepare_curvilinear_input(
+            &lon,
+            &lat,
             area_mode,
             edge_rule,
             wrap_lon,
             use_overlap_resolution,
             parallel,
         )?;
-        let lon_owned;
-        let lon_slice = if let Some(s) = c_contiguous_slice_2d(&lon) {
-            s
-        } else {
-            lon_owned = lon.as_array().iter().copied().collect::<Vec<f64>>();
-            lon_owned.as_slice()
-        };
-        let lat_owned;
-        let lat_slice = if let Some(s) = c_contiguous_slice_2d(&lat) {
-            s
-        } else {
-            lat_owned = lat.as_array().iter().copied().collect::<Vec<f64>>();
-            lat_owned.as_slice()
-        };
+        let (n_lat, n_lon) = prepared.shape;
+        let opts = prepared.opts;
+        let lon_slice = prepared.lon.as_ref();
+        let lat_slice = prepared.lat.as_ref();
         let n_cells = n_lat * n_lon;
         let n_reg = self.inner.len();
         let work = n_reg.max(1) * n_cells;
@@ -3803,33 +3853,19 @@ impl PyPreparedRegions {
         use_overlap_resolution: bool,
         parallel: bool,
     ) -> PyResult<(Vec<usize>, Bound<'py, PyArray2<bool>>)> {
-        let n_cells = lon.len();
-        if n_cells != lat.len() {
-            return Err(PyValueError::new_err(
-                "unstructured lon and lat lengths differ",
-            ));
-        }
-        let opts = build_mask_options(
+        let prepared = prepare_unstructured_input(
+            &lon,
+            &lat,
             area_mode,
             edge_rule,
             wrap_lon,
             use_overlap_resolution,
             parallel,
         )?;
-        let lon_owned;
-        let lon_slice = if let Ok(s) = lon.as_slice() {
-            s
-        } else {
-            lon_owned = lon.as_array().to_vec();
-            lon_owned.as_slice()
-        };
-        let lat_owned;
-        let lat_slice = if let Ok(s) = lat.as_slice() {
-            s
-        } else {
-            lat_owned = lat.as_array().to_vec();
-            lat_owned.as_slice()
-        };
+        let n_cells = prepared.n_cells;
+        let opts = prepared.opts;
+        let lon_slice = prepared.lon.as_ref();
+        let lat_slice = prepared.lat.as_ref();
         let n_reg = self.inner.len();
         let prep = Arc::clone(&self.inner);
 
@@ -4092,29 +4128,24 @@ impl PyPreparedRegions {
         min_valid_frac: Option<f64>,
         parallel: bool,
     ) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
-        let rkind = parse_reduction_kind(kind, ddof, q)?;
-        let mvf = validate_min_valid_frac(min_valid_frac).map_err(core_err_to_py)?;
-        let opts = build_mask_options(
+        let prepared = prepare_reduction_input(
+            &lon,
+            &lat,
+            kind,
             area_mode,
             edge_rule,
             wrap_lon,
             use_overlap_resolution,
+            ddof,
+            q,
+            min_valid_frac,
             parallel,
         )?;
-        let lon_owned;
-        let lon_slice = if let Ok(s) = lon.as_slice() {
-            s
-        } else {
-            lon_owned = lon.as_array().to_vec();
-            lon_owned.as_slice()
-        };
-        let lat_owned;
-        let lat_slice = if let Ok(s) = lat.as_slice() {
-            s
-        } else {
-            lat_owned = lat.as_array().to_vec();
-            lat_owned.as_slice()
-        };
+        let rkind = prepared.rkind;
+        let mvf = prepared.mvf;
+        let opts = prepared.opts;
+        let lon_slice = prepared.lon.as_ref();
+        let lat_slice = prepared.lat.as_ref();
         let n_lat = lat_slice.len();
         let n_lon = lon_slice.len();
         let w2d = extract_weights_rectilinear(weights, n_lat, n_lon)?;
@@ -4176,29 +4207,24 @@ impl PyPreparedRegions {
         min_valid_frac: Option<f64>,
         parallel: bool,
     ) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
-        let rkind = parse_reduction_kind(kind, ddof, q)?;
-        let mvf = validate_min_valid_frac(min_valid_frac).map_err(core_err_to_py)?;
-        let opts = build_mask_options(
+        let prepared = prepare_reduction_input(
+            &lon,
+            &lat,
+            kind,
             area_mode,
             edge_rule,
             wrap_lon,
             use_overlap_resolution,
+            ddof,
+            q,
+            min_valid_frac,
             parallel,
         )?;
-        let lon_owned;
-        let lon_slice = if let Ok(s) = lon.as_slice() {
-            s
-        } else {
-            lon_owned = lon.as_array().to_vec();
-            lon_owned.as_slice()
-        };
-        let lat_owned;
-        let lat_slice = if let Ok(s) = lat.as_slice() {
-            s
-        } else {
-            lat_owned = lat.as_array().to_vec();
-            lat_owned.as_slice()
-        };
+        let rkind = prepared.rkind;
+        let mvf = prepared.mvf;
+        let opts = prepared.opts;
+        let lon_slice = prepared.lon.as_ref();
+        let lat_slice = prepared.lat.as_ref();
         let n_cells = lon_slice.len();
         if n_cells != lat_slice.len() {
             return Err(PyValueError::new_err(
@@ -4422,36 +4448,19 @@ impl PyPreparedRegions {
         use_overlap_resolution: bool,
         parallel: bool,
     ) -> PyResult<PyReductionPlan> {
-        let shape = lon.shape();
-        if shape != lat.shape() {
-            return Err(PyValueError::new_err(format!(
-                "curvilinear lon shape {:?} != lat shape {:?}",
-                shape,
-                lat.shape()
-            )));
-        }
-        let (n_lat, n_lon) = (shape[0], shape[1]);
-        let opts = build_mask_options(
+        let prepared = prepare_curvilinear_input(
+            &lon,
+            &lat,
             area_mode,
             edge_rule,
             wrap_lon,
             use_overlap_resolution,
             parallel,
         )?;
-        let lon_owned;
-        let lon_slice = if let Some(s) = c_contiguous_slice_2d(&lon) {
-            s
-        } else {
-            lon_owned = lon.as_array().iter().copied().collect::<Vec<f64>>();
-            lon_owned.as_slice()
-        };
-        let lat_owned;
-        let lat_slice = if let Some(s) = c_contiguous_slice_2d(&lat) {
-            s
-        } else {
-            lat_owned = lat.as_array().iter().copied().collect::<Vec<f64>>();
-            lat_owned.as_slice()
-        };
+        let (n_lat, n_lon) = prepared.shape;
+        let opts = prepared.opts;
+        let lon_slice = prepared.lon.as_ref();
+        let lat_slice = prepared.lat.as_ref();
         let w2d = extract_weights_2d(weights, n_lat, n_lon)?;
         let work = self.inner.len().max(1) * n_lat * n_lon;
         let prep = Arc::clone(&self.inner);
@@ -4789,36 +4798,19 @@ impl PyPreparedRegions {
         parallel: bool,
         min_frac: Option<f64>,
     ) -> PyResult<Bound<'py, PyArray3<u8>>> {
-        let shape = lon.shape();
-        if shape != lat.shape() {
-            return Err(PyValueError::new_err(format!(
-                "curvilinear lon shape {:?} != lat shape {:?}",
-                shape,
-                lat.shape()
-            )));
-        }
-        let (n_lat, n_lon) = (shape[0], shape[1]);
-        let opts = build_mask_options(
+        let prepared = prepare_curvilinear_input(
+            &lon,
+            &lat,
             area_mode,
             edge_rule,
             wrap_lon,
             use_overlap_resolution,
             parallel,
         )?;
-        let lon_owned;
-        let lon_slice = if let Some(s) = c_contiguous_slice_2d(&lon) {
-            s
-        } else {
-            lon_owned = lon.as_array().iter().copied().collect::<Vec<f64>>();
-            lon_owned.as_slice()
-        };
-        let lat_owned;
-        let lat_slice = if let Some(s) = c_contiguous_slice_2d(&lat) {
-            s
-        } else {
-            lat_owned = lat.as_array().iter().copied().collect::<Vec<f64>>();
-            lat_owned.as_slice()
-        };
+        let (n_lat, n_lon) = prepared.shape;
+        let opts = prepared.opts;
+        let lon_slice = prepared.lon.as_ref();
+        let lat_slice = prepared.lat.as_ref();
         let n_reg = self.inner.len();
         let n_bytes = n_reg.div_ceil(8);
         let prep = Arc::clone(&self.inner);
@@ -4862,36 +4854,19 @@ impl PyPreparedRegions {
         parallel: bool,
         min_frac: Option<f64>,
     ) -> PyResult<(Vec<usize>, Bound<'py, PyArray3<u8>>)> {
-        let shape = lon.shape();
-        if shape != lat.shape() {
-            return Err(PyValueError::new_err(format!(
-                "curvilinear lon shape {:?} != lat shape {:?}",
-                shape,
-                lat.shape()
-            )));
-        }
-        let (n_lat, n_lon) = (shape[0], shape[1]);
-        let opts = build_mask_options(
+        let prepared = prepare_curvilinear_input(
+            &lon,
+            &lat,
             area_mode,
             edge_rule,
             wrap_lon,
             use_overlap_resolution,
             parallel,
         )?;
-        let lon_owned;
-        let lon_slice = if let Some(s) = c_contiguous_slice_2d(&lon) {
-            s
-        } else {
-            lon_owned = lon.as_array().iter().copied().collect::<Vec<f64>>();
-            lon_owned.as_slice()
-        };
-        let lat_owned;
-        let lat_slice = if let Some(s) = c_contiguous_slice_2d(&lat) {
-            s
-        } else {
-            lat_owned = lat.as_array().iter().copied().collect::<Vec<f64>>();
-            lat_owned.as_slice()
-        };
+        let (n_lat, n_lon) = prepared.shape;
+        let opts = prepared.opts;
+        let lon_slice = prepared.lon.as_ref();
+        let lat_slice = prepared.lat.as_ref();
         let prep = Arc::clone(&self.inner);
         let (active, packed) =
             maybe_detach(py, self.inner.len().max(1) * n_lat * n_lon, move || {
@@ -4935,33 +4910,19 @@ impl PyPreparedRegions {
         use_overlap_resolution: bool,
         parallel: bool,
     ) -> PyResult<Bound<'py, PyArray2<u8>>> {
-        let n_cells = lon.len();
-        if n_cells != lat.len() {
-            return Err(PyValueError::new_err(
-                "unstructured lon and lat lengths differ",
-            ));
-        }
-        let opts = build_mask_options(
+        let prepared = prepare_unstructured_input(
+            &lon,
+            &lat,
             area_mode,
             edge_rule,
             wrap_lon,
             use_overlap_resolution,
             parallel,
         )?;
-        let lon_owned;
-        let lon_slice = if let Ok(s) = lon.as_slice() {
-            s
-        } else {
-            lon_owned = lon.as_array().to_vec();
-            lon_owned.as_slice()
-        };
-        let lat_owned;
-        let lat_slice = if let Ok(s) = lat.as_slice() {
-            s
-        } else {
-            lat_owned = lat.as_array().to_vec();
-            lat_owned.as_slice()
-        };
+        let n_cells = prepared.n_cells;
+        let opts = prepared.opts;
+        let lon_slice = prepared.lon.as_ref();
+        let lat_slice = prepared.lat.as_ref();
         let n_reg = self.inner.len();
         let n_bytes = n_reg.div_ceil(8);
         let prep = Arc::clone(&self.inner);
@@ -4985,33 +4946,19 @@ impl PyPreparedRegions {
         use_overlap_resolution: bool,
         parallel: bool,
     ) -> PyResult<(Vec<usize>, Bound<'py, PyArray2<u8>>)> {
-        let n_cells = lon.len();
-        if n_cells != lat.len() {
-            return Err(PyValueError::new_err(
-                "unstructured lon and lat lengths differ",
-            ));
-        }
-        let opts = build_mask_options(
+        let prepared = prepare_unstructured_input(
+            &lon,
+            &lat,
             area_mode,
             edge_rule,
             wrap_lon,
             use_overlap_resolution,
             parallel,
         )?;
-        let lon_owned;
-        let lon_slice = if let Ok(s) = lon.as_slice() {
-            s
-        } else {
-            lon_owned = lon.as_array().to_vec();
-            lon_owned.as_slice()
-        };
-        let lat_owned;
-        let lat_slice = if let Ok(s) = lat.as_slice() {
-            s
-        } else {
-            lat_owned = lat.as_array().to_vec();
-            lat_owned.as_slice()
-        };
+        let n_cells = prepared.n_cells;
+        let opts = prepared.opts;
+        let lon_slice = prepared.lon.as_ref();
+        let lat_slice = prepared.lat.as_ref();
         let prep = Arc::clone(&self.inner);
         let (active, packed) = maybe_detach(py, self.inner.len().max(1) * n_cells, move || {
             prep.mask_unstructured_3d_bitpacked_active(lon_slice, lat_slice, opts)
