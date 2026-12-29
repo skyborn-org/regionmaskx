@@ -3809,7 +3809,7 @@ fn test_unstructured_3d_rtree_edge_cases_and_bitpacked_parity() {
 }
 
 #[test]
-fn test_unstructured_3d_incoherent_many_regions_regression() {
+fn test_unstructured_3d_incoherent_many_regions_parity() {
     // 500 non-overlapping regions on a 25x20 grid across [-180, 180] x [-80, 80]
     let n_regions = 500usize;
     let cols = 25usize;
