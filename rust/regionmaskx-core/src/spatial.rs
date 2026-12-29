@@ -9,8 +9,8 @@ use crate::geometry::{
     compute_bbox, infer_pole_mode, lon_wrap_shift_range, ring_crosses_antimeridian,
     ring_signed_area, ring_unwrapped_dlon_sum, unwrap_ring_lons_with_pole, wrap_delta_lon_180,
 };
-use crate::scanline::segment_intersects_aabb;
-use crate::{BBox, EdgeRule, PoleMode, RegionArena};
+use crate::scanline::{point_in_part, segment_intersects_aabb};
+use crate::{BBox, EdgeRule, MaskOptions, PoleMode, RegionArena};
 
 /// Threshold edge count above which a `PolygonPart` builds a multi-slab Y-index.
 const Y_SLAB_EDGE_THRESHOLD: usize = 32;
@@ -117,6 +117,7 @@ pub struct RegionSpatialIndex {
     slab_edge_ids: Vec<u32>,
     polar_parts: Vec<u32>,
     global_bbox: Option<BBox>,
+    is_projected: bool,
 }
 
 impl RegionSpatialIndex {
@@ -473,6 +474,7 @@ impl RegionSpatialIndex {
             slab_edge_ids,
             polar_parts,
             global_bbox,
+            is_projected: arena_is_projected,
         }
     }
 
@@ -734,4 +736,738 @@ impl RegionSpatialIndex {
             PoleMode::None => false,
         }
     }
+
+    /// Returns `true` if any two polygon parts belonging to **different** regions have a
+    /// non-empty 2D interior intersection (positive-area overlap), using the R-tree to prune
+    /// candidate pairs and exiting early on the first confirmed overlap.
+    ///
+    /// Adjacent polygons that only touch along shared edges or vertices return `false`.
+    /// Accounts for holes, geographic `360°` antimeridian wrapping, and polar-cap parts.
+    pub fn has_overlap(&self, n_regions: usize) -> bool {
+        if n_regions <= 1 || self.parts.len() <= 1 {
+            return false;
+        }
+        let Some(gb) = self.global_bbox else {
+            return false;
+        };
+        let wrap_lon = !self.is_projected;
+        let mut candidates: Vec<u32> = Vec::new();
+        let mut crossings: Vec<f64> = Vec::new();
+        let mut splits: Vec<f64> = Vec::new();
+
+        for part_a_idx in 0..self.parts.len() {
+            let part_a = &self.parts[part_a_idx];
+            if part_a.edge_len == 0 {
+                continue;
+            }
+            candidates.clear();
+
+            if part_a.pole_mode != PoleMode::None {
+                let q = BBox::new(
+                    gb.min_lon,
+                    part_a.bbox.min_lat,
+                    gb.max_lon,
+                    part_a.bbox.max_lat,
+                );
+                for item in self.query_bbox(q) {
+                    if (item.part_idx as usize) > part_a_idx && item.region_idx != part_a.region_idx
+                    {
+                        candidates.push(item.part_idx);
+                    }
+                }
+            } else {
+                let shifts = lon_wrap_shift_range(
+                    gb.min_lon,
+                    gb.max_lon,
+                    part_a.bbox.min_lon,
+                    part_a.bbox.max_lon,
+                    wrap_lon,
+                );
+                for k in shifts {
+                    let delta = (k as f64) * 360.0;
+                    let q = BBox::new(
+                        part_a.bbox.min_lon - delta,
+                        part_a.bbox.min_lat,
+                        part_a.bbox.max_lon - delta,
+                        part_a.bbox.max_lat,
+                    );
+                    for item in self.query_bbox(q) {
+                        if (item.part_idx as usize) > part_a_idx
+                            && item.region_idx != part_a.region_idx
+                        {
+                            candidates.push(item.part_idx);
+                        }
+                    }
+                }
+            }
+
+            for &p_idx in &self.polar_parts {
+                if (p_idx as usize) <= part_a_idx {
+                    continue;
+                }
+                let p = &self.parts[p_idx as usize];
+                if p.region_idx != part_a.region_idx
+                    && part_a.bbox.max_lat > p.bbox.min_lat
+                    && part_a.bbox.min_lat < p.bbox.max_lat
+                {
+                    candidates.push(p_idx);
+                }
+            }
+
+            if candidates.is_empty() {
+                continue;
+            }
+            if candidates.len() > 1 {
+                candidates.sort_unstable();
+                candidates.dedup();
+            }
+
+            for &part_b_idx in &candidates {
+                let part_b = &self.parts[part_b_idx as usize];
+                if part_b.edge_len == 0 {
+                    continue;
+                }
+                if self.parts_have_interior_overlap(
+                    part_a,
+                    part_b,
+                    wrap_lon,
+                    &mut crossings,
+                    &mut splits,
+                ) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn parts_have_interior_overlap(
+        &self,
+        part_a: &PreparedPart,
+        part_b: &PreparedPart,
+        wrap_lon: bool,
+        crossings: &mut Vec<f64>,
+        splits: &mut Vec<f64>,
+    ) -> bool {
+        let ov_min_y = part_a.bbox.min_lat.max(part_b.bbox.min_lat);
+        let ov_max_y = part_a.bbox.max_lat.min(part_b.bbox.max_lat);
+        if ov_min_y >= ov_max_y {
+            return false;
+        }
+
+        if part_a.pole_mode != PoleMode::None || part_b.pole_mode != PoleMode::None {
+            return self
+                .polar_parts_have_interior_overlap(part_a, part_b, ov_min_y, ov_max_y, crossings);
+        }
+
+        let shifts = lon_wrap_shift_range(
+            part_b.bbox.min_lon,
+            part_b.bbox.max_lon,
+            part_a.bbox.min_lon,
+            part_a.bbox.max_lon,
+            wrap_lon,
+        );
+        for k in shifts {
+            let delta = (k as f64) * 360.0;
+            let b_min_x = part_b.bbox.min_lon + delta;
+            let b_max_x = part_b.bbox.max_lon + delta;
+            let ov_min_x = part_a.bbox.min_lon.max(b_min_x);
+            let ov_max_x = part_a.bbox.max_lon.min(b_max_x);
+            if ov_min_x >= ov_max_x {
+                continue;
+            }
+            if part_a.is_simple_rect && part_b.is_simple_rect {
+                return true;
+            }
+            let ov_bbox = BBox::new(ov_min_x, ov_min_y, ov_max_x, ov_max_y);
+            if self
+                .nonpolar_parts_overlap_unwrapped(part_a, part_b, delta, ov_bbox, crossings, splits)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn nonpolar_parts_overlap_unwrapped(
+        &self,
+        part_a: &PreparedPart,
+        part_b: &PreparedPart,
+        delta: f64,
+        ov_bbox: BBox,
+        crossings: &mut Vec<f64>,
+        splits: &mut Vec<f64>,
+    ) -> bool {
+        // 1. Proper edge-edge crossings (pruned by overlap bbox and Y-slabs).
+        if self.any_proper_edge_crossing(part_a, part_b, delta, ov_bbox) {
+            return true;
+        }
+
+        // 2. Any vertex or sub-segment midpoint of A strictly inside B (shifted by delta).
+        for e_a in self.part_edges(part_a) {
+            if e_a.x_max < ov_bbox.min_lon
+                || e_a.x_min > ov_bbox.max_lon
+                || e_a.y_max < ov_bbox.min_lat
+                || e_a.y_min > ov_bbox.max_lat
+            {
+                continue;
+            }
+            if ov_bbox.contains_point(e_a.x0, e_a.y0)
+                && self.point_strictly_in_nonpolar_part(part_b, e_a.x0 - delta, e_a.y0)
+            {
+                return true;
+            }
+            if self.edge_has_interior_point_in_nonpolar_part(e_a, 0.0, part_b, delta, splits) {
+                return true;
+            }
+        }
+
+        // 3. Symmetrically, any vertex or sub-segment midpoint of B (shifted by delta) strictly inside A.
+        for e_b in self.part_edges(part_b) {
+            let bx_min = e_b.x_min + delta;
+            let bx_max = e_b.x_max + delta;
+            if bx_max < ov_bbox.min_lon
+                || bx_min > ov_bbox.max_lon
+                || e_b.y_max < ov_bbox.min_lat
+                || e_b.y_min > ov_bbox.max_lat
+            {
+                continue;
+            }
+            let bx0 = e_b.x0 + delta;
+            if ov_bbox.contains_point(bx0, e_b.y0)
+                && self.point_strictly_in_nonpolar_part(part_a, bx0, e_b.y0)
+            {
+                return true;
+            }
+            if self.edge_has_interior_point_in_nonpolar_part(e_b, delta, part_a, 0.0, splits) {
+                return true;
+            }
+        }
+
+        // 4. Interior witness points (handles identical polygons and boundary-coincident containment).
+        if self.has_interior_witness_in_other(part_a, 0.0, part_b, delta, ov_bbox, crossings) {
+            return true;
+        }
+        if self.has_interior_witness_in_other(part_b, delta, part_a, 0.0, ov_bbox, crossings) {
+            return true;
+        }
+
+        false
+    }
+
+    fn polar_parts_have_interior_overlap(
+        &self,
+        part_a: &PreparedPart,
+        part_b: &PreparedPart,
+        ov_min_y: f64,
+        ov_max_y: f64,
+        crossings: &mut Vec<f64>,
+    ) -> bool {
+        // 1. Check pole neighborhood when both parts enclose the same pole.
+        let both_south = matches!(part_a.pole_mode, PoleMode::South | PoleMode::Both)
+            && matches!(part_b.pole_mode, PoleMode::South | PoleMode::Both);
+        if both_south {
+            let py = -89.999_999;
+            if self.point_strictly_in_part_geo(part_a, 0.0, py)
+                && self.point_strictly_in_part_geo(part_b, 0.0, py)
+            {
+                return true;
+            }
+        }
+        let both_north = matches!(part_a.pole_mode, PoleMode::North | PoleMode::Both)
+            && matches!(part_b.pole_mode, PoleMode::North | PoleMode::Both);
+        if both_north {
+            let py = 89.999_999;
+            if self.point_strictly_in_part_geo(part_a, 0.0, py)
+                && self.point_strictly_in_part_geo(part_b, 0.0, py)
+            {
+                return true;
+            }
+        }
+
+        // 2. Proper edge crossings across relevant 360° shifts.
+        let k_start = ((part_a.bbox.min_lon - part_b.bbox.max_lon) / 360.0).floor() as i32 - 1;
+        let k_end = ((part_a.bbox.max_lon - part_b.bbox.min_lon) / 360.0).ceil() as i32 + 1;
+        let ov_y_bbox = BBox::new(f64::NEG_INFINITY, ov_min_y, f64::INFINITY, ov_max_y);
+        for k in k_start..=k_end {
+            let delta = (k as f64) * 360.0;
+            if self.any_proper_edge_crossing(part_a, part_b, delta, ov_y_bbox) {
+                return true;
+            }
+        }
+
+        // 3. Vertices and edge midpoints of A strictly inside B, and vice versa.
+        for e_a in self.part_edges(part_a) {
+            if e_a.y_max < ov_min_y || e_a.y_min > ov_max_y {
+                continue;
+            }
+            if self.point_strictly_in_part_geo(part_b, e_a.x0, e_a.y0) {
+                return true;
+            }
+            let mx = 0.5 * (e_a.x0 + e_a.x1);
+            let my = 0.5 * (e_a.y0 + e_a.y1);
+            if self.point_strictly_in_part_geo(part_b, mx, my) {
+                return true;
+            }
+        }
+        for e_b in self.part_edges(part_b) {
+            if e_b.y_max < ov_min_y || e_b.y_min > ov_max_y {
+                continue;
+            }
+            if self.point_strictly_in_part_geo(part_a, e_b.x0, e_b.y0) {
+                return true;
+            }
+            let mx = 0.5 * (e_b.x0 + e_b.x1);
+            let my = 0.5 * (e_b.y0 + e_b.y1);
+            if self.point_strictly_in_part_geo(part_a, mx, my) {
+                return true;
+            }
+        }
+
+        // 4. Interior witness points on a non-vertex latitude inside (ov_min_y, ov_max_y).
+        if let Some(y_scan) = self.pick_scanline_y(part_a, ov_min_y, ov_max_y) {
+            if part_a.pole_mode == PoleMode::None {
+                self.collect_nonpolar_scanline_crossings(part_a, 0.0, y_scan, crossings);
+                for pair in crossings.chunks_exact(2) {
+                    if pair[1] > pair[0] {
+                        let wx = 0.5 * (pair[0] + pair[1]);
+                        if self.point_strictly_in_part_geo(part_b, wx, y_scan) {
+                            return true;
+                        }
+                    }
+                }
+            } else if part_b.pole_mode == PoleMode::None {
+                if let Some(y_scan_b) = self.pick_scanline_y(part_b, ov_min_y, ov_max_y) {
+                    self.collect_nonpolar_scanline_crossings(part_b, 0.0, y_scan_b, crossings);
+                    for pair in crossings.chunks_exact(2) {
+                        if pair[1] > pair[0] {
+                            let wx = 0.5 * (pair[0] + pair[1]);
+                            if self.point_strictly_in_part_geo(part_a, wx, y_scan_b) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Both are polar: probe a few longitudes at y_scan.
+                for step in 0..8 {
+                    let wx = -157.5 + (step as f64) * 45.0;
+                    if self.point_strictly_in_part_geo(part_a, wx, y_scan)
+                        && self.point_strictly_in_part_geo(part_b, wx, y_scan)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        false
+    }
+
+    fn any_proper_edge_crossing(
+        &self,
+        part_a: &PreparedPart,
+        part_b: &PreparedPart,
+        delta: f64,
+        ov_bbox: BBox,
+    ) -> bool {
+        let b_edges = self.part_edges(part_b);
+        for e_a in self.part_edges(part_a) {
+            if e_a.x_max < ov_bbox.min_lon
+                || e_a.x_min > ov_bbox.max_lon
+                || e_a.y_max < ov_bbox.min_lat
+                || e_a.y_min > ov_bbox.max_lat
+            {
+                continue;
+            }
+            if part_b.slab_count > 0 {
+                let s0 = (((e_a.y_min - part_b.slab_lat_min) * part_b.slab_inv_height).floor()
+                    as isize)
+                    .clamp(0, (part_b.slab_count - 1) as isize) as usize;
+                let s1 = (((e_a.y_max - part_b.slab_lat_min) * part_b.slab_inv_height).floor()
+                    as isize)
+                    .clamp(0, (part_b.slab_count - 1) as isize) as usize;
+                for s in s0..=s1 {
+                    let off_idx = (part_b.slab_offset_start as usize) + s;
+                    let start = self.slab_offsets[off_idx] as usize;
+                    let end = self.slab_offsets[off_idx + 1] as usize;
+                    for &e_idx in &self.slab_edge_ids[start..end] {
+                        let e_b = &self.edges[e_idx as usize];
+                        if e_a.y_max < e_b.y_min
+                            || e_a.y_min > e_b.y_max
+                            || e_a.x_max < e_b.x_min + delta
+                            || e_a.x_min > e_b.x_max + delta
+                        {
+                            continue;
+                        }
+                        if segments_properly_cross(
+                            e_a,
+                            e_b.x0 + delta,
+                            e_b.y0,
+                            e_b.x1 + delta,
+                            e_b.y1,
+                        ) {
+                            return true;
+                        }
+                    }
+                }
+            } else {
+                for e_b in b_edges {
+                    if e_a.y_max < e_b.y_min
+                        || e_a.y_min > e_b.y_max
+                        || e_a.x_max < e_b.x_min + delta
+                        || e_a.x_min > e_b.x_max + delta
+                    {
+                        continue;
+                    }
+                    if segments_properly_cross(e_a, e_b.x0 + delta, e_b.y0, e_b.x1 + delta, e_b.y1)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Tests whether any point in the open interior of `edge` (shifted by `edge_shift`) lies
+    /// strictly inside `target` (shifted by `target_shift`). Splits `edge` at any vertex of
+    /// `target` that touches `edge`'s interior so touching vertices cannot mask an interior sub-segment.
+    fn edge_has_interior_point_in_nonpolar_part(
+        &self,
+        edge: &Edge2D,
+        edge_shift: f64,
+        target: &PreparedPart,
+        target_shift: f64,
+        splits: &mut Vec<f64>,
+    ) -> bool {
+        let rel = edge_shift - target_shift;
+        let ax0 = edge.x0 + rel;
+        let ay0 = edge.y0;
+        let ax1 = edge.x1 + rel;
+        let ay1 = edge.y1;
+        let dx = ax1 - ax0;
+        let dy = ay1 - ay0;
+        let len_sq = dx * dx + dy * dy;
+        if len_sq == 0.0 {
+            return false;
+        }
+
+        // Fast check: test the edge midpoint first.
+        let mid_x = 0.5 * (ax0 + ax1);
+        let mid_y = 0.5 * (ay0 + ay1);
+        if self.point_strictly_in_nonpolar_part(target, mid_x, mid_y) {
+            return true;
+        }
+
+        // Collect any vertices of `target` lying strictly on the open segment `(a0, a1)`.
+        splits.clear();
+        let ex_min = ax0.min(ax1);
+        let ex_max = ax0.max(ax1);
+        let ey_min = ay0.min(ay1);
+        let ey_max = ay0.max(ay1);
+
+        let mut check_vertex = |vx: f64, vy: f64| {
+            if point_on_segment_coords(vx, vy, ax0, ay0, ax1, ay1, ex_min, ex_max, ey_min, ey_max) {
+                let t = ((vx - ax0) * dx + (vy - ay0) * dy) / len_sq;
+                if t > 1e-9 && t < 1.0 - 1e-9 {
+                    splits.push(t);
+                }
+            }
+        };
+
+        if target.slab_count > 0 {
+            let s0 = (((ey_min - target.slab_lat_min) * target.slab_inv_height).floor() as isize)
+                .clamp(0, (target.slab_count - 1) as isize) as usize;
+            let s1 = (((ey_max - target.slab_lat_min) * target.slab_inv_height).floor() as isize)
+                .clamp(0, (target.slab_count - 1) as isize) as usize;
+            for s in s0..=s1 {
+                let off_idx = (target.slab_offset_start as usize) + s;
+                let start = self.slab_offsets[off_idx] as usize;
+                let end = self.slab_offsets[off_idx + 1] as usize;
+                for &e_idx in &self.slab_edge_ids[start..end] {
+                    let te = &self.edges[e_idx as usize];
+                    check_vertex(te.x0, te.y0);
+                }
+            }
+        } else {
+            for te in self.part_edges(target) {
+                check_vertex(te.x0, te.y0);
+            }
+        }
+
+        if splits.is_empty() {
+            return false;
+        }
+        splits.sort_unstable_by(f64::total_cmp);
+
+        let mut prev_t = 0.0_f64;
+        for &t in splits.iter() {
+            if t - prev_t > 1e-9 {
+                let tm = 0.5 * (prev_t + t);
+                if self.point_strictly_in_nonpolar_part(target, ax0 + tm * dx, ay0 + tm * dy) {
+                    return true;
+                }
+            }
+            prev_t = t;
+        }
+        if 1.0 - prev_t > 1e-9 {
+            let tm = 0.5 * (prev_t + 1.0);
+            if self.point_strictly_in_nonpolar_part(target, ax0 + tm * dx, ay0 + tm * dy) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn has_interior_witness_in_other(
+        &self,
+        src: &PreparedPart,
+        src_shift: f64,
+        dst: &PreparedPart,
+        dst_shift: f64,
+        ov_bbox: BBox,
+        crossings: &mut Vec<f64>,
+    ) -> bool {
+        let Some(y_scan) = self.pick_scanline_y(src, ov_bbox.min_lat, ov_bbox.max_lat) else {
+            return false;
+        };
+        self.collect_nonpolar_scanline_crossings(src, src_shift, y_scan, crossings);
+        for pair in crossings.chunks_exact(2) {
+            let lo = pair[0].max(ov_bbox.min_lon);
+            let hi = pair[1].min(ov_bbox.max_lon);
+            if hi > lo {
+                let wx = 0.5 * (lo + hi);
+                if self.point_strictly_in_nonpolar_part(dst, wx - dst_shift, y_scan) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Selects a latitude strictly inside `(min_y, max_y)` that does not coincide with any vertex
+    /// latitude of `part`, ensuring clean even-odd scanline crossings.
+    fn pick_scanline_y(&self, part: &PreparedPart, min_y: f64, max_y: f64) -> Option<f64> {
+        if !(min_y < max_y) {
+            return None;
+        }
+        let mut y_lo = min_y;
+        let mut y_hi = max_y;
+
+        // Prefer a bracket spanned by an actual non-horizontal edge of `part` so `part` is
+        // guaranteed to have crossings at the chosen scanline.
+        for e in self.part_edges(part) {
+            if e.y_min < max_y && e.y_max > min_y && e.y_max > e.y_min {
+                let ey0 = e.y_min.max(min_y);
+                let ey1 = e.y_max.min(max_y);
+                if ey1 > ey0 {
+                    y_lo = ey0;
+                    y_hi = ey1;
+                    break;
+                }
+            }
+        }
+
+        // Narrow `(y_lo, y_hi)` so no vertex latitude of `part` falls strictly inside it.
+        for e in self.part_edges(part) {
+            if e.y0 > y_lo && e.y0 < y_hi {
+                if e.y0 - y_lo >= y_hi - e.y0 {
+                    y_hi = e.y0;
+                } else {
+                    y_lo = e.y0;
+                }
+            }
+        }
+        let y_mid = 0.5 * (y_lo + y_hi);
+        if y_mid > y_lo && y_mid < y_hi {
+            Some(y_mid)
+        } else {
+            None
+        }
+    }
+
+    fn collect_nonpolar_scanline_crossings(
+        &self,
+        part: &PreparedPart,
+        shift_x: f64,
+        y: f64,
+        crossings: &mut Vec<f64>,
+    ) {
+        crossings.clear();
+        if let Some(ids) = self.slab_edge_ids_for_lat(part, y) {
+            for &e_idx in ids {
+                let e = &self.edges[e_idx as usize];
+                if (e.y0 > y) != (e.y1 > y) {
+                    let t = (y - e.y0) / (e.y1 - e.y0);
+                    crossings.push((e.x0 + t * (e.x1 - e.x0)) + shift_x);
+                }
+            }
+        } else {
+            for e in self.part_edges(part) {
+                if (e.y0 > y) != (e.y1 > y) {
+                    let t = (y - e.y0) / (e.y1 - e.y0);
+                    crossings.push((e.x0 + t * (e.x1 - e.x0)) + shift_x);
+                }
+            }
+        }
+        crossings.sort_unstable_by(f64::total_cmp);
+    }
+
+    /// Returns `true` iff `(px, py)` lies strictly inside `part` (not on any exterior or hole edge)
+    /// in unwrapped coordinates.
+    fn point_strictly_in_nonpolar_part(&self, part: &PreparedPart, px: f64, py: f64) -> bool {
+        if px <= part.bbox.min_lon
+            || px >= part.bbox.max_lon
+            || py <= part.bbox.min_lat
+            || py >= part.bbox.max_lat
+        {
+            return false;
+        }
+        let mut inside = false;
+        if let Some(ids) = self.slab_edge_ids_for_lat(part, py) {
+            for &e_idx in ids {
+                let e = &self.edges[e_idx as usize];
+                if point_on_edge(px, py, e) {
+                    return false;
+                }
+                if (e.y0 > py) != (e.y1 > py) {
+                    let x_int = e.x0 + (py - e.y0) * (e.x1 - e.x0) / (e.y1 - e.y0);
+                    if px < x_int {
+                        inside = !inside;
+                    }
+                }
+            }
+        } else {
+            for e in self.part_edges(part) {
+                if point_on_edge(px, py, e) {
+                    return false;
+                }
+                if (e.y0 > py) != (e.y1 > py) {
+                    let x_int = e.x0 + (py - e.y0) * (e.x1 - e.x0) / (e.y1 - e.y0);
+                    if px < x_int {
+                        inside = !inside;
+                    }
+                }
+            }
+        }
+        inside
+    }
+
+    /// Geographic strict point-in-part test supporting both polar and non-polar parts with `360°`
+    /// longitude wrapping.
+    fn point_strictly_in_part_geo(&self, part: &PreparedPart, px: f64, py: f64) -> bool {
+        if !px.is_finite() || !py.is_finite() || py <= part.bbox.min_lat || py >= part.bbox.max_lat
+        {
+            return false;
+        }
+        if part.pole_mode == PoleMode::None {
+            let shifts = lon_wrap_shift_range(part.bbox.min_lon, part.bbox.max_lon, px, px, true);
+            for k in shifts {
+                let qx = px - (k as f64) * 360.0;
+                if self.point_strictly_in_nonpolar_part(part, qx, py) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Reject points lying directly on any edge of the polar part (under 360° wrapping).
+        for e in self.part_edges(part) {
+            if py < e.y_min - 1e-9 || py > e.y_max + 1e-9 {
+                continue;
+            }
+            let shifts = lon_wrap_shift_range(e.x_min, e.x_max, px, px, true);
+            for k in shifts {
+                let qx = px - (k as f64) * 360.0;
+                if point_on_edge(qx, py, e) {
+                    return false;
+                }
+            }
+        }
+
+        let opts = MaskOptions {
+            edge_rule: EdgeRule::Regionmask,
+            wrap_lon: true,
+            ..Default::default()
+        };
+        point_in_part(self, part, px, py, opts)
+    }
+}
+
+#[inline]
+fn orient_2d(px: f64, py: f64, qx: f64, qy: f64, rx: f64, ry: f64) -> f64 {
+    (qx - px) * (ry - py) - (qy - py) * (rx - px)
+}
+
+/// Returns `true` iff segment `a` and segment `(bx0, by0) -> (bx1, by1)` properly cross at a single
+/// point strictly interior to both segments (excluding shared endpoints, T-junctions, and
+/// collinear overlaps).
+#[inline]
+fn segments_properly_cross(a: &Edge2D, bx0: f64, by0: f64, bx1: f64, by1: f64) -> bool {
+    let len_a = (a.x1 - a.x0).hypot(a.y1 - a.y0);
+    let len_b = (bx1 - bx0).hypot(by1 - by0);
+    if len_a == 0.0 || len_b == 0.0 {
+        return false;
+    }
+    let tol = 1e-12 * (len_a * len_b).max(1e-24);
+
+    let o1 = orient_2d(a.x0, a.y0, a.x1, a.y1, bx0, by0);
+    let o2 = orient_2d(a.x0, a.y0, a.x1, a.y1, bx1, by1);
+    let straddles_a = (o1 > tol && o2 < -tol) || (o1 < -tol && o2 > tol);
+    if !straddles_a {
+        return false;
+    }
+
+    let o3 = orient_2d(bx0, by0, bx1, by1, a.x0, a.y0);
+    let o4 = orient_2d(bx0, by0, bx1, by1, a.x1, a.y1);
+    (o3 > tol && o4 < -tol) || (o3 < -tol && o4 > tol)
+}
+
+#[inline]
+fn point_on_edge(px: f64, py: f64, e: &Edge2D) -> bool {
+    point_on_segment_coords(
+        px, py, e.x0, e.y0, e.x1, e.y1, e.x_min, e.x_max, e.y_min, e.y_max,
+    )
+}
+
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "inline geometric primitive taking precomputed segment bounds"
+)]
+fn point_on_segment_coords(
+    px: f64,
+    py: f64,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    x_min: f64,
+    x_max: f64,
+    y_min: f64,
+    y_max: f64,
+) -> bool {
+    let scale = 1.0_f64
+        .max(x0.abs())
+        .max(y0.abs())
+        .max(x1.abs())
+        .max(y1.abs());
+    let eps = 1e-12 * scale;
+    if px < x_min - eps || px > x_max + eps || py < y_min - eps || py > y_max + eps {
+        return false;
+    }
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let len_sq = dx * dx + dy * dy;
+    if len_sq == 0.0 {
+        return (px - x0).hypot(py - y0) <= eps;
+    }
+    let cross = (px - x0) * dy - (py - y0) * dx;
+    if cross * cross > eps * eps * len_sq {
+        return false;
+    }
+    let dot = (px - x0) * dx + (py - y0) * dy;
+    let margin = eps * len_sq.sqrt();
+    dot >= -margin && dot <= len_sq + margin
 }

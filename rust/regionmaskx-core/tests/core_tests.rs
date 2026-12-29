@@ -3547,3 +3547,334 @@ fn test_fgb_write_read_and_bbox_pushdown() {
     assert!(write_fgb_polygons(&features, None, 1).is_err());
     assert!(read_fgb_bytes(b"not_fgb!", None).is_err());
 }
+
+#[test]
+fn test_has_overlap_basic_and_adjacent() {
+    // Empty and single-region catalogs short-circuit to false.
+    let empty = PreparedRegions::new(RegionArenaBuilder::new().build()).unwrap();
+    assert!(!empty.has_overlap());
+
+    let single = build_box_regions(&[(0, "ONLY", BBox::new(0.0, 0.0, 10.0, 10.0))]);
+    assert!(!single.has_overlap());
+
+    // Disjoint boxes -> false
+    let disjoint = build_box_regions(&[
+        (0, "A", BBox::new(0.0, 0.0, 10.0, 10.0)),
+        (1, "B", BBox::new(20.0, 0.0, 30.0, 10.0)),
+    ]);
+    assert!(!disjoint.has_overlap());
+
+    // Adjacent boxes sharing an edge or vertex (4-quadrant checkerboard) -> false
+    let adjacent = build_box_regions(&[
+        (0, "BL", BBox::new(0.0, 0.0, 10.0, 10.0)),
+        (1, "BR", BBox::new(10.0, 0.0, 20.0, 10.0)),
+        (2, "TL", BBox::new(0.0, 10.0, 10.0, 20.0)),
+        (3, "TR", BBox::new(10.0, 10.0, 20.0, 20.0)),
+    ]);
+    assert!(!adjacent.has_overlap());
+
+    // Adjacent non-rectangular triangles sharing a diagonal edge -> false
+    let mut tri_builder = RegionArenaBuilder::new();
+    tri_builder
+        .push_region(
+            0,
+            "T0",
+            "T0",
+            None,
+            &[(&[0.0, 10.0, 0.0], &[0.0, 0.0, 10.0], vec![])],
+        )
+        .unwrap();
+    tri_builder
+        .push_region(
+            1,
+            "T1",
+            "T1",
+            None,
+            &[(&[10.0, 10.0, 0.0], &[0.0, 10.0, 10.0], vec![])],
+        )
+        .unwrap();
+    let adjacent_tris = PreparedRegions::new(tri_builder.build()).unwrap();
+    assert!(!adjacent_tris.has_overlap());
+
+    // Two overlapping boxes -> true
+    let overlapping = build_box_regions(&[
+        (0, "A", BBox::new(0.0, 0.0, 10.0, 10.0)),
+        (1, "B", BBox::new(5.0, 5.0, 15.0, 15.0)),
+    ]);
+    assert!(overlapping.has_overlap());
+}
+
+#[test]
+fn test_has_overlap_crossing_nested_holes_identical_and_inscribed() {
+    // 1. Crossing edges (plus-sign / rotated cross) -> true
+    let mut cross_b = RegionArenaBuilder::new();
+    cross_b
+        .push_region(
+            0,
+            "H",
+            "H",
+            None,
+            &[(&[0.0, 10.0, 10.0, 0.0], &[4.0, 4.0, 6.0, 6.0], vec![])],
+        )
+        .unwrap();
+    cross_b
+        .push_region(
+            1,
+            "V",
+            "V",
+            None,
+            &[(&[4.0, 6.0, 6.0, 4.0], &[0.0, 0.0, 10.0, 10.0], vec![])],
+        )
+        .unwrap();
+    assert!(PreparedRegions::new(cross_b.build()).unwrap().has_overlap());
+
+    // 2. Second region nested strictly inside a hole -> false
+    let outer_x = [0.0, 10.0, 10.0, 0.0];
+    let outer_y = [0.0, 0.0, 10.0, 10.0];
+    let hole_x = [2.0, 8.0, 8.0, 2.0];
+    let hole_y = [2.0, 2.0, 8.0, 8.0];
+    let mut hole_nested_b = RegionArenaBuilder::new();
+    hole_nested_b
+        .push_region(
+            0,
+            "Donut",
+            "D",
+            None,
+            &[(&outer_x, &outer_y, vec![(&hole_x[..], &hole_y[..])])],
+        )
+        .unwrap();
+    hole_nested_b
+        .push_region(
+            1,
+            "IslandInHole",
+            "I",
+            None,
+            &[(&[3.0, 7.0, 7.0, 3.0], &[3.0, 3.0, 7.0, 7.0], vec![])],
+        )
+        .unwrap();
+    assert!(!PreparedRegions::new(hole_nested_b.build())
+        .unwrap()
+        .has_overlap());
+
+    // 3. Second region filling the exact hole (touching hole boundary) -> false
+    let mut hole_exact_b = RegionArenaBuilder::new();
+    hole_exact_b
+        .push_region(
+            0,
+            "Donut",
+            "D",
+            None,
+            &[(&outer_x, &outer_y, vec![(&hole_x[..], &hole_y[..])])],
+        )
+        .unwrap();
+    hole_exact_b
+        .push_region(1, "ExactPlug", "P", None, &[(&hole_x, &hole_y, vec![])])
+        .unwrap();
+    assert!(!PreparedRegions::new(hole_exact_b.build())
+        .unwrap()
+        .has_overlap());
+
+    // 4. Second region nested inside the filled interior (outside the hole) -> true
+    let mut filled_nested_b = RegionArenaBuilder::new();
+    filled_nested_b
+        .push_region(
+            0,
+            "Donut",
+            "D",
+            None,
+            &[(&outer_x, &outer_y, vec![(&hole_x[..], &hole_y[..])])],
+        )
+        .unwrap();
+    filled_nested_b
+        .push_region(
+            1,
+            "InsideWall",
+            "W",
+            None,
+            &[(&[0.5, 1.5, 1.5, 0.5], &[4.0, 4.0, 6.0, 6.0], vec![])],
+        )
+        .unwrap();
+    assert!(PreparedRegions::new(filled_nested_b.build())
+        .unwrap()
+        .has_overlap());
+
+    // 5. Identical polygons with holes -> true
+    let mut identical_b = RegionArenaBuilder::new();
+    identical_b
+        .push_region(
+            0,
+            "D0",
+            "D0",
+            None,
+            &[(&outer_x, &outer_y, vec![(&hole_x[..], &hole_y[..])])],
+        )
+        .unwrap();
+    identical_b
+        .push_region(
+            1,
+            "D1",
+            "D1",
+            None,
+            &[(&outer_x, &outer_y, vec![(&hole_x[..], &hole_y[..])])],
+        )
+        .unwrap();
+    assert!(PreparedRegions::new(identical_b.build())
+        .unwrap()
+        .has_overlap());
+
+    // 6. Inscribed diamond whose vertices all lie on outer square's boundary -> true
+    let mut inscribed_b = RegionArenaBuilder::new();
+    inscribed_b
+        .push_region(0, "Square", "S", None, &[(&outer_x, &outer_y, vec![])])
+        .unwrap();
+    inscribed_b
+        .push_region(
+            1,
+            "Diamond",
+            "D",
+            None,
+            &[(&[5.0, 10.0, 5.0, 0.0], &[0.0, 5.0, 10.0, 5.0], vec![])],
+        )
+        .unwrap();
+    assert!(PreparedRegions::new(inscribed_b.build())
+        .unwrap()
+        .has_overlap());
+
+    // 7. MultiPolygon with two overlapping parts in the SAME region -> false
+    let mut same_reg_b = RegionArenaBuilder::new();
+    same_reg_b
+        .push_region(
+            0,
+            "Multi",
+            "M",
+            None,
+            &[
+                (&[0.0, 10.0, 10.0, 0.0], &[0.0, 0.0, 10.0, 10.0], vec![]),
+                (&[5.0, 15.0, 15.0, 5.0], &[5.0, 5.0, 15.0, 15.0], vec![]),
+            ],
+        )
+        .unwrap();
+    same_reg_b
+        .push_region(
+            1,
+            "Other",
+            "O",
+            None,
+            &[(&[20.0, 30.0, 30.0, 20.0], &[0.0, 0.0, 10.0, 10.0], vec![])],
+        )
+        .unwrap();
+    assert!(!PreparedRegions::new(same_reg_b.build())
+        .unwrap()
+        .has_overlap());
+}
+
+#[test]
+fn test_has_overlap_antimeridian_polar_and_projected() {
+    // 1. Antimeridian-crossing polygon [170, -170] x [-10, 10] overlapping [-175, -165] x [-5, 5] -> true
+    let mut anti_ov = RegionArenaBuilder::new();
+    anti_ov
+        .push_region(
+            0,
+            "Fiji",
+            "FJ",
+            None,
+            &[(
+                &[170.0, -170.0, -170.0, 170.0],
+                &[-10.0, -10.0, 10.0, 10.0],
+                vec![],
+            )],
+        )
+        .unwrap();
+    anti_ov
+        .push_region(
+            1,
+            "East",
+            "E",
+            None,
+            &[(
+                &[-175.0, -165.0, -165.0, -175.0],
+                &[-5.0, -5.0, 5.0, 5.0],
+                vec![],
+            )],
+        )
+        .unwrap();
+    assert!(PreparedRegions::new(anti_ov.build()).unwrap().has_overlap());
+
+    // 2. Antimeridian-adjacent non-overlapping: [170, 180] and [-180, -170] -> false
+    let anti_adj = build_box_regions(&[
+        (0, "WestOf180", BBox::new(170.0, -10.0, 180.0, 10.0)),
+        (1, "EastOf180", BBox::new(-180.0, -10.0, -170.0, 10.0)),
+    ]);
+    assert!(!anti_adj.has_overlap());
+
+    // 3. Polar cap (South Pole, lat <= -70) overlapping a box at [-80, -65] -> true
+    let mut polar_ov = RegionArenaBuilder::new();
+    polar_ov
+        .push_region(
+            0,
+            "Antarctica",
+            "ANT",
+            None,
+            &[(
+                &[-180.0, -90.0, 0.0, 90.0, 180.0, 180.0, -180.0],
+                &[-70.0, -70.0, -70.0, -70.0, -70.0, -90.0, -90.0],
+                vec![],
+            )],
+        )
+        .unwrap();
+    polar_ov
+        .push_region(
+            1,
+            "SouthernBox",
+            "SB",
+            None,
+            &[(
+                &[10.0, 30.0, 30.0, 10.0],
+                &[-80.0, -80.0, -65.0, -65.0],
+                vec![],
+            )],
+        )
+        .unwrap();
+    assert!(PreparedRegions::new(polar_ov.build())
+        .unwrap()
+        .has_overlap());
+
+    // 4. Polar cap (South Pole, lat <= -70) adjacent to a box at [-70, -50] -> false
+    let mut polar_adj = RegionArenaBuilder::new();
+    polar_adj
+        .push_region(
+            0,
+            "Antarctica",
+            "ANT",
+            None,
+            &[(
+                &[-180.0, -90.0, 0.0, 90.0, 180.0, 180.0, -180.0],
+                &[-70.0, -70.0, -70.0, -70.0, -70.0, -90.0, -90.0],
+                vec![],
+            )],
+        )
+        .unwrap();
+    polar_adj
+        .push_region(
+            1,
+            "NorthOf70S",
+            "N70",
+            None,
+            &[(
+                &[10.0, 30.0, 30.0, 10.0],
+                &[-70.0, -70.0, -50.0, -50.0],
+                vec![],
+            )],
+        )
+        .unwrap();
+    assert!(!PreparedRegions::new(polar_adj.build())
+        .unwrap()
+        .has_overlap());
+
+    // 5. Projected coordinates separated by exactly 360.0 must NOT wrap-overlap -> false
+    let projected = build_box_regions(&[
+        (0, "P0", BBox::new(1000.0, 1000.0, 1010.0, 1010.0)),
+        (1, "P1", BBox::new(1360.0, 1000.0, 1370.0, 1010.0)),
+    ]);
+    assert!(!projected.has_overlap());
+}

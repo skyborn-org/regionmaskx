@@ -4214,7 +4214,9 @@ class Regions:
         return self._source
 
     @property
-    def overlap(self) -> bool | None:
+    def overlap(self) -> bool:
+        if self._overlap is None:
+            self._overlap = bool(self._prepared.has_overlap())
         return self._overlap
 
     @overlap.setter
@@ -4425,7 +4427,7 @@ class Regions:
             abbrevs=self._abbrevs + rhs._abbrevs,
             name=f"{self._name}+{rhs._name}",
             source=self._source or rhs._source,
-            overlap=True if (self._overlap or rhs._overlap) else self._overlap,
+            overlap=True if (self._overlap or rhs._overlap) else None,
             crs=self._crs or rhs._crs,
             iso_a3s=self._iso_a3s + rhs._iso_a3s,
             metadata=merged_meta,
@@ -5386,7 +5388,7 @@ class Regions:
     # ------------------------------------------------------------------
 
     def _effective_overlap_resolution(self, overlap: bool | None) -> bool:
-        use_ov = self._overlap if overlap is None else bool(overlap)
+        use_ov = self.overlap if overlap is None else bool(overlap)
         # In regionmask, overlap=False/None resolves overlaps (keeps last/first cleanly),
         # whereas overlap=True raises on 2D mask() or preserves all in 3D.
         return not bool(use_ov)
@@ -5413,7 +5415,7 @@ class Regions:
     ) -> Any:
         """Create a 2D integer (``int16``/``int32``, ``-1`` sentinel), ``float64``, or ``str`` region mask."""
         _validate_mask_method(method)
-        effective_overlap = self._overlap if overlap is None else bool(overlap)
+        effective_overlap = self.overlap if overlap is None else bool(overlap)
         if effective_overlap:
             raise ValueError(
                 "Creating a 2D mask with overlapping regions yields ambiguous results. "
@@ -6579,7 +6581,7 @@ class Regions:
         chunks: int | tuple[int, ...] | None = None,
     ) -> Any:
         """Create a 1D HEALPix region mask directly from ``nside`` without allocating ``lon``/``lat``."""
-        effective_overlap = self._overlap if overlap is None else bool(overlap)
+        effective_overlap = self.overlap if overlap is None else bool(overlap)
         if effective_overlap:
             raise ValueError(
                 "Creating a 1D/2D mask with overlapping regions yields ambiguous results. "
