@@ -1,6 +1,8 @@
 //! 2D curvilinear (`8x8` tile fast-skip/fill) and 1D unstructured / HEALPix /
 //! reduced-Gaussian point-in-polygon rasterization.
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
 use rayon::prelude::*;
 
 use crate::geometry::{lon_wrap_shift_range, normalize_lon};
@@ -11,6 +13,8 @@ use crate::{BBox, CoreError, EdgeRule, MaskOptions, PoleMode, PreparedRegions};
 pub(crate) const TILE_DIM: usize = 8;
 const UNSTRUCTURED_CHUNK: usize = 32;
 const PAR_CELL_THRESHOLD: usize = 4096;
+const PAR_CHUNK_GROUP: usize = 8;
+const BOOL_HIT_FLUSH_LIMIT: usize = 16_384;
 
 #[derive(Default)]
 struct PointScratch {
@@ -1219,37 +1223,6 @@ pub fn mask_curvilinear_3d_bool_active(
     Ok((active, out))
 }
 
-fn pack_active_planes(
-    mut active_planes: Vec<(usize, Vec<u8>)>,
-    plane: usize,
-    parallel: bool,
-) -> Result<(Vec<usize>, Vec<u8>), CoreError> {
-    if active_planes.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
-    }
-    if let [single] = active_planes.as_mut_slice() {
-        let buf = std::mem::take(&mut single.1);
-        return Ok((vec![single.0], buf));
-    }
-    let active_indices: Vec<usize> = active_planes.iter().map(|(i, _)| *i).collect();
-    let total = active_planes
-        .len()
-        .checked_mul(plane)
-        .ok_or_else(|| CoreError::InvalidGrid("3D active bool mask size overflow".to_string()))?;
-    let mut packed = vec![0u8; total];
-    if parallel && total >= PAR_CELL_THRESHOLD && rayon::current_num_threads() > 1 {
-        packed
-            .par_chunks_exact_mut(plane)
-            .zip(active_planes.par_iter())
-            .for_each(|(dst, (_, src))| dst.copy_from_slice(src));
-    } else {
-        for (dst, (_, src)) in packed.chunks_exact_mut(plane).zip(active_planes.iter()) {
-            dst.copy_from_slice(src);
-        }
-    }
-    Ok((active_indices, packed))
-}
-
 /// Rasterizes a 1D `i32` region-index mask over unstructured `(ncells,)` coordinates
 /// (supporting HEALPix, reduced-Gaussian, MPAS, ICON, and scattered points).
 pub fn mask_unstructured_i32(
@@ -1374,65 +1347,282 @@ pub fn mask_unstructured_i32(
 }
 
 #[derive(Clone, Copy)]
-struct UnstructuredChunkBox {
-    bbox: BBox,
-    any_finite: bool,
+struct SyncMutU8Ptr(*mut u8);
+
+// SAFETY: Callers guarantee each parallel task accesses strictly disjoint
+// cell-column ranges `[col_start..col_end)` across all region planes.
+unsafe impl Send for SyncMutU8Ptr {}
+// SAFETY: Same disjoint-column invariant; no two threads access the same byte.
+unsafe impl Sync for SyncMutU8Ptr {}
+
+enum PlaneLookup {
+    Identity,
+    Map(Vec<usize>),
+}
+
+impl PlaneLookup {
+    #[inline]
+    fn map(&self, reg_idx: usize) -> Option<usize> {
+        match self {
+            Self::Identity => Some(reg_idx),
+            Self::Map(lut) => {
+                let p = lut[reg_idx];
+                (p != usize::MAX).then_some(p)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct UnstructuredChunkBounds {
+    min_lon: f64,
+    max_lon: f64,
+    min_lat: f64,
+    max_lat: f64,
     coherent: bool,
 }
 
-impl UnstructuredChunkBox {
-    #[inline]
-    fn intersects_part(&self, part: &PreparedPart, wrap_lon: bool) -> bool {
-        if !self.any_finite
-            || self.bbox.max_lat < part.bbox.min_lat
-            || self.bbox.min_lat > part.bbox.max_lat
-        {
-            return false;
-        }
-        if !self.coherent || part.pole_mode != PoleMode::None {
-            return true;
-        }
-        !lon_wrap_shift_range(
-            part.bbox.min_lon,
-            part.bbox.max_lon,
-            self.bbox.min_lon,
-            self.bbox.max_lon,
-            wrap_lon,
-        )
-        .is_empty()
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 #[inline]
-fn eval_unstructured_3d_chunk_for_region(
-    spatial: &RegionSpatialIndex,
-    p_start: usize,
-    p_end: usize,
+fn compute_chunk_bounds(
     lon: &[f64],
     lat: &[f64],
     base: usize,
-    chunk_box: &UnstructuredChunkBox,
+    len: usize,
+) -> Option<UnstructuredChunkBounds> {
+    let mut min_lon = f64::INFINITY;
+    let mut max_lon = f64::NEG_INFINITY;
+    let mut min_lat = f64::INFINITY;
+    let mut max_lat = f64::NEG_INFINITY;
+    let mut any_finite = false;
+
+    for k in 0..len {
+        let px = lon[base + k];
+        let py = lat[base + k];
+        if px.is_finite() && py.is_finite() {
+            any_finite = true;
+            if px < min_lon {
+                min_lon = px;
+            }
+            if px > max_lon {
+                max_lon = px;
+            }
+            if py < min_lat {
+                min_lat = py;
+            }
+            if py > max_lat {
+                max_lat = py;
+            }
+        }
+    }
+    if !any_finite {
+        return None;
+    }
+    let coherent = (max_lon - min_lon) <= 45.0 && (max_lat - min_lat) <= 45.0;
+    Some(UnstructuredChunkBounds {
+        min_lon,
+        max_lon,
+        min_lat,
+        max_lat,
+        coherent,
+    })
+}
+
+struct UnstructuredBoolCtx<'a> {
+    spatial: &'a RegionSpatialIndex,
+    plane_lookup: &'a PlaneLookup,
+    lon: &'a [f64],
+    lat: &'a [f64],
+    n: usize,
     opts: MaskOptions,
-    chunk_out: &mut [u8],
-) {
-    if !chunk_box.any_finite {
+    out_ptr: SyncMutU8Ptr,
+}
+
+#[inline]
+fn flush_bool_hits(hits: &mut Vec<(usize, usize)>, n: usize, out_ptr: SyncMutU8Ptr) {
+    if hits.is_empty() {
         return;
     }
-    let parts = spatial.parts();
-    for part in &parts[p_start..p_end] {
-        if chunk_box.coherent && !chunk_box.intersects_part(part, opts.wrap_lon) {
-            continue;
+    hits.sort_unstable_by_key(|&(plane_idx, _)| plane_idx);
+    for &(plane_idx, cell_idx) in hits.iter() {
+        // SAFETY: `plane_idx < out_regions` and `cell_idx` lies within this worker's
+        // disjoint column range, so `plane_idx * n + cell_idx` is in-bounds and uniquely
+        // accessed by this task.
+        unsafe {
+            *out_ptr.0.add(plane_idx * n + cell_idx) = 1;
         }
-        for (k, dst) in chunk_out.iter_mut().enumerate() {
-            if *dst != 0 {
+    }
+    hits.clear();
+}
+
+#[inline]
+fn eval_unstructured_3d_bool_chunk(
+    ctx: &UnstructuredBoolCtx<'_>,
+    base: usize,
+    chunk_len: usize,
+    candidates: &mut Vec<u32>,
+    hits: &mut Vec<(usize, usize)>,
+) {
+    let Some(cb) = compute_chunk_bounds(ctx.lon, ctx.lat, base, chunk_len) else {
+        return;
+    };
+    let parts = ctx.spatial.parts();
+
+    if cb.coherent {
+        ctx.spatial.query_candidates_into(
+            cb.min_lon,
+            cb.min_lat,
+            cb.max_lon,
+            cb.max_lat,
+            ctx.opts.wrap_lon,
+            candidates,
+        );
+        if candidates.is_empty() {
+            return;
+        }
+        for &p_idx in candidates.iter() {
+            let part = &parts[p_idx as usize];
+            let Some(plane_idx) = ctx.plane_lookup.map(part.region_idx as usize) else {
+                continue;
+            };
+            for k in 0..chunk_len {
+                if point_in_part(
+                    ctx.spatial,
+                    part,
+                    ctx.lon[base + k],
+                    ctx.lat[base + k],
+                    ctx.opts,
+                ) {
+                    hits.push((plane_idx, base + k));
+                }
+            }
+        }
+    } else {
+        for k in 0..chunk_len {
+            let px = ctx.lon[base + k];
+            let py = ctx.lat[base + k];
+            if !px.is_finite() || !py.is_finite() {
                 continue;
             }
-            if point_in_part(spatial, part, lon[base + k], lat[base + k], opts) {
-                *dst = 1;
+            ctx.spatial
+                .query_candidates_into(px, py, px, py, ctx.opts.wrap_lon, candidates);
+            if candidates.is_empty() {
+                continue;
+            }
+            for &p_idx in candidates.iter() {
+                let part = &parts[p_idx as usize];
+                let Some(plane_idx) = ctx.plane_lookup.map(part.region_idx as usize) else {
+                    continue;
+                };
+                if point_in_part(ctx.spatial, part, px, py, ctx.opts) {
+                    hits.push((plane_idx, base + k));
+                }
             }
         }
     }
+
+    if hits.len() >= BOOL_HIT_FLUSH_LIMIT {
+        flush_bool_hits(hits, ctx.n, ctx.out_ptr);
+    }
+}
+
+#[inline]
+fn eval_unstructured_3d_bitpacked_chunk(
+    ctx: &UnstructuredBoolCtx<'_>,
+    base: usize,
+    chunk_len: usize,
+    candidates: &mut Vec<u32>,
+) {
+    let Some(cb) = compute_chunk_bounds(ctx.lon, ctx.lat, base, chunk_len) else {
+        return;
+    };
+    let parts = ctx.spatial.parts();
+
+    if cb.coherent {
+        ctx.spatial.query_candidates_into(
+            cb.min_lon,
+            cb.min_lat,
+            cb.max_lon,
+            cb.max_lat,
+            ctx.opts.wrap_lon,
+            candidates,
+        );
+        if candidates.is_empty() {
+            return;
+        }
+        for &p_idx in candidates.iter() {
+            let part = &parts[p_idx as usize];
+            let Some(plane_idx) = ctx.plane_lookup.map(part.region_idx as usize) else {
+                continue;
+            };
+            let row_idx = plane_idx >> 3;
+            let bit_mask = 1u8 << (plane_idx & 7);
+            // SAFETY: `row_idx < n_bytes` and `[base..base + chunk_len)` lies within this
+            // worker's disjoint column range, so `row_idx * n + base .. + chunk_len` is
+            // in-bounds and uniquely accessed by this task.
+            let chunk_out = unsafe {
+                std::slice::from_raw_parts_mut(ctx.out_ptr.0.add(row_idx * ctx.n + base), chunk_len)
+            };
+            for (k, dst) in chunk_out.iter_mut().enumerate() {
+                if (*dst & bit_mask) != 0 {
+                    continue;
+                }
+                if point_in_part(
+                    ctx.spatial,
+                    part,
+                    ctx.lon[base + k],
+                    ctx.lat[base + k],
+                    ctx.opts,
+                ) {
+                    *dst |= bit_mask;
+                }
+            }
+        }
+    } else {
+        for k in 0..chunk_len {
+            let px = ctx.lon[base + k];
+            let py = ctx.lat[base + k];
+            if !px.is_finite() || !py.is_finite() {
+                continue;
+            }
+            ctx.spatial
+                .query_candidates_into(px, py, px, py, ctx.opts.wrap_lon, candidates);
+            if candidates.is_empty() {
+                continue;
+            }
+            for &p_idx in candidates.iter() {
+                let part = &parts[p_idx as usize];
+                let Some(plane_idx) = ctx.plane_lookup.map(part.region_idx as usize) else {
+                    continue;
+                };
+                let row_idx = plane_idx >> 3;
+                let bit_mask = 1u8 << (plane_idx & 7);
+                // SAFETY: `row_idx < n_bytes` and `base + k` lies within this worker's
+                // disjoint column range, so `row_idx * n + base + k` is in-bounds and uniquely
+                // accessed by this task.
+                let dst = unsafe { &mut *ctx.out_ptr.0.add(row_idx * ctx.n + base + k) };
+                if (*dst & bit_mask) != 0 {
+                    continue;
+                }
+                if point_in_part(ctx.spatial, part, px, py, ctx.opts) {
+                    *dst |= bit_mask;
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn parallel_chunk_group_size(n_chunks: usize) -> usize {
+    let n_threads = rayon::current_num_threads().max(1);
+    let target_tasks = n_threads * 4;
+    // Prefer >= 128 chunks (4,096 cells = one 4 KiB OS page per plane) when enough chunks exist
+    // to prevent concurrent page-fault and cache-line contention across region planes.
+    let min_group = if n_chunks >= 128 * n_threads {
+        128
+    } else {
+        PAR_CHUNK_GROUP
+    };
+    n_chunks.div_ceil(target_tasks).max(min_group)
 }
 
 /// Rasterizes a dense 2D `(region, ncells)` boolean (`0`/`1` `u8`) mask over 1D unstructured
@@ -1455,7 +1645,7 @@ pub fn mask_unstructured_3d_bool(
         .checked_mul(lon.len())
         .ok_or_else(|| CoreError::InvalidGrid("3D unstructured mask size overflow".to_string()))?;
     let mut out = vec![0u8; total];
-    mask_unstructured_3d_bool_into(regions, lon, lat, opts, &mut out)?;
+    mask_unstructured_3d_bool_planes_into(regions, lon, lat, opts, None, &mut out, false)?;
     Ok(out)
 }
 
@@ -1468,7 +1658,7 @@ pub fn mask_unstructured_3d_bool_into(
     opts: MaskOptions,
     out: &mut [u8],
 ) -> Result<(), CoreError> {
-    mask_unstructured_3d_bool_planes_into(regions, lon, lat, opts, None, out)
+    mask_unstructured_3d_bool_planes_into(regions, lon, lat, opts, None, out, true)
 }
 
 /// Rasterizes 2D boolean (`0`/`1` `u8`) masks ONLY for `active_indices` over 1D unstructured
@@ -1481,7 +1671,7 @@ pub fn mask_unstructured_3d_bool_subset_into(
     active_indices: &[usize],
     out: &mut [u8],
 ) -> Result<(), CoreError> {
-    mask_unstructured_3d_bool_planes_into(regions, lon, lat, opts, Some(active_indices), out)
+    mask_unstructured_3d_bool_planes_into(regions, lon, lat, opts, Some(active_indices), out, true)
 }
 
 fn mask_unstructured_3d_bool_planes_into(
@@ -1491,6 +1681,7 @@ fn mask_unstructured_3d_bool_planes_into(
     opts: MaskOptions,
     subset: Option<&[usize]>,
     out: &mut [u8],
+    zero_out: bool,
 ) -> Result<(), CoreError> {
     if lon.len() != lat.len() {
         return Err(CoreError::InvalidGrid(format!(
@@ -1500,15 +1691,26 @@ fn mask_unstructured_3d_bool_planes_into(
         )));
     }
     let n_total_regions = regions.len();
-    if let Some(indices) = subset {
-        for &r in indices {
+    let mut duplicate_planes: Vec<(usize, usize)> = Vec::new();
+    let plane_lookup = if let Some(indices) = subset {
+        let mut lut = vec![usize::MAX; n_total_regions];
+        for (plane_idx, &r) in indices.iter().enumerate() {
             if r >= n_total_regions {
                 return Err(CoreError::InvalidGrid(format!(
                     "region index {r} out of bounds for {n_total_regions} regions"
                 )));
             }
+            if lut[r] == usize::MAX {
+                lut[r] = plane_idx;
+            } else {
+                duplicate_planes.push((lut[r], plane_idx));
+            }
         }
-    }
+        PlaneLookup::Map(lut)
+    } else {
+        PlaneLookup::Identity
+    };
+
     let n = lon.len();
     let out_regions = subset.map_or(n_total_regions, |s| s.len());
     let total = out_regions
@@ -1525,236 +1727,151 @@ fn mask_unstructured_3d_bool_planes_into(
         return Ok(());
     }
 
-    let n_chunks = n.div_ceil(UNSTRUCTURED_CHUNK);
-    let mut chunk_boxes = Vec::with_capacity(n_chunks);
-    let mut global_min_lon = f64::INFINITY;
-    let mut global_max_lon = f64::NEG_INFINITY;
-    let mut global_min_lat = f64::INFINITY;
-    let mut global_max_lat = f64::NEG_INFINITY;
-    let mut any_finite_grid = false;
-
-    for chunk_idx in 0..n_chunks {
-        let base = chunk_idx * UNSTRUCTURED_CHUNK;
-        let end = (base + UNSTRUCTURED_CHUNK).min(n);
-        let mut min_lon = f64::INFINITY;
-        let mut max_lon = f64::NEG_INFINITY;
-        let mut min_lat = f64::INFINITY;
-        let mut max_lat = f64::NEG_INFINITY;
-        let mut any_finite = false;
-
-        for k in base..end {
-            let px = lon[k];
-            let py = lat[k];
-            if px.is_finite() && py.is_finite() {
-                any_finite = true;
-                min_lon = min_lon.min(px);
-                max_lon = max_lon.max(px);
-                min_lat = min_lat.min(py);
-                max_lat = max_lat.max(py);
-            }
+    let use_par = opts.parallel && n >= PAR_CELL_THRESHOLD && rayon::current_num_threads() > 1;
+    if zero_out {
+        if use_par && total >= 65_536 {
+            out.par_chunks_mut(65_536).for_each(|c| c.fill(0));
+        } else {
+            out.fill(0);
         }
-        if any_finite {
-            any_finite_grid = true;
-            global_min_lon = global_min_lon.min(min_lon);
-            global_max_lon = global_max_lon.max(max_lon);
-            global_min_lat = global_min_lat.min(min_lat);
-            global_max_lat = global_max_lat.max(max_lat);
-        }
-        let coherent = any_finite && (max_lon - min_lon) <= 45.0 && (max_lat - min_lat) <= 45.0;
-        chunk_boxes.push(UnstructuredChunkBox {
-            bbox: BBox::new(min_lon, min_lat, max_lon, max_lat),
-            any_finite,
-            coherent,
-        });
     }
 
-    let global_coherent = any_finite_grid && (global_max_lon - global_min_lon) <= 180.0;
-    let global_box = UnstructuredChunkBox {
-        bbox: BBox::new(
-            global_min_lon,
-            global_min_lat,
-            global_max_lon,
-            global_max_lat,
-        ),
-        any_finite: any_finite_grid,
-        coherent: global_coherent,
+    let n_chunks = n.div_ceil(UNSTRUCTURED_CHUNK);
+    let ctx = UnstructuredBoolCtx {
+        spatial: regions.spatial_index(),
+        plane_lookup: &plane_lookup,
+        lon,
+        lat,
+        n,
+        opts,
+        out_ptr: SyncMutU8Ptr(out.as_mut_ptr()),
     };
 
-    let spatial = regions.spatial_index();
-    let arena = regions.arena();
-    let region_hits_grid = |p_start: usize, p_end: usize| -> bool {
-        if !any_finite_grid {
-            return false;
-        }
-        let parts = spatial.parts();
-        (p_start..p_end).any(|p_idx| {
-            let part = &parts[p_idx];
-            if global_max_lat < part.bbox.min_lat || global_min_lat > part.bbox.max_lat {
-                return false;
-            }
-            if !global_box.coherent || part.pole_mode != PoleMode::None {
-                return true;
-            }
-            !lon_wrap_shift_range(
-                part.bbox.min_lon,
-                part.bbox.max_lon,
-                global_min_lon,
-                global_max_lon,
-                opts.wrap_lon,
-            )
-            .is_empty()
-        })
-    };
-
-    let region_at = |plane_idx: usize| -> usize { subset.map_or(plane_idx, |s| s[plane_idx]) };
-
-    if opts.parallel && out_regions >= 8 {
-        out.par_chunks_exact_mut(n)
-            .enumerate()
-            .for_each(|(plane_idx, plane_out)| {
-                let reg_idx = region_at(plane_idx);
-                plane_out.fill(0);
-                let rec = &arena.regions[reg_idx];
-                let p_start = rec.part_start as usize;
-                let p_end = p_start + rec.part_count as usize;
-                if !region_hits_grid(p_start, p_end) {
-                    return;
+    if use_par {
+        let group_chunks = parallel_chunk_group_size(n_chunks);
+        let n_groups = n_chunks.div_ceil(group_chunks);
+        (0..n_groups).into_par_iter().for_each_init(
+            || (Vec::<u32>::new(), Vec::<(usize, usize)>::new()),
+            |(candidates, hits), group_idx| {
+                let chunk_start = group_idx * group_chunks;
+                let chunk_end = (chunk_start + group_chunks).min(n_chunks);
+                for chunk_idx in chunk_start..chunk_end {
+                    let base = chunk_idx * UNSTRUCTURED_CHUNK;
+                    let chunk_len = (n - base).min(UNSTRUCTURED_CHUNK);
+                    eval_unstructured_3d_bool_chunk(&ctx, base, chunk_len, candidates, hits);
                 }
-                for (chunk_idx, chunk_out) in plane_out.chunks_mut(UNSTRUCTURED_CHUNK).enumerate() {
-                    eval_unstructured_3d_chunk_for_region(
-                        spatial,
-                        p_start,
-                        p_end,
-                        lon,
-                        lat,
-                        chunk_idx * UNSTRUCTURED_CHUNK,
-                        &chunk_boxes[chunk_idx],
-                        opts,
-                        chunk_out,
-                    );
+                flush_bool_hits(hits, n, ctx.out_ptr);
+            },
+        );
+    } else {
+        let mut candidates = Vec::<u32>::new();
+        let mut hits = Vec::<(usize, usize)>::new();
+        for chunk_idx in 0..n_chunks {
+            let base = chunk_idx * UNSTRUCTURED_CHUNK;
+            let chunk_len = (n - base).min(UNSTRUCTURED_CHUNK);
+            eval_unstructured_3d_bool_chunk(&ctx, base, chunk_len, &mut candidates, &mut hits);
+        }
+        flush_bool_hits(&mut hits, n, ctx.out_ptr);
+    }
+
+    for (src_plane, dst_plane) in duplicate_planes {
+        let src_start = src_plane * n;
+        let dst_start = dst_plane * n;
+        out.copy_within(src_start..src_start + n, dst_start);
+    }
+
+    Ok(())
+}
+
+/// Rasterizes a bitpacked `(ceil(out_regions / 8), ncells)` LSB-first mask over 1D unstructured
+/// coordinates directly into `out` in a single R-tree pass with zero dense-plane scratch.
+pub(crate) fn mask_unstructured_3d_bitpacked_subset_into(
+    regions: &PreparedRegions,
+    lon: &[f64],
+    lat: &[f64],
+    opts: MaskOptions,
+    subset: Option<&[usize]>,
+    out: &mut [u8],
+) -> Result<(), CoreError> {
+    if lon.len() != lat.len() {
+        return Err(CoreError::InvalidGrid(format!(
+            "unstructured lon ({}) and lat ({}) lengths differ",
+            lon.len(),
+            lat.len()
+        )));
+    }
+    let n_total_regions = regions.len();
+    let plane_lookup = if let Some(indices) = subset {
+        let mut lut = vec![usize::MAX; n_total_regions];
+        for (plane_idx, &r) in indices.iter().enumerate() {
+            if r >= n_total_regions {
+                return Err(CoreError::InvalidGrid(format!(
+                    "region index {r} out of bounds for {n_total_regions} regions"
+                )));
+            }
+            lut[r] = plane_idx;
+        }
+        PlaneLookup::Map(lut)
+    } else {
+        PlaneLookup::Identity
+    };
+
+    let n = lon.len();
+    let out_regions = subset.map_or(n_total_regions, |s| s.len());
+    let n_bytes = out_regions.div_ceil(8);
+    let total = n_bytes
+        .checked_mul(n)
+        .ok_or_else(|| CoreError::InvalidGrid("bitpacked mask size overflow".to_string()))?;
+    if out.len() != total {
+        return Err(CoreError::InvalidGrid(format!(
+            "bitpacked slice length ({}) does not match n_bytes * n_cells ({total})",
+            out.len()
+        )));
+    }
+    if total == 0 {
+        return Ok(());
+    }
+
+    let use_par = opts.parallel && n >= PAR_CELL_THRESHOLD && rayon::current_num_threads() > 1;
+    let n_chunks = n.div_ceil(UNSTRUCTURED_CHUNK);
+    let ctx = UnstructuredBoolCtx {
+        spatial: regions.spatial_index(),
+        plane_lookup: &plane_lookup,
+        lon,
+        lat,
+        n,
+        opts,
+        out_ptr: SyncMutU8Ptr(out.as_mut_ptr()),
+    };
+
+    if use_par {
+        let group_chunks = parallel_chunk_group_size(n_chunks);
+        let n_groups = n_chunks.div_ceil(group_chunks);
+        (0..n_groups)
+            .into_par_iter()
+            .for_each_init(Vec::<u32>::new, |candidates, group_idx| {
+                let chunk_start = group_idx * group_chunks;
+                let chunk_end = (chunk_start + group_chunks).min(n_chunks);
+                for chunk_idx in chunk_start..chunk_end {
+                    let base = chunk_idx * UNSTRUCTURED_CHUNK;
+                    let chunk_len = (n - base).min(UNSTRUCTURED_CHUNK);
+                    eval_unstructured_3d_bitpacked_chunk(&ctx, base, chunk_len, candidates);
                 }
             });
-    } else if opts.parallel && n >= PAR_CELL_THRESHOLD && rayon::current_num_threads() > 1 {
-        for (plane_idx, plane_out) in out.chunks_exact_mut(n).enumerate() {
-            let reg_idx = region_at(plane_idx);
-            let rec = &arena.regions[reg_idx];
-            let p_start = rec.part_start as usize;
-            let p_end = p_start + rec.part_count as usize;
-            if !region_hits_grid(p_start, p_end) {
-                plane_out.par_chunks_mut(4096).for_each(|c| c.fill(0));
-                continue;
-            }
-            plane_out
-                .par_chunks_mut(UNSTRUCTURED_CHUNK)
-                .enumerate()
-                .for_each(|(chunk_idx, chunk_out)| {
-                    chunk_out.fill(0);
-                    eval_unstructured_3d_chunk_for_region(
-                        spatial,
-                        p_start,
-                        p_end,
-                        lon,
-                        lat,
-                        chunk_idx * UNSTRUCTURED_CHUNK,
-                        &chunk_boxes[chunk_idx],
-                        opts,
-                        chunk_out,
-                    );
-                });
-        }
     } else {
-        for (plane_idx, plane_out) in out.chunks_exact_mut(n).enumerate() {
-            let reg_idx = region_at(plane_idx);
-            plane_out.fill(0);
-            let rec = &arena.regions[reg_idx];
-            let p_start = rec.part_start as usize;
-            let p_end = p_start + rec.part_count as usize;
-            if !region_hits_grid(p_start, p_end) {
-                continue;
-            }
-            for (chunk_idx, chunk_out) in plane_out.chunks_mut(UNSTRUCTURED_CHUNK).enumerate() {
-                eval_unstructured_3d_chunk_for_region(
-                    spatial,
-                    p_start,
-                    p_end,
-                    lon,
-                    lat,
-                    chunk_idx * UNSTRUCTURED_CHUNK,
-                    &chunk_boxes[chunk_idx],
-                    opts,
-                    chunk_out,
-                );
-            }
+        let mut candidates = Vec::<u32>::new();
+        for chunk_idx in 0..n_chunks {
+            let base = chunk_idx * UNSTRUCTURED_CHUNK;
+            let chunk_len = (n - base).min(UNSTRUCTURED_CHUNK);
+            eval_unstructured_3d_bitpacked_chunk(&ctx, base, chunk_len, &mut candidates);
         }
     }
 
     Ok(())
 }
 
-fn precompute_unstructured_chunks(
-    lon: &[f64],
-    lat: &[f64],
-) -> (Vec<UnstructuredChunkBox>, UnstructuredChunkBox) {
-    let n = lon.len();
-    let n_chunks = n.div_ceil(UNSTRUCTURED_CHUNK);
-    let mut chunk_boxes = Vec::with_capacity(n_chunks);
-    let mut global_min_lon = f64::INFINITY;
-    let mut global_max_lon = f64::NEG_INFINITY;
-    let mut global_min_lat = f64::INFINITY;
-    let mut global_max_lat = f64::NEG_INFINITY;
-    let mut any_finite_grid = false;
-
-    for chunk_idx in 0..n_chunks {
-        let base = chunk_idx * UNSTRUCTURED_CHUNK;
-        let end = (base + UNSTRUCTURED_CHUNK).min(n);
-        let mut min_lon = f64::INFINITY;
-        let mut max_lon = f64::NEG_INFINITY;
-        let mut min_lat = f64::INFINITY;
-        let mut max_lat = f64::NEG_INFINITY;
-        let mut any_finite = false;
-
-        for k in base..end {
-            let px = lon[k];
-            let py = lat[k];
-            if px.is_finite() && py.is_finite() {
-                any_finite = true;
-                min_lon = min_lon.min(px);
-                max_lon = max_lon.max(px);
-                min_lat = min_lat.min(py);
-                max_lat = max_lat.max(py);
-            }
-        }
-        if any_finite {
-            any_finite_grid = true;
-            global_min_lon = global_min_lon.min(min_lon);
-            global_max_lon = global_max_lon.max(max_lon);
-            global_min_lat = global_min_lat.min(min_lat);
-            global_max_lat = global_max_lat.max(max_lat);
-        }
-        let coherent = any_finite && (max_lon - min_lon) <= 45.0 && (max_lat - min_lat) <= 45.0;
-        chunk_boxes.push(UnstructuredChunkBox {
-            bbox: BBox::new(min_lon, min_lat, max_lon, max_lat),
-            any_finite,
-            coherent,
-        });
-    }
-
-    let global_coherent = any_finite_grid && (global_max_lon - global_min_lon) <= 180.0;
-    let global_box = UnstructuredChunkBox {
-        bbox: BBox::new(
-            global_min_lon,
-            global_min_lat,
-            global_max_lon,
-            global_max_lat,
-        ),
-        any_finite: any_finite_grid,
-        coherent: global_coherent,
-    };
-    (chunk_boxes, global_box)
-}
-
 /// Detects active (non-empty) region indices over 1D unstructured `(lon, lat)` coordinates
-/// with early exit and zero dense-plane allocations.
+/// with R-tree dispatch, early exit, and zero dense-plane allocations.
 pub fn active_unstructured_bool_regions(
     regions: &PreparedRegions,
     lon: &[f64],
@@ -1773,231 +1890,169 @@ pub fn active_unstructured_bool_regions(
     if n_regions == 0 || n == 0 {
         return Ok(Vec::new());
     }
-    let (chunk_boxes, global_box) = precompute_unstructured_chunks(lon, lat);
-    if !global_box.any_finite {
-        return Ok(Vec::new());
-    }
 
     let spatial = regions.spatial_index();
-    let arena = regions.arena();
     let parts = spatial.parts();
+    let n_chunks = n.div_ceil(UNSTRUCTURED_CHUNK);
 
-    let candidate_regions: Vec<usize> = (0..n_regions)
-        .filter(|&r| {
-            let rec = &arena.regions[r];
-            let p_start = rec.part_start as usize;
-            let p_end = p_start + rec.part_count as usize;
-            (p_start..p_end).any(|p_idx| {
-                let part = &parts[p_idx];
-                if global_box.bbox.max_lat < part.bbox.min_lat
-                    || global_box.bbox.min_lat > part.bbox.max_lat
-                {
-                    return false;
+    if opts.parallel && n >= PAR_CELL_THRESHOLD && rayon::current_num_threads() > 1 {
+        let active: Vec<AtomicBool> = (0..n_regions).map(|_| AtomicBool::new(false)).collect();
+        let active_count = AtomicUsize::new(0);
+
+        (0..n_chunks)
+            .into_par_iter()
+            .for_each_init(Vec::<u32>::new, |candidates, chunk_idx| {
+                if active_count.load(Ordering::Relaxed) == n_regions {
+                    return;
                 }
-                if !global_box.coherent || part.pole_mode != PoleMode::None {
-                    return true;
+                let base = chunk_idx * UNSTRUCTURED_CHUNK;
+                let chunk_len = (n - base).min(UNSTRUCTURED_CHUNK);
+                let Some(cb) = compute_chunk_bounds(lon, lat, base, chunk_len) else {
+                    return;
+                };
+                if cb.coherent {
+                    spatial.query_candidates_into(
+                        cb.min_lon,
+                        cb.min_lat,
+                        cb.max_lon,
+                        cb.max_lat,
+                        opts.wrap_lon,
+                        candidates,
+                    );
+                    for &p_idx in candidates.iter() {
+                        let part = &parts[p_idx as usize];
+                        let reg_idx = part.region_idx as usize;
+                        if active[reg_idx].load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        for k in 0..chunk_len {
+                            if point_in_part(spatial, part, lon[base + k], lat[base + k], opts) {
+                                if !active[reg_idx].swap(true, Ordering::Relaxed) {
+                                    active_count.fetch_add(1, Ordering::Relaxed);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    for k in 0..chunk_len {
+                        if active_count.load(Ordering::Relaxed) == n_regions {
+                            return;
+                        }
+                        let px = lon[base + k];
+                        let py = lat[base + k];
+                        if !px.is_finite() || !py.is_finite() {
+                            continue;
+                        }
+                        spatial.query_candidates_into(px, py, px, py, opts.wrap_lon, candidates);
+                        for &p_idx in candidates.iter() {
+                            let part = &parts[p_idx as usize];
+                            let reg_idx = part.region_idx as usize;
+                            if active[reg_idx].load(Ordering::Relaxed) {
+                                continue;
+                            }
+                            if point_in_part(spatial, part, px, py, opts)
+                                && !active[reg_idx].swap(true, Ordering::Relaxed)
+                            {
+                                active_count.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
                 }
-                !lon_wrap_shift_range(
-                    part.bbox.min_lon,
-                    part.bbox.max_lon,
-                    global_box.bbox.min_lon,
-                    global_box.bbox.max_lon,
-                    opts.wrap_lon,
-                )
-                .is_empty()
-            })
-        })
-        .collect();
-    if candidate_regions.is_empty() {
-        return Ok(Vec::new());
-    }
+            });
 
-    let has_hit = |reg_idx: usize| -> bool {
-        let rec = &arena.regions[reg_idx];
-        let p_start = rec.part_start as usize;
-        let p_end = p_start + rec.part_count as usize;
-        let mut chunk_buf = [0u8; UNSTRUCTURED_CHUNK];
-        for (chunk_idx, cb) in chunk_boxes.iter().enumerate() {
-            let base = chunk_idx * UNSTRUCTURED_CHUNK;
-            let chunk_len = (n - base).min(UNSTRUCTURED_CHUNK);
-            chunk_buf[..chunk_len].fill(0);
-            eval_unstructured_3d_chunk_for_region(
-                spatial,
-                p_start,
-                p_end,
-                lon,
-                lat,
-                base,
-                cb,
-                opts,
-                &mut chunk_buf[..chunk_len],
-            );
-            if chunk_buf[..chunk_len].iter().any(|&v| v != 0) {
-                return true;
-            }
-        }
-        false
-    };
-
-    if opts.parallel && candidate_regions.len() >= 8 {
-        Ok(candidate_regions
-            .par_iter()
-            .filter_map(|&r| if has_hit(r) { Some(r) } else { None })
+        Ok((0..n_regions)
+            .filter(|&r| active[r].load(Ordering::Relaxed))
             .collect())
     } else {
-        Ok(candidate_regions
-            .into_iter()
-            .filter(|&r| has_hit(r))
-            .collect())
+        let mut active = vec![false; n_regions];
+        let mut active_count = 0usize;
+        let mut candidates = Vec::<u32>::new();
+
+        'chunks: for chunk_idx in 0..n_chunks {
+            if active_count == n_regions {
+                break;
+            }
+            let base = chunk_idx * UNSTRUCTURED_CHUNK;
+            let chunk_len = (n - base).min(UNSTRUCTURED_CHUNK);
+            let Some(cb) = compute_chunk_bounds(lon, lat, base, chunk_len) else {
+                continue;
+            };
+            if cb.coherent {
+                spatial.query_candidates_into(
+                    cb.min_lon,
+                    cb.min_lat,
+                    cb.max_lon,
+                    cb.max_lat,
+                    opts.wrap_lon,
+                    &mut candidates,
+                );
+                for &p_idx in &candidates {
+                    let part = &parts[p_idx as usize];
+                    let reg_idx = part.region_idx as usize;
+                    if active[reg_idx] {
+                        continue;
+                    }
+                    for k in 0..chunk_len {
+                        if point_in_part(spatial, part, lon[base + k], lat[base + k], opts) {
+                            active[reg_idx] = true;
+                            active_count += 1;
+                            if active_count == n_regions {
+                                break 'chunks;
+                            }
+                            break;
+                        }
+                    }
+                }
+            } else {
+                for k in 0..chunk_len {
+                    let px = lon[base + k];
+                    let py = lat[base + k];
+                    if !px.is_finite() || !py.is_finite() {
+                        continue;
+                    }
+                    spatial.query_candidates_into(px, py, px, py, opts.wrap_lon, &mut candidates);
+                    for &p_idx in &candidates {
+                        let part = &parts[p_idx as usize];
+                        let reg_idx = part.region_idx as usize;
+                        if active[reg_idx] {
+                            continue;
+                        }
+                        if point_in_part(spatial, part, px, py, opts) {
+                            active[reg_idx] = true;
+                            active_count += 1;
+                            if active_count == n_regions {
+                                break 'chunks;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok((0..n_regions).filter(|&r| active[r]).collect())
     }
 }
 
 /// Computes packed 2D `(active_region, ncells)` boolean (`0`/`1` `u8`) mask over 1D unstructured
-/// coordinates (`drop=True` native fast-path), without rebuilding R-trees or allocating planes for
-/// empty regions.
+/// coordinates (`drop=True` native fast-path), using R-tree active detection and subset evaluation
+/// without allocating planes for empty regions.
 pub fn mask_unstructured_3d_bool_active(
     regions: &PreparedRegions,
     lon: &[f64],
     lat: &[f64],
     opts: MaskOptions,
 ) -> Result<(Vec<usize>, Vec<u8>), CoreError> {
-    if lon.len() != lat.len() {
-        return Err(CoreError::InvalidGrid(format!(
-            "unstructured lon ({}) and lat ({}) lengths differ",
-            lon.len(),
-            lat.len()
-        )));
+    let active = active_unstructured_bool_regions(regions, lon, lat, opts)?;
+    if active.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
     }
     let n = lon.len();
-    let n_regions = regions.len();
-    if n_regions == 0 || n == 0 {
-        return Ok((Vec::new(), Vec::new()));
-    }
-
-    let (chunk_boxes, global_box) = precompute_unstructured_chunks(lon, lat);
-    if !global_box.any_finite {
-        return Ok((Vec::new(), Vec::new()));
-    }
-
-    let spatial = regions.spatial_index();
-    let arena = regions.arena();
-    let parts = spatial.parts();
-
-    let candidate_regions: Vec<usize> = (0..n_regions)
-        .filter(|&r| {
-            let rec = &arena.regions[r];
-            let p_start = rec.part_start as usize;
-            let p_end = p_start + rec.part_count as usize;
-            (p_start..p_end).any(|p_idx| {
-                let part = &parts[p_idx];
-                if global_box.bbox.max_lat < part.bbox.min_lat
-                    || global_box.bbox.min_lat > part.bbox.max_lat
-                {
-                    return false;
-                }
-                if !global_box.coherent || part.pole_mode != PoleMode::None {
-                    return true;
-                }
-                !lon_wrap_shift_range(
-                    part.bbox.min_lon,
-                    part.bbox.max_lon,
-                    global_box.bbox.min_lon,
-                    global_box.bbox.max_lon,
-                    opts.wrap_lon,
-                )
-                .is_empty()
-            })
-        })
-        .collect();
-    if candidate_regions.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
-    }
-
-    let eval_region = |reg_idx: usize| -> Option<(usize, Vec<u8>)> {
-        let rec = &arena.regions[reg_idx];
-        let p_start = rec.part_start as usize;
-        let p_end = p_start + rec.part_count as usize;
-        let mut plane_opt: Option<Vec<u8>> = None;
-        let mut chunk_buf = [0u8; UNSTRUCTURED_CHUNK];
-
-        for (chunk_idx, cb) in chunk_boxes.iter().enumerate() {
-            let base = chunk_idx * UNSTRUCTURED_CHUNK;
-            let chunk_len = (n - base).min(UNSTRUCTURED_CHUNK);
-            chunk_buf[..chunk_len].fill(0);
-            eval_unstructured_3d_chunk_for_region(
-                spatial,
-                p_start,
-                p_end,
-                lon,
-                lat,
-                base,
-                cb,
-                opts,
-                &mut chunk_buf[..chunk_len],
-            );
-            if chunk_buf[..chunk_len].iter().any(|&v| v != 0) {
-                let buf = plane_opt.get_or_insert_with(|| vec![0u8; n]);
-                buf[base..base + chunk_len].copy_from_slice(&chunk_buf[..chunk_len]);
-            }
-        }
-        plane_opt.map(|buf| (reg_idx, buf))
-    };
-
-    let active_planes: Vec<(usize, Vec<u8>)> = if opts.parallel && candidate_regions.len() >= 8 {
-        candidate_regions
-            .par_iter()
-            .filter_map(|&r| eval_region(r))
-            .collect()
-    } else if opts.parallel && n >= PAR_CELL_THRESHOLD && rayon::current_num_threads() > 1 {
-        let mut out_planes = Vec::new();
-        for &reg_idx in &candidate_regions {
-            let rec = &arena.regions[reg_idx];
-            let p_start = rec.part_start as usize;
-            let p_end = p_start + rec.part_count as usize;
-            let chunk_hits: Vec<Option<[u8; UNSTRUCTURED_CHUNK]>> = chunk_boxes
-                .par_iter()
-                .enumerate()
-                .map(|(chunk_idx, cb)| {
-                    let base = chunk_idx * UNSTRUCTURED_CHUNK;
-                    let chunk_len = (n - base).min(UNSTRUCTURED_CHUNK);
-                    let mut chunk_buf = [0u8; UNSTRUCTURED_CHUNK];
-                    eval_unstructured_3d_chunk_for_region(
-                        spatial,
-                        p_start,
-                        p_end,
-                        lon,
-                        lat,
-                        base,
-                        cb,
-                        opts,
-                        &mut chunk_buf[..chunk_len],
-                    );
-                    if chunk_buf[..chunk_len].iter().any(|&v| v != 0) {
-                        Some(chunk_buf)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            if chunk_hits.iter().any(|c| c.is_some()) {
-                let mut buf = vec![0u8; n];
-                buf.par_chunks_mut(UNSTRUCTURED_CHUNK)
-                    .zip(chunk_hits.into_par_iter())
-                    .for_each(|(dst, src_opt)| {
-                        if let Some(src) = src_opt {
-                            dst.copy_from_slice(&src[..dst.len()]);
-                        }
-                    });
-                out_planes.push((reg_idx, buf));
-            }
-        }
-        out_planes
-    } else {
-        candidate_regions
-            .iter()
-            .filter_map(|&r| eval_region(r))
-            .collect()
-    };
-
-    pack_active_planes(active_planes, n, opts.parallel)
+    let total = active
+        .len()
+        .checked_mul(n)
+        .ok_or_else(|| CoreError::InvalidGrid("3D active bool mask size overflow".to_string()))?;
+    let mut out = vec![0u8; total];
+    mask_unstructured_3d_bool_planes_into(regions, lon, lat, opts, Some(&active), &mut out, false)?;
+    Ok((active, out))
 }
