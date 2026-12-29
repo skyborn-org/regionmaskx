@@ -40,6 +40,7 @@ jobs:
       type_check: ${{ steps.filter.outputs.type_check }}
       python_test: ${{ steps.filter.outputs.python_test }}
       full_ci: ${{ steps.filter.outputs.full_ci }}
+      use_full_matrix: ${{ steps.filter.outputs.use_full_matrix }}
       rust_os_matrix: ${{ steps.filter.outputs.rust_os_matrix }}
       python_matrix: ${{ steps.filter.outputs.python_matrix }}
     steps:
@@ -124,52 +125,6 @@ jobs:
         shell: bash
         run: python3 -B tools/fast_verify.py --rust-quality
 
-  rust-clippy-cross-os:
-    name: Cross-OS Clippy Tier 2 (${{ matrix.os }})
-    needs: changes
-    if: needs.changes.outputs.rust_quality == 'true'
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: stable
-          components: clippy
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-
-      - if: github.event_name != 'schedule'
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: "rust-clippy-${{ matrix.os }}"
-          cache-workspace-crates: true
-
-      - name: Check Clippy Tier 2 across OS targets
-        shell: bash
-        run: |
-          set -euo pipefail
-          TIER2_FLAGS=(
-            -A clippy::all -D clippy::correctness -D clippy::suspicious
-            -D clippy::perf -D clippy::panic -D clippy::panic_in_result_fn
-            -D clippy::unwrap_used -D clippy::expect_used
-            -D clippy::checked_conversions -D clippy::undocumented_unsafe_blocks
-            -D clippy::todo -D clippy::unimplemented -D clippy::disallowed_methods
-            -D warnings
-          )
-          cargo clippy --workspace --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
-          cargo clippy --workspace --all-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
-          cargo clippy --workspace --no-default-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
-
   rust-test:
     needs: changes
     if: needs.changes.outputs.rust_test == 'true'
@@ -187,6 +142,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
+          components: ${{ runner.os == 'Windows' && 'clippy' || '' }}
 
       - if: github.event_name != 'schedule'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -201,6 +157,23 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+
+      - name: Cross-OS Clippy Tier 2 (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TIER2_FLAGS=(
+            -A clippy::all -D clippy::correctness -D clippy::suspicious
+            -D clippy::perf -D clippy::panic -D clippy::panic_in_result_fn
+            -D clippy::unwrap_used -D clippy::expect_used
+            -D clippy::checked_conversions -D clippy::undocumented_unsafe_blocks
+            -D clippy::todo -D clippy::unimplemented -D clippy::disallowed_methods
+            -D warnings
+          )
+          cargo clippy --workspace --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+          cargo clippy --workspace --all-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+          cargo clippy --workspace --no-default-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
 
       - name: Run workspace tests via cargo-nextest
         shell: bash
@@ -235,6 +208,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
+          components: ${{ runner.os == 'Windows' && needs.changes.outputs.rust_quality == 'true' && needs.changes.outputs.rust_test != 'true' && 'clippy' || '' }}
 
       - if: github.event_name != 'schedule'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -246,6 +220,23 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
+
+      - name: Cross-OS Clippy Tier 2 (Windows)
+        if: runner.os == 'Windows' && needs.changes.outputs.rust_quality == 'true' && needs.changes.outputs.rust_test != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TIER2_FLAGS=(
+            -A clippy::all -D clippy::correctness -D clippy::suspicious
+            -D clippy::perf -D clippy::panic -D clippy::panic_in_result_fn
+            -D clippy::unwrap_used -D clippy::expect_used
+            -D clippy::checked_conversions -D clippy::undocumented_unsafe_blocks
+            -D clippy::todo -D clippy::unimplemented -D clippy::disallowed_methods
+            -D warnings
+          )
+          cargo clippy --workspace --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+          cargo clippy --workspace --all-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+          cargo clippy --workspace --no-default-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
 
       - name: Install build & test dependencies
         shell: bash
@@ -281,12 +272,6 @@ jobs:
               echo "Forbidden C library linkage detected in $SO" >&2
               exit 1
             fi
-          elif [ "${{ runner.os }}" = "macOS" ]; then
-            SO=$(python -B -c 'import regionmaskx._regionmaskx_rs as m; print(m.__file__)')
-            if otool -L "$SO" | grep -iE "lib(gdal|geos|proj|sqlite|curl|zstd)"; then
-              echo "Forbidden C library linkage detected in $SO" >&2
-              exit 1
-            fi
           fi
 
       - name: Enforce strict lazy-import gate
@@ -308,6 +293,131 @@ jobs:
           PY
 
       - name: Run pytest suite (zero cache & zero bytecode)
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHONDONTWRITEBYTECODE=1 python -B -m pytest -p no:cacheprovider -v tests/
+          BAD=$(find src tests tools -name "__pycache__" -o -name "*.pyc" -o -name ".pytest_cache")
+          if [ -n "$BAD" ]; then
+            echo "Unexpected bytecode or cache artifacts found:" >&2
+            echo "$BAD" >&2
+            exit 1
+          fi
+
+  macos-verify:
+    name: macOS Verify (macos-15)
+    needs: changes
+    if: >-
+      needs.changes.outputs.use_full_matrix == 'true' &&
+      (needs.changes.outputs.rust_quality == 'true' ||
+       needs.changes.outputs.rust_test == 'true' ||
+       needs.changes.outputs.python_test == 'true')
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: ${{ needs.changes.outputs.rust_quality == 'true' && 'clippy' || '' }}
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - if: github.event_name != 'schedule'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "macos-verify"
+          cache-workspace-crates: true
+
+      - if: needs.changes.outputs.rust_test == 'true'
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+        with:
+          tool: nextest
+
+      - name: Cross-OS Clippy Tier 2 (macOS)
+        if: needs.changes.outputs.rust_quality == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TIER2_FLAGS=(
+            -A clippy::all -D clippy::correctness -D clippy::suspicious
+            -D clippy::perf -D clippy::panic -D clippy::panic_in_result_fn
+            -D clippy::unwrap_used -D clippy::expect_used
+            -D clippy::checked_conversions -D clippy::undocumented_unsafe_blocks
+            -D clippy::todo -D clippy::unimplemented -D clippy::disallowed_methods
+            -D warnings
+          )
+          cargo clippy --workspace --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+          cargo clippy --workspace --all-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+          cargo clippy --workspace --no-default-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+
+      - name: Run workspace tests via cargo-nextest
+        if: needs.changes.outputs.rust_test == 'true'
+        shell: bash
+        env:
+          RUSTFLAGS: "-D warnings"
+          RUST_TEST_ARGS: ${{ needs.changes.outputs.rust_test_args }}
+        run: |
+          set -euo pipefail
+          echo "Selected crates: ${{ needs.changes.outputs.rust_crates }}"
+          read -r -a crate_args <<< "${RUST_TEST_ARGS}"
+          cargo nextest run --release --no-fail-fast "${crate_args[@]}"
+
+      - name: Install build & test dependencies
+        if: needs.changes.outputs.python_test == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m pip install --upgrade pip "maturin>=1.0,<2.0" numpy pytest
+          python -B -m pip install xarray "dask[array]" matplotlib
+
+      - name: Build wheel, check size, typing stubs & zero C linkage
+        if: needs.changes.outputs.python_test == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          PROFILE="dist"
+          maturin build --profile "$PROFILE" --strip --out "$RUNNER_TEMP/wheels" -i "$(command -v python)"
+          WHL=$(find "$RUNNER_TEMP/wheels" -name 'regionmaskx-*.whl' | head -n 1)
+          test -n "$WHL"
+          SIZE=$(python -B -c 'import os, sys; print(os.path.getsize(sys.argv[1]))' "$WHL")
+          echo "Wheel ($PROFILE): $WHL ($SIZE bytes)"
+          test "$SIZE" -le 5242880
+          python -B -c 'import sys, zipfile; names = set(zipfile.ZipFile(sys.argv[1]).namelist()); assert "regionmaskx/py.typed" in names and "regionmaskx/_regionmaskx_rs.pyi" in names, sorted(n for n in names if n.endswith(("py.typed", ".pyi")))' "$WHL"
+          python -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
+          SO=$(python -B -c 'import regionmaskx._regionmaskx_rs as m; print(m.__file__)')
+          if otool -L "$SO" | grep -iE "lib(gdal|geos|proj|sqlite|curl|zstd)"; then
+            echo "Forbidden C library linkage detected in $SO" >&2
+            exit 1
+          fi
+
+      - name: Enforce strict lazy-import gate
+        if: needs.changes.outputs.python_test == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B - <<'PY'
+          import json, subprocess, sys
+          code = (
+              "import json, sys, regionmaskx; "
+              "forbidden = ['xarray', 'pandas', 'geopandas', 'shapely', 'matplotlib', 'cartopy', 'dask']; "
+              "loaded = [m for m in forbidden if m in sys.modules]; "
+              "print(json.dumps(loaded))"
+          )
+          proc = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, check=True)
+          loaded = json.loads(proc.stdout.strip())
+          assert loaded == [], f"Forbidden eager imports on `import regionmaskx`: {loaded}"
+          print("STRICT_LAZY_IMPORT_OK")
+          PY
+
+      - name: Run pytest suite (zero cache & zero bytecode)
+        if: needs.changes.outputs.python_test == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -372,9 +482,9 @@ jobs:
     needs:
       - changes
       - rust-quality
-      - rust-clippy-cross-os
       - rust-test
       - python-test
+      - macos-verify
       - hygiene-check
     if: always()
     runs-on: ubuntu-24.04
@@ -387,9 +497,9 @@ jobs:
         env:
           RESULT_CHANGES: ${{ needs.changes.result }}
           RESULT_RUST_QUALITY: ${{ needs.rust-quality.result }}
-          RESULT_RUST_CLIPPY_CROSS_OS: ${{ needs.rust-clippy-cross-os.result }}
           RESULT_RUST_TEST: ${{ needs.rust-test.result }}
           RESULT_PYTHON_TEST: ${{ needs.python-test.result }}
+          RESULT_MACOS_VERIFY: ${{ needs.macos-verify.result }}
           RESULT_HYGIENE_CHECK: ${{ needs.hygiene-check.result }}
         run: |
           set -euo pipefail
@@ -428,9 +538,9 @@ jobs:
           check_job "changes" "required" "$RESULT_CHANGES"
           check_job "hygiene-check" "required" "$RESULT_HYGIENE_CHECK"
           check_job "rust-quality" "conditional" "$RESULT_RUST_QUALITY"
-          check_job "rust-clippy-cross-os" "conditional" "$RESULT_RUST_CLIPPY_CROSS_OS"
           check_job "rust-test" "conditional" "$RESULT_RUST_TEST"
           check_job "python-test" "conditional" "$RESULT_PYTHON_TEST"
+          check_job "macos-verify" "conditional" "$RESULT_MACOS_VERIFY"
 
           if [ "$failed" -ne 0 ]; then
             echo "CI Gate failed: one or more upstream jobs did not meet policy." >&2

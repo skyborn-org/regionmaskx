@@ -73,15 +73,16 @@ def test_fast_verify_python_only_and_full_ci_escalation():
     assert plan_label.full_ci
     assert plan_label.rust_quality
     assert plan_label.rust_test
-    assert plan_label.rust_os_matrix == ("ubuntu-24.04", "macos-latest", "windows-latest")
-    assert len(plan_label.python_matrix) == 5
+    assert plan_label.rust_os_matrix == ("ubuntu-24.04", "windows-latest")
+    assert len(plan_label.python_matrix) == 4
+    assert all(entry["os"] in {"ubuntu-24.04", "windows-latest"} for entry in plan_label.python_matrix)
 
     plan_main = fast_verify.build_verification_plan(
         ["README.md"],
         event_name="push",
     )
     assert plan_main.full_ci
-    assert plan_main.rust_os_matrix == ("ubuntu-24.04", "macos-latest", "windows-latest")
+    assert plan_main.rust_os_matrix == ("ubuntu-24.04", "windows-latest")
 
 
 def test_guardrails_repo_clean_and_rules_enforced():
