@@ -22,9 +22,7 @@ import shapefile
 from shapely.geometry import MultiPolygon, Polygon, box, shape
 from shapely.ops import unary_union
 
-DEFAULT_LAND_SHP = (
-    Path.home() / ".local/share/cartopy/shapefiles/natural_earth/physical/ne_110m_land.shp"
-)
+DEFAULT_LAND_SHP = Path.home() / ".local/share/cartopy/shapefiles/natural_earth/physical/ne_110m_land.shp"
 DEFAULT_COUNTRIES_SHP = (
     Path.home() / ".local/share/cartopy/shapefiles/natural_earth/cultural/ne_110m_admin_0_countries.shp"
 )
@@ -39,7 +37,9 @@ MACRO_REGION_SPECS = [
     (
         "ARB",
         "Arabia & NE Africa",
-        lambda rec: rec["ADM0_A3"] in {"SAU", "OMN", "YEM", "ARE", "IRQ", "JOR", "SYR", "EGY", "SDN", "ETH", "SOM"},
+        lambda rec: (
+            rec["ADM0_A3"] in {"SAU", "OMN", "YEM", "ARE", "IRQ", "JOR", "SYR", "EGY", "SDN", "ETH", "SOM"}
+        ),
     ),
     (
         "EUR",

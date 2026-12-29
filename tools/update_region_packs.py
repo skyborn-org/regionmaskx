@@ -313,9 +313,7 @@ def download_direct(url: str, dst: pathlib.Path, expected_sha256: str | None) ->
     if expected_sha256 is not None:
         actual = hashlib.sha256(data).hexdigest()
         if actual != expected_sha256:
-            raise RuntimeError(
-                f"SHA256 mismatch for {url}: expected {expected_sha256}, got {actual}"
-            )
+            raise RuntimeError(f"SHA256 mismatch for {url}: expected {expected_sha256}, got {actual}")
 
     tmp = dst.with_suffix(".tmp")
     tmp.write_bytes(data)
@@ -629,7 +627,9 @@ def main() -> int:
         ext_dir = workdir / "extracted"
 
         if not args.skip_tier1:
-            keys_to_fetch = [k for k in UPSTREAM_SOURCES if not (args.no_v500 and k == "ne_500_countries_110")]
+            keys_to_fetch = [
+                k for k in UPSTREAM_SOURCES if not (args.no_v500 and k == "ne_500_countries_110")
+            ]
             shp_paths: dict[str, pathlib.Path] = {}
 
             for key in keys_to_fetch:

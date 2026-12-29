@@ -239,7 +239,9 @@ def test_bitpacked_3d_masks_issue_29() -> None:
     )
 
     countries = defined_regions.natural_earth_v5_0_0.countries_110
-    bp_countries = countries.mask_3D(np.linspace(-180, 180, 72), np.linspace(-90, 90, 36), drop=False, bitpacked=True)
+    bp_countries = countries.mask_3D(
+        np.linspace(-180, 180, 72), np.linspace(-90, 90, 36), drop=False, bitpacked=True
+    )
     assert len(bp_countries) > 64
     with pytest.raises(ValueError):
         bp_countries.to_uint64()
@@ -262,17 +264,23 @@ def test_bitpacked_3d_masks_issue_29() -> None:
                 np.zeros(12 * 16),
                 dims=("cells",),
                 attrs={"grid_mapping": "crs"},
-                coords={"crs": ((), np.int32(0), {"grid_mapping_name": "healpix", "nside": 4, "order": "nested"})},
+                coords={
+                    "crs": ((), np.int32(0), {"grid_mapping_name": "healpix", "nside": 4, "order": "nested"})
+                },
             ),
             drop=True,
             bitpacked=True,
-        ).unpack().values,
+        )
+        .unpack()
+        .values,
         regs64.mask_3D(
             xr.DataArray(
                 np.zeros(12 * 16),
                 dims=("cells",),
                 attrs={"grid_mapping": "crs"},
-                coords={"crs": ((), np.int32(0), {"grid_mapping_name": "healpix", "nside": 4, "order": "nested"})},
+                coords={
+                    "crs": ((), np.int32(0), {"grid_mapping_name": "healpix", "nside": 4, "order": "nested"})
+                },
             ),
             drop=True,
         ).values,

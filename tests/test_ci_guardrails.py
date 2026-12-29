@@ -89,9 +89,7 @@ def test_guardrails_repo_clean_and_rules_enforced():
     assert guardrails.scan_lazy_imports(REPO_ROOT) == []
     assert guardrails.scan_internal_lib_helper_names(REPO_ROOT) == []
 
-    lazy_errs = guardrails.check_lazy_imports_source(
-        "import xarray as xr\n", "src/regionmaskx/demo.py"
-    )
+    lazy_errs = guardrails.check_lazy_imports_source("import xarray as xr\n", "src/regionmaskx/demo.py")
     assert len(lazy_errs) == 1
 
     diff_allow_err = guardrails.check_diff_added_line(
@@ -118,18 +116,11 @@ def test_fast_verify_hygiene_and_rust_quality_match_ci():
         )
     ]
     assert any("ruff check --no-cache src tests tools" in cmd for cmd in hygiene_cmds)
-    assert any(
-        "--python-version 3.10" in cmd and "src/regionmaskx tools" in cmd
-        for cmd in hygiene_cmds
-    )
-    assert any(
-        "--python-version 3.12" in cmd and "src/regionmaskx tools" in cmd
-        for cmd in hygiene_cmds
-    )
+    assert any("--python-version 3.10" in cmd and "src/regionmaskx tools" in cmd for cmd in hygiene_cmds)
+    assert any("--python-version 3.12" in cmd and "src/regionmaskx tools" in cmd for cmd in hygiene_cmds)
     assert any(cmd == "actionlint" for cmd in hygiene_cmds)
     assert any(
-        "tools/check_ci_guardrails.py" in cmd and "--cpd --cpd-threshold 2.0" in cmd
-        for cmd in hygiene_cmds
+        "tools/check_ci_guardrails.py" in cmd and "--cpd --cpd-threshold 2.0" in cmd for cmd in hygiene_cmds
     )
 
     rust_cmds = [spec.format_display() for spec in fast_verify.build_rust_quality_commands()]
@@ -141,4 +132,3 @@ def test_fast_verify_hygiene_and_rust_quality_match_ci():
     )
     assert any("--all-features --all-targets" in cmd for cmd in rust_cmds)
     assert any("--no-default-features --lib --bins" in cmd for cmd in rust_cmds)
-

@@ -142,9 +142,7 @@ def test_geodataframe_crs_reprojection_and_include_metadata_issue_27() -> None:
     b = regs_reproj.bounds_global
     assert -0.1 < b[0] < 0.1 and 19.9 < b[2] < 20.1
 
-    regs_custom = Regions.from_geodataframe(
-        gdf_3857, numbers="num", target_crs="EPSG:4326", overlap=False
-    )
+    regs_custom = Regions.from_geodataframe(gdf_3857, numbers="num", target_crs="EPSG:4326", overlap=False)
     assert regs_custom.crs == "EPSG:4326"
 
     lon = np.array([2.5, 7.5, 12.5, 17.5], dtype=np.float64)
@@ -249,31 +247,21 @@ def test_explicit_1d_bounds_and_cf_autodetect_issue_26() -> None:
     lon_b_n2 = np.column_stack((lon_b_n1[:-1], lon_b_n1[1:]))
     lat_b_n2 = np.column_stack((lat_b_n1[:-1], lat_b_n1[1:]))
 
-    frac_n1 = regs.mask_3D_frac(
-        lon, lat, lon_b=lon_b_n1, lat_b=lat_b_n1, area_mode="planar", dtype="float64"
-    )
-    frac_n2 = regs.mask_3D_frac(
-        lon, lat, lon_b=lon_b_n2, lat_b=lat_b_n2, area_mode="planar", dtype="float64"
-    )
-    frac_bounds_only = regs.mask_3D_frac(
-        lon_b=lon_b_n1, lat_b=lat_b_n1, area_mode="planar", dtype="float64"
-    )
+    frac_n1 = regs.mask_3D_frac(lon, lat, lon_b=lon_b_n1, lat_b=lat_b_n1, area_mode="planar", dtype="float64")
+    frac_n2 = regs.mask_3D_frac(lon, lat, lon_b=lon_b_n2, lat_b=lat_b_n2, area_mode="planar", dtype="float64")
+    frac_bounds_only = regs.mask_3D_frac(lon_b=lon_b_n1, lat_b=lat_b_n1, area_mode="planar", dtype="float64")
     assert np.isclose(frac_n1[0, 0, 0], 0.25)
     assert np.isclose(frac_n1[0, 0, 1], 30.0 / 56.0)
     assert np.allclose(frac_n1, frac_n2)
     assert np.allclose(frac_n1, frac_bounds_only)
 
-    sp = regs.mask_3D_frac(
-        lon, lat, lon_b=lon_b_n1, lat_b=lat_b_n1, area_mode="planar", sparse=True
-    )
+    sp = regs.mask_3D_frac(lon, lat, lon_b=lon_b_n1, lat_b=lat_b_n1, area_mode="planar", sparse=True)
     assert np.allclose(sp.to_dense_frac(), frac_n1.astype(np.float32), atol=1e-6)
 
     # ReductionPlan & regional_mean / regional_stats / groupby honor explicit 1D bounds
     data = np.array([[10.0, 20.0, 30.0], [40.0, 50.0, 60.0]], dtype=np.float64)
     expected_mean = float(np.sum(frac_n1[0] * data) / np.sum(frac_n1[0]))
-    plan = regs.compile_reducer(
-        lon, lat, lon_b=lon_b_n1, lat_b=lat_b_n1, fractional=True, area_mode="planar"
-    )
+    plan = regs.compile_reducer(lon, lat, lon_b=lon_b_n1, lat_b=lat_b_n1, fractional=True, area_mode="planar")
     assert np.isclose(plan.mean(data)[0], expected_mean)
     assert np.isclose(
         regs.regional_mean(
@@ -369,9 +357,7 @@ def test_categorical_value_counts_and_majority_issue_25() -> None:
     assert maj_strict.values[0, 1] == 5.0
 
     # MaskedArray & float-with-NaN support
-    masked = np.ma.masked_array(
-        np.where(cats[0] == -999, 999, cats[0]), mask=(cats[0] == -999)
-    )
+    masked = np.ma.masked_array(np.where(cats[0] == -999, 999, cats[0]), mask=(cats[0] == -999))
     assert np.allclose(
         regs.regional_majority(masked, lon, lat, weights=weights),
         maj.values[0],
@@ -484,9 +470,7 @@ def test_curvilinear_ar6_all_parallel_serial_parity_and_lazy_imports_issue_36() 
     root = Path(__file__).resolve().parents[1]
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env["PYTHONPATH"] = str(root / "src") + (
-        os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
-    )
+    env["PYTHONPATH"] = str(root / "src") + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     code = (
         "import sys; sys.dont_write_bytecode = True; "
         "import regionmaskx; "

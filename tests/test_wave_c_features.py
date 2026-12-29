@@ -135,9 +135,7 @@ def test_reduction_plan_from_mask_array_numpy_and_xarray() -> None:
     vals_0 = data[0][sel_10]
     np.testing.assert_allclose(plan_unw.std(data, ddof=1)[0, 0], np.std(vals_0, ddof=1), rtol=1e-12)
     np.testing.assert_allclose(plan_unw.var(data, ddof=1)[0, 0], np.var(vals_0, ddof=1), rtol=1e-12)
-    np.testing.assert_allclose(
-        plan_unw.quantile(data, q=0.75)[0, 0], np.quantile(vals_0, 0.75), rtol=1e-12
-    )
+    np.testing.assert_allclose(plan_unw.quantile(data, q=0.75)[0, 0], np.quantile(vals_0, 0.75), rtol=1e-12)
 
     # 2. 2D float mask with NaN sentinel
     mask_f = np.where(mask_2d == -99, np.nan, mask_2d.astype(np.float64))
@@ -233,11 +231,15 @@ def test_min_frac_threshold_2d_3d_sparse_curvilinear_and_dask() -> None:
 
     # Curvilinear min_frac
     lon2d, lat2d = np.meshgrid(lon, lat)
-    np.testing.assert_array_equal(r.mask_3D(lon2d, lat2d, min_frac=1.0, drop=False, as_numpy=True), m3d_strict)
+    np.testing.assert_array_equal(
+        r.mask_3D(lon2d, lat2d, min_frac=1.0, drop=False, as_numpy=True), m3d_strict
+    )
     np.testing.assert_array_equal(r.mask(lon2d, lat2d, min_frac=1.0, as_numpy=True), m2d_strict)
 
     # Dask DataArray min_frac
-    arr_da = xr.DataArray(da.zeros((2, 3), chunks=(1, 2)), dims=("lat", "lon"), coords={"lat": lat, "lon": lon})
+    arr_da = xr.DataArray(
+        da.zeros((2, 3), chunks=(1, 2)), dims=("lat", "lon"), coords={"lat": lat, "lon": lon}
+    )
     d_m2d = r.mask(arr_da, min_frac=1.0)
     assert hasattr(d_m2d.data, "chunks")
     np.testing.assert_array_equal(d_m2d.compute().values, m2d_strict)
@@ -275,7 +277,9 @@ def test_index_coords_and_dtype_str_mask() -> None:
 
     m3d = r.mask_3D(grid_da, index_coords=True)
     np.testing.assert_array_equal(m3d.sel(abbrevs="EA").values, [[True, False, False], [False, False, False]])
-    np.testing.assert_array_equal(m3d.sel(names="China").values, [[False, False, True], [False, False, False]])
+    np.testing.assert_array_equal(
+        m3d.sel(names="China").values, [[False, False, True], [False, False, False]]
+    )
 
     mfrac = r.mask_3D_frac(grid_da, index_coords=True)
     assert float(mfrac.sel(abbrevs="EA").values[0, 0]) > 0.0
@@ -306,7 +310,9 @@ def test_index_coords_and_dtype_str_mask() -> None:
     np.testing.assert_array_equal(m_str_name.values, [["East Asia", "", "China"], ["", "", ""]])
 
     # Dask dtype="str"
-    d_grid = xr.DataArray(da.zeros((2, 3), chunks=(1, 2)), dims=("lat", "lon"), coords={"lat": lat, "lon": lon})
+    d_grid = xr.DataArray(
+        da.zeros((2, 3), chunks=(1, 2)), dims=("lat", "lon"), coords={"lat": lat, "lon": lon}
+    )
     d_str = r.mask(d_grid, dtype="str", flag="abbrevs")
     assert hasattr(d_str.data, "chunks")
     np.testing.assert_array_equal(d_str.compute().values, [["EA", "", "CN"], ["", "", ""]])

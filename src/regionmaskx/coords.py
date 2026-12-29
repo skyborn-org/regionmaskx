@@ -85,13 +85,9 @@ class GridCoords:
     lon_eval: NDArray[np.float64] | None = None
 
 
-def _as_f64_contiguous(
-    arr: Any, name: str, *, allow_nonfinite: bool = False
-) -> NDArray[np.float64]:
+def _as_f64_contiguous(arr: Any, name: str, *, allow_nonfinite: bool = False) -> NDArray[np.float64]:
     if isinstance(arr, (str, bytes, bytearray, dict, set, frozenset, bool, np.bool_)):
-        raise TypeError(
-            f"{name} coordinate array must be numeric array-like, got {type(arr).__name__}"
-        )
+        raise TypeError(f"{name} coordinate array must be numeric array-like, got {type(arr).__name__}")
     if isinstance(arr, np.ma.MaskedArray):
         if np.ma.is_masked(arr) and np.any(np.ma.getmaskarray(arr)):
             if not allow_nonfinite:
@@ -101,9 +97,7 @@ def _as_f64_contiguous(
             arr = np.ma.getdata(arr)
     raw = np.asarray(arr)
     if raw.dtype.kind in ("b", "S", "U", "c", "M", "m", "V"):
-        raise TypeError(
-            f"{name} coordinate array must have a real numeric dtype, got {raw.dtype}"
-        )
+        raise TypeError(f"{name} coordinate array must have a real numeric dtype, got {raw.dtype}")
     if raw.dtype.kind == "O":
         try:
             for item in raw.flat:
@@ -190,8 +184,7 @@ def _find_cf_coord(obj: Any, axis: str, std_name: str, unit_hint: str, fallbacks
                 return data_vars[name]
 
     raise KeyError(
-        f"Could not detect {std_name} coordinate in xarray object; "
-        f"available coords: {list(coords)}"
+        f"Could not detect {std_name} coordinate in xarray object; available coords: {list(coords)}"
     )
 
 
@@ -219,9 +212,8 @@ def normalize_1d_bounds(
     if n_cells == 0:
         valid = vals.size in (0, 1) or vals.shape == (0, 2)
     else:
-        valid = (
-            (vals.ndim == 1 and vals.shape[0] in (n_cells + 1, n_cells * 2))
-            or (vals.ndim == 2 and vals.shape == (n_cells, 2))
+        valid = (vals.ndim == 1 and vals.shape[0] in (n_cells + 1, n_cells * 2)) or (
+            vals.ndim == 2 and vals.shape == (n_cells, 2)
         )
     if not valid:
         raise ValueError(
@@ -401,8 +393,7 @@ def detect_healpix_grid(obj: Any) -> GridCoords | None:
                 break
     if full_cell_dim is None:
         raise ValueError(
-            f"HEALPix nside={nside} requires a dimension of length {n_expected}, "
-            f"got sizes {dict(sizes)}"
+            f"HEALPix nside={nside} requires a dimension of length {n_expected}, got sizes {dict(sizes)}"
         )
 
     out_coords = {}
@@ -438,9 +429,7 @@ def extract_grid_coords(
 
     if lat is None:
         if not is_xarray_object(lon_or_obj):
-            if isinstance(
-                lon_or_obj, (str, bytes, bytearray, dict, set, frozenset, bool, np.bool_)
-            ):
+            if isinstance(lon_or_obj, (str, bytes, bytearray, dict, set, frozenset, bool, np.bool_)):
                 raise TypeError(
                     "lon must be an xarray DataArray/Dataset or numeric coordinate array, "
                     f"got {type(lon_or_obj).__name__}"
@@ -470,9 +459,7 @@ def extract_grid_coords(
         if set(lon_obj.dims) == set(lat_obj.dims):
             lon_obj = lon_obj.transpose(*lat_obj.dims)
         else:
-            raise ValueError(
-                f"Curvilinear lon dims {lon_obj.dims} do not match lat dims {lat_obj.dims}"
-            )
+            raise ValueError(f"Curvilinear lon dims {lon_obj.dims} do not match lat dims {lat_obj.dims}")
 
     dask_backed = is_dask_collection(lon_obj) or is_dask_collection(lat_obj)
 
@@ -664,16 +651,10 @@ def validate_bounds_and_crs(
         r_lat_max = max(b[3] for b in region_bboxes)
 
     grid_is_geographic = (
-        g_lon_min >= -360.001
-        and g_lon_max <= 360.001
-        and g_lat_min >= -90.001
-        and g_lat_max <= 90.001
+        g_lon_min >= -360.001 and g_lon_max <= 360.001 and g_lat_min >= -90.001 and g_lat_max <= 90.001
     )
     regions_are_projected = (
-        r_lon_min < -360.001
-        or r_lon_max > 360.001
-        or r_lat_min < -90.001
-        or r_lat_max > 90.001
+        r_lon_min < -360.001 or r_lon_max > 360.001 or r_lat_min < -90.001 or r_lat_max > 90.001
     )
 
     if grid_is_geographic and regions_are_projected:
@@ -813,9 +794,7 @@ def dask_mask_rectilinear(
                     )
                     return lut[idx]
 
-                return _finite_1d_scatter_2d(
-                    lat_blk, lon_blk, _run, sentinel="", out_dtype=np_dtype
-                )
+                return _finite_1d_scatter_2d(lat_blk, lon_blk, _run, sentinel="", out_dtype=np_dtype)
 
             _chunk_fn = _chunk_2d_str
         else:
@@ -1652,11 +1631,7 @@ def _prepare_eager_dask_plan(
             w_np = _coerce_weights_np(w_raw)
             if grid.kind == "nd" and w_np.ndim > 1:
                 w_np = np.ascontiguousarray(w_np.ravel())
-        rect_lon = (
-            grid.lon_eval
-            if (grid.kind == "rectilinear" and grid.lon_eval is not None)
-            else grid.lon
-        )
+        rect_lon = grid.lon_eval if (grid.kind == "rectilinear" and grid.lon_eval is not None) else grid.lon
         rs_plan = _compile_dask_plan(
             prepared,
             grid,
@@ -1731,9 +1706,7 @@ def dask_reduce(
     # Non-associative global-sample statistics (`var`, `std`, `quantile`) and
     # valid-weight coverage thresholding (`min_valid_frac`) lazily merge spatial
     # chunks into a single spatial chunk while preserving full laziness along leading dims.
-    if not single_spatial_chunk and (
-        kind in ("var", "std", "quantile") or mvf is not None
-    ):
+    if not single_spatial_chunk and (kind in ("var", "std", "quantile") or mvf is not None):
         dask_arr = dask_arr.rechunk({ax: -1 for ax in range(n_lead, da_ordered.ndim)})
         spatial_chunks = dask_arr.chunks[n_lead:]
         single_spatial_chunk = True
@@ -1771,7 +1744,6 @@ def dask_reduce(
             lat_b=lat_b,
         )
         if not w_is_dask:
-
             reg_ax = n_lead
 
             def _single_chunk_worker(blk: np.ndarray) -> np.ndarray:
@@ -1879,9 +1851,7 @@ def dask_reduce(
         frac_plan_holder: list[Any] = [rs_plan]
         frac_plan_lock = threading.Lock()
 
-        def _get_frac_slice_plan(
-            r0: int, r1: int, c0: int, c1: int, w_full: np.ndarray | None
-        ) -> Any:
+        def _get_frac_slice_plan(r0: int, r1: int, c0: int, c1: int, w_full: np.ndarray | None) -> Any:
             skey = ("2d_frac", grid.kind, r0, r1, c0, c1)
             with slice_lock:
                 plan = slice_cache.get(skey)
@@ -1935,6 +1905,7 @@ def dask_reduce(
             return res.reshape(*lead_blk_shape, 1, 1, n_reg)
 
         if not w_is_dask_frac:
+
             def _frac_chunk_worker(
                 data_blk: np.ndarray,
                 lat_idx_blk: np.ndarray,
@@ -2073,11 +2044,7 @@ def dask_reduce(
                 sl = tuple(slice(key[2 * d], key[2 * d + 1]) for d in range(sdim))
                 lon_c = np.ascontiguousarray(lon_nd_view[sl].ravel(), dtype=np.float64)
                 lat_c = np.ascontiguousarray(lat_nd_view[sl].ravel(), dtype=np.float64)
-                w_c = (
-                    np.ascontiguousarray(w_blk.ravel())
-                    if (w_blk is not None and w_blk.ndim > 1)
-                    else w_blk
-                )
+                w_c = np.ascontiguousarray(w_blk.ravel()) if (w_blk is not None and w_blk.ndim > 1) else w_blk
             else:  # healpix
                 i0, i1 = key
                 if grid.healpix_cell_ids is None:
@@ -2226,9 +2193,7 @@ def dask_reduce(
                 out_da = combined
 
     lead_coords = {
-        cname: cval
-        for cname, cval in da_ordered.coords.items()
-        if all(d in lead_dims for d in cval.dims)
+        cname: cval for cname, cval in da_ordered.coords.items() if all(d in lead_dims for d in cval.dims)
     }
     if region_coords:
         lead_coords.update(region_coords)
@@ -2362,9 +2327,7 @@ def dask_reduce_multi(
                 if grid.kind == "nd" and w_arr.ndim > 1:
                     w_arr = np.ascontiguousarray(w_arr.ravel())
                 rect_lon = (
-                    grid.lon_eval
-                    if (grid.kind == "rectilinear" and grid.lon_eval is not None)
-                    else grid.lon
+                    grid.lon_eval if (grid.kind == "rectilinear" and grid.lon_eval is not None) else grid.lon
                 )
                 compiled = _compile_dask_plan(
                     prepared,
@@ -2404,16 +2367,11 @@ def dask_reduce_multi(
         )
 
     lead_coords = {
-        cname: cval
-        for cname, cval in da_ordered.coords.items()
-        if all(d in lead_dims for d in cval.dims)
+        cname: cval for cname, cval in da_ordered.coords.items() if all(d in lead_dims for d in cval.dims)
     }
     if region_coords:
         lead_coords.update(region_coords)
     dims = (*lead_dims, "region")
     attrs = dict(getattr(da_ordered, "attrs", {}))
-    data_vars = {
-        name: (dims, out_da[idx], attrs)
-        for idx, name in enumerate(name_list)
-    }
+    data_vars = {name: (dims, out_da[idx], attrs) for idx, name in enumerate(name_list)}
     return xr.Dataset(data_vars=data_vars, coords=lead_coords)

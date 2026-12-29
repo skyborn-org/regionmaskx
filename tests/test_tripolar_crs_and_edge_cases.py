@@ -256,10 +256,14 @@ def test_polar_and_antimeridian_to_crs_and_grid_crs() -> None:
     assert np.isfinite(float(r_4326.regional_quantile(da_3031, q=0.5, grid_crs="EPSG:3031").values[0]))
     assert r_4326[1].mask(da_3031, grid_crs="EPSG:3031").dims == ("y_proj", "x_proj")
 
-    gdf_3031 = gpd.GeoDataFrame({"num": [1], "name": ["SouthCap"], "abbrev": ["SC"]}, geometry=[polar_3031], crs="EPSG:3031")
+    gdf_3031 = gpd.GeoDataFrame(
+        {"num": [1], "name": ["SouthCap"], "abbrev": ["SC"]}, geometry=[polar_3031], crs="EPSG:3031"
+    )
     m_gpd = rmx.mask_geopandas(gdf_3031, geo_lon, geo_lat, numbers="num", grid_crs="EPSG:4326", as_numpy=True)
     np.testing.assert_array_equal(m_gpd, m_polar)
-    m3_gpd = rmx.mask_3D_geopandas(gdf_3031, geo_lon, geo_lat, numbers="num", grid_crs="EPSG:4326", as_numpy=True)
+    m3_gpd = rmx.mask_3D_geopandas(
+        gdf_3031, geo_lon, geo_lat, numbers="num", grid_crs="EPSG:4326", as_numpy=True
+    )
     assert m3_gpd.shape == (1, 3, 3)
 
     # validate_bounds_and_crs error mentions grid_crs and to_crs
@@ -292,7 +296,10 @@ def test_all_touched_1d_nan_and_cf_standard_name() -> None:
 
     gdf = gpd.GeoDataFrame({"num": [3]}, geometry=[tiny], crs="EPSG:4326")
     assert rmx.mask_geopandas(gdf, lon, lat, numbers="num", all_touched=True, as_numpy=True)[1, 2] == 3
-    assert bool(rmx.mask_3D_geopandas(gdf, lon, lat, numbers="num", all_touched=True, as_numpy=True)[0, 1, 2]) is True
+    assert (
+        bool(rmx.mask_3D_geopandas(gdf, lon, lat, numbers="num", all_touched=True, as_numpy=True)[0, 1, 2])
+        is True
+    )
 
     with pytest.raises(ValueError, match="all_touched"):
         reg.mask(lon, lat, all_touched=True, min_frac=0.5)
@@ -320,7 +327,9 @@ def test_all_touched_1d_nan_and_cf_standard_name() -> None:
     got_3d = r_edge.mask_3D(lon_nan, lat_nan, drop=False, as_numpy=True)
     assert got_3d.shape == (1, 4, 5)
     assert not np.any(got_3d[:, 1, :]) and not np.any(got_3d[:, :, 1])
-    np.testing.assert_array_equal(got_3d[:, np.array([0, 2, 3])[:, None], np.array([0, 2, 3, 4])[None, :]], ref_3d)
+    np.testing.assert_array_equal(
+        got_3d[:, np.array([0, 2, 3])[:, None], np.array([0, 2, 3, 4])[None, :]], ref_3d
+    )
 
     got_frac = r_edge.mask_3D_frac(lon_nan, lat_nan, drop=False, dtype="float64", as_numpy=True)
     assert got_frac.shape == (1, 4, 5)

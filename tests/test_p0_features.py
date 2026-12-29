@@ -42,11 +42,19 @@ def test_dask_streaming_reductions_single_and_multi_spatial_chunks() -> None:
     raw[0, 0, 0] = np.nan
     raw[1, :, 4:7] = np.nan
 
-    eager_da = xr.DataArray(raw, dims=("time", "lat", "lon"), coords={"time": [0, 1, 2], "lat": lat, "lon": lon}, name="var")
+    eager_da = xr.DataArray(
+        raw, dims=("time", "lat", "lon"), coords={"time": [0, 1, 2], "lat": lat, "lon": lon}, name="var"
+    )
 
     for chunks in [(1, 6, 8), (1, 3, 4), (2, 2, 3)]:
         dask_da = eager_da.chunk({"time": chunks[0], "lat": chunks[1], "lon": chunks[2]})
-        for w in [None, "cos_lat", "area", np.linspace(1.0, 2.0, len(lat)), rng.uniform(0.5, 1.5, (len(lat), len(lon)))]:
+        for w in [
+            None,
+            "cos_lat",
+            "area",
+            np.linspace(1.0, 2.0, len(lat)),
+            rng.uniform(0.5, 1.5, (len(lat), len(lon))),
+        ]:
             for kind in ("mean", "sum", "count"):
                 if kind == "count":
                     if w is not None:
@@ -60,11 +68,15 @@ def test_dask_streaming_reductions_single_and_multi_spatial_chunks() -> None:
                     res_lazy = r.regional_mean(dask_da, weights=w)
                     res_eager = r.regional_mean(eager_da, weights=w)
 
-                assert hasattr(res_lazy.data, "dask"), f"expected lazy dask result for chunks={chunks}, kind={kind}, w={type(w)}"
+                assert hasattr(res_lazy.data, "dask"), (
+                    f"expected lazy dask result for chunks={chunks}, kind={kind}, w={type(w)}"
+                )
                 with warnings.catch_warnings():
                     warnings.simplefilter("error", RuntimeWarning)
                     computed = res_lazy.compute()
-                np.testing.assert_allclose(computed.values, res_eager.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+                np.testing.assert_allclose(
+                    computed.values, res_eager.values, rtol=1e-12, atol=1e-12, equal_nan=True
+                )
                 assert computed.dims == ("time", "region")
                 assert computed.name == "var"
 
@@ -88,7 +100,12 @@ def test_dask_streaming_reductions_single_and_multi_spatial_chunks() -> None:
     da_unit_chunks = eager_da.chunk({"time": 2, "lat": 1, "lon": 1})
     res_unit = r.regional_mean(da_unit_chunks, weights="area")
     assert hasattr(res_unit.data, "dask")
-    np.testing.assert_allclose(res_unit.compute().values, r.regional_mean(eager_da, weights="area").values, rtol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        res_unit.compute().values,
+        r.regional_mean(eager_da, weights="area").values,
+        rtol=1e-12,
+        equal_nan=True,
+    )
 
     # drop=True on lazy Dask raises helpful ValueError instead of silently calling .compute()
     with pytest.raises(ValueError, match="drop=True is not supported"):
@@ -254,9 +271,9 @@ def test_curvilinear_and_unstructured_3d_overlaps_and_reduce() -> None:
     raw_t = np.transpose(data_w, (0, 2, 1)).copy()
     data_strided = np.transpose(raw_t, (0, 2, 1))
     assert not data_strided.flags["C_CONTIGUOUS"]
-    w_expected = (
-        (1.0 + 2.0) * np.cos(np.deg2rad(2.0)) + (5.0 + 6.0) * np.cos(np.deg2rad(8.0))
-    ) / (2.0 * np.cos(np.deg2rad(2.0)) + 2.0 * np.cos(np.deg2rad(8.0)))
+    w_expected = ((1.0 + 2.0) * np.cos(np.deg2rad(2.0)) + (5.0 + 6.0) * np.cos(np.deg2rad(8.0))) / (
+        2.0 * np.cos(np.deg2rad(2.0)) + 2.0 * np.cos(np.deg2rad(8.0))
+    )
     res_cw = r.regional_mean(data_strided, lon2d_w, lat2d_w, weights="cos_lat")
     np.testing.assert_allclose(res_cw[0, 0], w_expected, rtol=1e-6)
 
@@ -280,7 +297,9 @@ def test_rust_native_drop_true_parity() -> None:
 
     # xarray region coords parity
     xr = pytest.importorskip("xarray")
-    da_grid = xr.DataArray(np.zeros((len(lat), len(lon))), dims=("lat", "lon"), coords={"lat": lat, "lon": lon})
+    da_grid = xr.DataArray(
+        np.zeros((len(lat), len(lon))), dims=("lat", "lon"), coords={"lat": lat, "lon": lon}
+    )
     m_drop_xr = ar6.mask_3D(da_grid, drop=True)
     m_all_xr = ar6.mask_3D(da_grid, drop=False).isel(region=keep_expected)
     np.testing.assert_array_equal(m_drop_xr.values, m_all_xr.values)

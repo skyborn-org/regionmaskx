@@ -52,9 +52,7 @@ def bench_cesm2le(path_glob: str, n_runs: int) -> dict[str, Any]:
     countries_rmx = rmx.defined_regions.natural_earth_v5_1_2.countries_110[["China", "India"]]
     lat_w = np.cos(np.deg2rad(da["lat"].values))
 
-    t_rmx, res_rmx = _time_fn(
-        lambda: countries_rmx.regional_mean(da, weights=lat_w), n_runs=n_runs
-    )
+    t_rmx, res_rmx = _time_fn(lambda: countries_rmx.regional_mean(da, weights=lat_w), n_runs=n_runs)
 
     out: dict[str, Any] = {
         "status": "ok",
@@ -218,9 +216,7 @@ def bench_synthetic_highres_and_unstructured(n_runs: int) -> dict[str, Any]:
     rng = np.random.default_rng(42)
     lon_u = rng.uniform(-180.0, 180.0, 200_000)
     lat_u = rng.uniform(-90.0, 90.0, 200_000)
-    t_unstr, mu = _time_fn(
-        lambda: ar6.mask(lon_u, lat_u, unstructured=True, as_numpy=True), n_runs=n_runs
-    )
+    t_unstr, mu = _time_fn(lambda: ar6.mask(lon_u, lat_u, unstructured=True, as_numpy=True), n_runs=n_runs)
 
     return {
         "highres_0p1deg_2d_s": round(t_mask2d, 5),

@@ -105,8 +105,12 @@ def test_expanded_regional_reductions_parity() -> None:
         got_std = r.regional_std(raw, lon, lat, ddof=ddof)
         np.testing.assert_allclose(got_var, ref_var, rtol=1e-12, atol=1e-12, equal_nan=True)
         np.testing.assert_allclose(got_std, ref_std, rtol=1e-12, atol=1e-12, equal_nan=True)
-        np.testing.assert_allclose(plan_unw.var(raw_strided, ddof=ddof), ref_var, rtol=1e-12, atol=1e-12, equal_nan=True)
-        np.testing.assert_allclose(plan_unw.std(raw_strided, ddof=ddof), ref_std, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            plan_unw.var(raw_strided, ddof=ddof), ref_var, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
+        np.testing.assert_allclose(
+            plan_unw.std(raw_strided, ddof=ddof), ref_std, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
 
     ref_min = np.full((3, 3), np.nan, dtype=np.float64)
     ref_max = np.full((3, 3), np.nan, dtype=np.float64)
@@ -131,8 +135,12 @@ def test_expanded_regional_reductions_parity() -> None:
                 vals = vals[np.isfinite(vals)]
                 if vals.size > 0:
                     ref_q[t, reg_i] = np.quantile(vals, q)
-        np.testing.assert_allclose(r.regional_quantile(raw, lon, lat, q=q), ref_q, rtol=1e-12, atol=1e-12, equal_nan=True)
-        np.testing.assert_allclose(plan_unw.quantile(raw_strided, q), ref_q, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            r.regional_quantile(raw, lon, lat, q=q), ref_q, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
+        np.testing.assert_allclose(
+            plan_unw.quantile(raw_strided, q), ref_q, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
 
     # 2. Weighted var/std (cos_lat & 1D lat weights) and weighted quantile
     plan_w = r.compile_reducer(lon, lat, weights="cos_lat")
@@ -145,7 +153,9 @@ def test_expanded_regional_reductions_parity() -> None:
         got_wstd = r.regional_std(raw, lon, lat, weights=w_lat, ddof=ddof)
         np.testing.assert_allclose(got_wvar, ref_wvar, rtol=1e-12, atol=1e-12, equal_nan=True)
         np.testing.assert_allclose(got_wstd, np.sqrt(ref_wvar), rtol=1e-12, atol=1e-12, equal_nan=True)
-        np.testing.assert_allclose(plan_w.var(raw_strided, ddof=ddof), ref_wvar, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            plan_w.var(raw_strided, ddof=ddof), ref_wvar, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
 
     ref_wq = np.full((3, 3), np.nan, dtype=np.float64)
     for t in range(3):
@@ -165,9 +175,18 @@ def test_expanded_regional_reductions_parity() -> None:
     )
     ds_xr = xr.Dataset({"tas": da_xr, "tas_f32": da_xr.astype(np.float32)})
     ds_std = r.regional_std(ds_xr, ddof=1)
-    np.testing.assert_allclose(ds_std["tas"].values, r.regional_std(raw, lon, lat, ddof=1), rtol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(ds_std["tas_f32"].values, r.regional_std(raw, lon, lat, ddof=1), rtol=1e-5, equal_nan=True)
-    np.testing.assert_allclose(r.regional_quantile(da_xr, 0.5).values, r.regional_quantile(raw, lon, lat, q=0.5), rtol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        ds_std["tas"].values, r.regional_std(raw, lon, lat, ddof=1), rtol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        ds_std["tas_f32"].values, r.regional_std(raw, lon, lat, ddof=1), rtol=1e-5, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        r.regional_quantile(da_xr, 0.5).values,
+        r.regional_quantile(raw, lon, lat, q=0.5),
+        rtol=1e-12,
+        equal_nan=True,
+    )
 
     da_dask = da_xr.chunk({"time": 1, "lat": 3, "lon": 4})
     for lazy_res, eager_res in [
@@ -178,7 +197,9 @@ def test_expanded_regional_reductions_parity() -> None:
         (r.regional_quantile(da_dask, q=0.9), r.regional_quantile(da_xr, q=0.9)),
     ]:
         assert hasattr(lazy_res.data, "dask")
-        np.testing.assert_allclose(lazy_res.compute().values, eager_res.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            lazy_res.compute().values, eager_res.values, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
 
     with pytest.raises(ValueError, match="quantile"):
         r.regional_quantile(raw, lon, lat, q=1.5)
@@ -331,7 +352,11 @@ def test_clip_by_region_axes_and_cartopy_and_lazy_import() -> None:
     g_cf = rmx.clip_by_region(gax.contourf(GL, GP, GZ, transform=ccrs.PlateCarree()), china_box)
     g_qm = rmx.clip_by_region(gax.pcolormesh(GL, GP, GZ, transform=ccrs.PlateCarree()), china_box)
     g_sc = rmx.clip_by_region(gax.scatter(GL.ravel(), GP.ravel(), transform=ccrs.PlateCarree()), china_box)
-    assert g_cf.get_clip_path() is not None and g_qm.get_clip_path() is not None and g_sc.get_clip_path() is not None
+    assert (
+        g_cf.get_clip_path() is not None
+        and g_qm.get_clip_path() is not None
+        and g_sc.get_clip_path() is not None
+    )
     fig2.canvas.draw()
     plt.close(fig2)
 
@@ -530,7 +555,11 @@ def test_native_healpix_and_unstructured_dask_masking() -> None:
         coords={
             "time": [0, 1],
             "cell_ids": ("cell", sub_ids, {"nside": nside, "indexing_scheme": "nested"}),
-            "crs": ((), 0, {"grid_mapping_name": "healpix", "healpix_nside": nside, "healpix_order": "nested"}),
+            "crs": (
+                (),
+                0,
+                {"grid_mapping_name": "healpix", "healpix_nside": nside, "healpix_order": "nested"},
+            ),
         },
     )
     hp_xr_mask = ar6.mask(hp_da)
@@ -563,8 +592,13 @@ def test_native_healpix_and_unstructured_dask_masking() -> None:
     unstr_lazy_2d = ar6.mask(unstr_da, unstructured=True)
     unstr_lazy_3d = ar6.mask_3D(unstr_da, unstructured=True, drop=False)
     assert hasattr(unstr_lazy_2d.data, "dask") and hasattr(unstr_lazy_3d.data, "dask")
-    np.testing.assert_array_equal(unstr_lazy_2d.compute().values, ar6.mask(lon_u, lat_u, unstructured=True, as_numpy=True))
-    np.testing.assert_array_equal(unstr_lazy_3d.compute().values, ar6.mask_3D(lon_u, lat_u, unstructured=True, drop=False, as_numpy=True))
+    np.testing.assert_array_equal(
+        unstr_lazy_2d.compute().values, ar6.mask(lon_u, lat_u, unstructured=True, as_numpy=True)
+    )
+    np.testing.assert_array_equal(
+        unstr_lazy_3d.compute().values,
+        ar6.mask_3D(lon_u, lat_u, unstructured=True, drop=False, as_numpy=True),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -585,8 +619,12 @@ def test_curvilinear_and_unstructured_drop_true_active_parity() -> None:
         keep_c = np.any(full_c, axis=(1, 2))
         np.testing.assert_array_equal(drop_c, full_c[keep_c])
 
-        full_u = prudence.mask_3D(lon2d.ravel(), lat2d.ravel(), unstructured=True, drop=False, overlap=ov, as_numpy=True)
-        drop_u = prudence.mask_3D(lon2d.ravel(), lat2d.ravel(), unstructured=True, drop=True, overlap=ov, as_numpy=True)
+        full_u = prudence.mask_3D(
+            lon2d.ravel(), lat2d.ravel(), unstructured=True, drop=False, overlap=ov, as_numpy=True
+        )
+        drop_u = prudence.mask_3D(
+            lon2d.ravel(), lat2d.ravel(), unstructured=True, drop=True, overlap=ov, as_numpy=True
+        )
         keep_u = np.any(full_u, axis=1)
         np.testing.assert_array_equal(drop_u, full_u[keep_u])
 

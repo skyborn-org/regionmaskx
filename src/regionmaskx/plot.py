@@ -26,16 +26,12 @@ def _validate_label(label: str) -> None:
 
 def _validate_label_multipolygon(label_multipolygon: str) -> None:
     if label_multipolygon not in _VALID_LABEL_MULTIPOLYGON:
-        raise ValueError(
-            f"label_multipolygon must be 'largest' or 'all'; got {label_multipolygon!r}"
-        )
+        raise ValueError(f"label_multipolygon must be 'largest' or 'all'; got {label_multipolygon!r}")
 
 
 def _validate_resolution(resolution: str) -> None:
     if resolution not in _VALID_RESOLUTIONS:
-        raise ValueError(
-            f"resolution must be one of {_VALID_RESOLUTIONS}; got {resolution!r}"
-        )
+        raise ValueError(f"resolution must be one of {_VALID_RESOLUTIONS}; got {resolution!r}")
 
 
 def _resolve_tolerance(
@@ -47,21 +43,15 @@ def _resolve_tolerance(
         return None
     if isinstance(tolerance, str):
         if tolerance != "auto":
-            raise ValueError(
-                f"tolerance must be 'auto', a positive float, or None; got {tolerance!r}"
-            )
+            raise ValueError(f"tolerance must be 'auto', a positive float, or None; got {tolerance!r}")
         if ax_proj is None or ax_proj == data_crs:
             return None
         return 1.0
     if isinstance(tolerance, bool) or not isinstance(tolerance, (int, float)):
-        raise ValueError(
-            f"tolerance must be 'auto', a positive float, or None; got {tolerance!r}"
-        )
+        raise ValueError(f"tolerance must be 'auto', a positive float, or None; got {tolerance!r}")
     tol_f = float(tolerance)
     if not math.isfinite(tol_f) or tol_f <= 0.0:
-        raise ValueError(
-            f"tolerance must be 'auto', a positive float, or None; got {tolerance!r}"
-        )
+        raise ValueError(f"tolerance must be 'auto', a positive float, or None; got {tolerance!r}")
     return tol_f
 
 
@@ -561,9 +551,7 @@ def _build_region_clip_path(region: Any) -> Any:
         indices = list(range(len(region)))
         ring_getter = region._prepared.ring_coords
     else:
-        raise TypeError(
-            f"region must be a Regions or _OneRegion instance; got {type(region).__name__}"
-        )
+        raise TypeError(f"region must be a Regions or _OneRegion instance; got {type(region).__name__}")
 
     verts_list: list[np.ndarray] = []
     codes_list: list[np.ndarray] = []
@@ -628,7 +616,11 @@ def _build_projected_clip_path(region: Any, proj: Any, src_crs: Any) -> Any:
 
         def _to_path(geom: Any) -> Any:
             paths = _geos_to_path(geom)
-            return Path.make_compound_path(*paths) if paths else Path(np.zeros((0, 2)), np.zeros(0, dtype=Path.code_type))
+            return (
+                Path.make_compound_path(*paths)
+                if paths
+                else Path(np.zeros((0, 2)), np.zeros(0, dtype=Path.code_type))
+            )
 
     cache_owner = getattr(region, "_parent", region)
     idx_key: int | None = getattr(region, "_idx", None)
@@ -647,9 +639,7 @@ def _build_projected_clip_path(region: Any, proj: Any, src_crs: Any) -> Any:
     elif hasattr(region, "polygons"):
         geoms = list(region.polygons)
     else:
-        raise TypeError(
-            f"region must be a Regions or _OneRegion instance; got {type(region).__name__}"
-        )
+        raise TypeError(f"region must be a Regions or _OneRegion instance; got {type(region).__name__}")
 
     from shapely.geometry import MultiPolygon
     from shapely.ops import unary_union
@@ -690,9 +680,7 @@ def _invert_clip_path(path: Any, outer_bounds: tuple[float, float, float, float]
     if not (np.isfinite(xmin) and np.isfinite(ymin) and np.isfinite(xmax) and np.isfinite(ymax)):
         raise ValueError(f"outer_bounds must be finite, got {outer_bounds!r}")
     if xmin >= xmax or ymin >= ymax:
-        raise ValueError(
-            f"outer_bounds must satisfy xmin < xmax and ymin < ymax, got {outer_bounds!r}"
-        )
+        raise ValueError(f"outer_bounds must satisfy xmin < xmax and ymin < ymax, got {outer_bounds!r}")
 
     outer_verts = np.array(
         [
@@ -743,9 +731,7 @@ def _invert_clip_path(path: Any, outer_bounds: tuple[float, float, float, float]
                     if len(ring) < 3:
                         continue
                     rev_core = ring[::-1]
-                    rev_verts = np.vstack((rev_core, rev_core[0:1])).astype(
-                        np.float64, copy=False
-                    )
+                    rev_verts = np.vstack((rev_core, rev_core[0:1])).astype(np.float64, copy=False)
                 rev_codes = np.full(len(rev_verts), Path.LINETO, dtype=Path.code_type)
                 rev_codes[0] = Path.MOVETO
                 rev_codes[-1] = Path.CLOSEPOLY
@@ -924,9 +910,7 @@ def _normalize_halo_array(raw: Any) -> tuple[np.ndarray, bool]:
         target_dtype = np.float64
         nan_fill = np.nan
     else:
-        raise TypeError(
-            f"fill_coastal_halo requires a real numeric dtype (float or int), got {dt}"
-        )
+        raise TypeError(f"fill_coastal_halo requires a real numeric dtype (float or int), got {dt}")
 
     if is_masked:
         if np.ma.is_masked(raw) and np.any(np.ma.getmaskarray(raw)):
@@ -989,9 +973,7 @@ def _extract_spatial_dims_from_pair(lon_obj: Any, lat_obj: Any) -> tuple[str, st
             f"{getattr(lat_obj, 'dims', None)!r} and {getattr(lon_obj, 'dims', None)!r}"
         )
     if lat_dim == lon_dim:
-        raise ValueError(
-            f"fill_coastal_halo requires distinct 2D spatial dimensions, got {lat_dim!r}"
-        )
+        raise ValueError(f"fill_coastal_halo requires distinct 2D spatial dimensions, got {lat_dim!r}")
     return (lat_dim, lon_dim)
 
 
@@ -1015,9 +997,7 @@ def _fill_coastal_halo_dataarray(
     if dims is not None:
         lat_dim, lon_dim = dims
         if lat_dim not in da.dims or lon_dim not in da.dims:
-            raise ValueError(
-                f"dims {dims!r} not found in DataArray dims {tuple(da.dims)!r}"
-            )
+            raise ValueError(f"dims {dims!r} not found in DataArray dims {tuple(da.dims)!r}")
         if wrap_lon is None:
             if lon_dim in da.coords and getattr(da.coords[lon_dim], "ndim", 0) == 1:
                 lon_coord_obj = da.coords[lon_dim]
@@ -1139,11 +1119,7 @@ def _fill_coastal_halo_dataset(
                 v_lon, v_lat = detect_coord_pair(da)
                 var_dims = _extract_spatial_dims_from_pair(v_lon, v_lat)
             except (KeyError, ValueError):
-                if (
-                    ds_coord_dims is not None
-                    and ds_coord_dims[0] in da.dims
-                    and ds_coord_dims[1] in da.dims
-                ):
+                if ds_coord_dims is not None and ds_coord_dims[0] in da.dims and ds_coord_dims[1] in da.dims:
                     var_dims = ds_coord_dims
                     explicit_hint = ds_coord_dims
 

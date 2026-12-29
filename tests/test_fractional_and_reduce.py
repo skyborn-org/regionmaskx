@@ -141,9 +141,7 @@ def test_strided_non_contiguous_transposed_and_negative_stride_reduce() -> None:
 
     # 3. SparseMask3D.reduce and unstructured reduce on strided views
     sp = r.mask_3D(lon, lat, sparse=True)
-    np.testing.assert_allclose(
-        sp.reduce(view_f64, kind="sum"), sp.reduce(contig_f64, kind="sum"), atol=1e-12
-    )
+    np.testing.assert_allclose(sp.reduce(view_f64, kind="sum"), sp.reduce(contig_f64, kind="sum"), atol=1e-12)
     lon_u, lat_u = np.meshgrid(lon, lat)
     unstr_view = view_f64.reshape(4, -1)[::-1, ::-1]
     unstr_contig = np.ascontiguousarray(unstr_view)
