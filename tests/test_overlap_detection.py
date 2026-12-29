@@ -316,3 +316,92 @@ def test_prime_meridian_360_crossing_polygon_overlap_and_mask() -> None:
         lat = np.array([0.0], dtype=np.float64)
         m = r_disjoint.mask(lon, lat, as_numpy=True)
         np.testing.assert_array_equal(m[0], [0, 0, 0, 1])
+
+
+def test_polar_and_global_cut_seam_crossing_holes() -> None:
+    # 1. [-180, 180] global ocean with antimeridian-crossing hole and island strictly inside vs crossing hole wall.
+    ocean_180 = {
+        "type": "Polygon",
+        "coordinates": [
+            [[-180.0, -90.0], [180.0, -90.0], [180.0, 90.0], [-180.0, 90.0], [-180.0, -90.0]],
+            [[170.0, -20.0], [-170.0, -20.0], [-170.0, -10.0], [170.0, -10.0], [170.0, -20.0]],
+        ],
+    }
+    fiji_inside = {
+        "type": "Polygon",
+        "coordinates": [[[175.0, -18.0], [-175.0, -18.0], [-175.0, -12.0], [175.0, -12.0], [175.0, -18.0]]],
+    }
+    fiji_hitting_wall = {
+        "type": "Polygon",
+        "coordinates": [[[165.0, -18.0], [-175.0, -18.0], [-175.0, -12.0], [165.0, -12.0], [165.0, -18.0]]],
+    }
+
+    r_180_in = rmx.Regions([ocean_180, fiji_inside], numbers=[0, 1])
+    assert r_180_in.prepared.has_overlap() is False
+    assert r_180_in.overlap is False
+    m_180 = r_180_in.mask(
+        np.array([165.0, 172.0, 178.0, 180.0, -178.0, -172.0, -165.0], dtype=np.float64),
+        np.array([-15.0], dtype=np.float64),
+        as_numpy=True,
+    )
+    np.testing.assert_array_equal(m_180[0], [0, -1, 1, 1, 1, -1, 0])
+
+    r_180_hit = rmx.Regions([ocean_180, fiji_hitting_wall], numbers=[0, 1])
+    assert r_180_hit.prepared.has_overlap() is True
+    assert r_180_hit.overlap is True
+
+    # 2. [0, 360] global ocean with Prime-Meridian-crossing hole and island strictly inside vs crossing hole wall.
+    ocean_360 = {
+        "type": "Polygon",
+        "coordinates": [
+            [[0.0, -90.0], [360.0, -90.0], [360.0, 90.0], [0.0, 90.0], [0.0, -90.0]],
+            [[350.0, -20.0], [10.0, -20.0], [10.0, -10.0], [350.0, -10.0], [350.0, -20.0]],
+        ],
+    }
+    prime_inside = {
+        "type": "Polygon",
+        "coordinates": [[[355.0, -18.0], [5.0, -18.0], [5.0, -12.0], [355.0, -12.0], [355.0, -18.0]]],
+    }
+    prime_hitting_wall = {
+        "type": "Polygon",
+        "coordinates": [[[355.0, -18.0], [15.0, -18.0], [15.0, -12.0], [355.0, -12.0], [355.0, -18.0]]],
+    }
+
+    r_360_in = rmx.Regions([ocean_360, prime_inside], numbers=[0, 1])
+    assert r_360_in.prepared.has_overlap() is False
+    assert r_360_in.overlap is False
+    m_360 = r_360_in.mask(
+        np.array([345.0, 352.0, 358.0, 0.0, 2.0, 8.0, 15.0], dtype=np.float64),
+        np.array([-15.0], dtype=np.float64),
+        as_numpy=True,
+    )
+    np.testing.assert_array_equal(m_360[0], [0, -1, 1, 1, 1, -1, 0])
+
+    r_360_hit = rmx.Regions([ocean_360, prime_hitting_wall], numbers=[0, 1])
+    assert r_360_hit.prepared.has_overlap() is True
+    assert r_360_hit.overlap is True
+
+    # 3. Explicitly closed North Polar cap [-180, 180] x [70, 90] with antimeridian hole.
+    closed_cap = {
+        "type": "Polygon",
+        "coordinates": [
+            [[-180.0, 70.0], [180.0, 70.0], [180.0, 90.0], [-180.0, 90.0], [-180.0, 70.0]],
+            [[170.0, 75.0], [-170.0, 75.0], [-170.0, 85.0], [170.0, 85.0], [170.0, 75.0]],
+        ],
+    }
+    cap_island_inside = {
+        "type": "Polygon",
+        "coordinates": [[[175.0, 78.0], [-175.0, 78.0], [-175.0, 82.0], [175.0, 82.0], [175.0, 78.0]]],
+    }
+    cap_island_hitting_wall = {
+        "type": "Polygon",
+        "coordinates": [[[175.0, 78.0], [-175.0, 78.0], [-175.0, 87.0], [175.0, 87.0], [175.0, 78.0]]],
+    }
+
+    r_cap_in = rmx.Regions([closed_cap, cap_island_inside], numbers=[0, 1])
+    assert r_cap_in.prepared.has_overlap() is False
+    assert r_cap_in.overlap is False
+
+    r_cap_hit = rmx.Regions([closed_cap, cap_island_hitting_wall], numbers=[0, 1])
+    assert r_cap_hit.prepared.has_overlap() is True
+    assert r_cap_hit.overlap is True

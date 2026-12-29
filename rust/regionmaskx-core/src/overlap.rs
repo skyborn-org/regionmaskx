@@ -11,6 +11,10 @@ use crate::{BBox, EdgeRule, MaskOptions, PoleMode};
 
 /// Threshold longitude span above which a polar edge is treated as a full-circle seam jump.
 const FULL_CIRCLE_SEAM_DEG: f64 = 359.999;
+/// Latitude threshold identifying exact `±90°` polar-cap closure edges.
+const POLE_CLOSURE_LAT_DEG: f64 = 89.999;
+/// Longitude tolerance (degrees) for matching paired vertical polar cut-seam edges.
+const SEAM_MERIDIAN_EPS_DEG: f64 = 1e-6;
 /// Parametric margin along an edge `[0, 1]` for isolating interior split vertices.
 const SPLIT_PARAM_EPS: f64 = 1e-9;
 /// Relative coordinate tolerance for point-on-segment and proper-crossing predicates.
@@ -291,10 +295,12 @@ fn part_boundary_enters_geo(
         if (e.x1 - e.x0).abs() >= FULL_CIRCLE_SEAM_DEG && e.y0 != e.y1 {
             continue;
         }
-        if point_strictly_in_part_geo(spatial, dst, e.x0, e.y0) {
+        if !is_artificial_polar_seam_at_y(spatial, src, e, e.y0)
+            && point_strictly_in_part_geo(spatial, dst, e.x0, e.y0)
+        {
             return true;
         }
-        if edge_has_interior_point_in_geo_part(spatial, e, dst, splits) {
+        if edge_has_interior_point_in_geo_part(spatial, src, e, dst, splits) {
             return true;
         }
     }
@@ -308,6 +314,8 @@ fn any_proper_edge_crossing(
     delta: f64,
     ov_bbox: BBox,
 ) -> bool {
+    let check_polar_seams =
+        part_a.pole_mode != PoleMode::None || part_b.pole_mode != PoleMode::None;
     for e_a in spatial.part_edges(part_a) {
         if e_a.x_max < ov_bbox.min_lon
             || e_a.x_min > ov_bbox.max_lon
@@ -324,7 +332,17 @@ fn any_proper_edge_crossing(
             {
                 return false;
             }
-            segments_properly_cross(e_a, e_b.x0 + delta, e_b.y0, e_b.x1 + delta, e_b.y1)
+            let bx0 = e_b.x0 + delta;
+            let bx1 = e_b.x1 + delta;
+            if !segments_properly_cross(e_a, bx0, e_b.y0, bx1, e_b.y1) {
+                return false;
+            }
+            if !check_polar_seams {
+                return true;
+            }
+            let y_int = crossing_y_along_a(e_a, bx0, e_b.y0, bx1, e_b.y1);
+            !is_artificial_polar_seam_at_y(spatial, part_a, e_a, y_int)
+                && !is_artificial_polar_seam_at_y(spatial, part_b, e_b, y_int)
         });
         if crossed {
             return true;
@@ -390,6 +408,7 @@ fn edge_has_interior_point_in_nonpolar_part(
 /// splitting `edge` at any `360°`-wrapped vertex of `target` touching `edge`'s open interior.
 fn edge_has_interior_point_in_geo_part(
     spatial: &RegionSpatialIndex,
+    src: &PreparedPart,
     edge: &Edge2D,
     target: &PreparedPart,
     splits: &mut Vec<f64>,
@@ -401,12 +420,10 @@ fn edge_has_interior_point_in_geo_part(
         return false;
     }
 
-    if point_strictly_in_part_geo(
-        spatial,
-        target,
-        0.5 * (edge.x0 + edge.x1),
-        0.5 * (edge.y0 + edge.y1),
-    ) {
+    let mid_y = 0.5 * (edge.y0 + edge.y1);
+    if !is_artificial_polar_seam_at_y(spatial, src, edge, mid_y)
+        && point_strictly_in_part_geo(spatial, target, 0.5 * (edge.x0 + edge.x1), mid_y)
+    {
         return true;
     }
 
@@ -433,7 +450,9 @@ fn edge_has_interior_point_in_geo_part(
     });
 
     test_split_subsegments(splits, |tm| {
-        point_strictly_in_part_geo(spatial, target, edge.x0 + tm * dx, edge.y0 + tm * dy)
+        let py = edge.y0 + tm * dy;
+        !is_artificial_polar_seam_at_y(spatial, src, edge, py)
+            && point_strictly_in_part_geo(spatial, target, edge.x0 + tm * dx, py)
     })
 }
 
@@ -615,13 +634,17 @@ fn point_strictly_in_part_geo(
         return false;
     }
 
-    // Reject points lying directly on any edge of the polar part (under 360° wrapping).
+    // Reject points lying directly on any physical edge of the polar part (under 360° wrapping),
+    // ignoring paired artificial exterior cut-seam edges that cancel on the periodic meridian.
     let on_edge = spatial.for_each_part_edge_in_y_range(
         part,
         py - GEO_BOUNDARY_LAT_EPS,
         py + GEO_BOUNDARY_LAT_EPS,
         |e| {
             if py < e.y_min - GEO_BOUNDARY_LAT_EPS || py > e.y_max + GEO_BOUNDARY_LAT_EPS {
+                return false;
+            }
+            if is_artificial_polar_seam_at_y(spatial, part, e, py) {
                 return false;
             }
             let shifts = lon_wrap_shift_range(e.x_min, e.x_max, px, px, true);
@@ -644,6 +667,81 @@ fn point_strictly_in_part_geo(
         ..Default::default()
     };
     point_in_part(spatial, part, px, py, opts)
+}
+
+/// Returns `true` if `edge` belongs to a full-`360°` polar exterior ring of `part` and is either
+/// a `±90°` pole closure edge or a vertical cut-seam meridian edge (`min_lon`/`max_lon`) paired
+/// with an opposite-side vertical seam edge covering latitude `y`.
+///
+/// Hole edges always return `false`, and unpaired vertical coastline cliffs return `false`.
+fn is_artificial_polar_seam_at_y(
+    spatial: &RegionSpatialIndex,
+    part: &PreparedPart,
+    edge: &Edge2D,
+    y: f64,
+) -> bool {
+    if part.pole_mode == PoleMode::None {
+        return false;
+    }
+    let is_vertical = (edge.x1 - edge.x0).abs() <= SPLIT_PARAM_EPS;
+    let is_pole_closure = (edge.x1 - edge.x0).abs() >= FULL_CIRCLE_SEAM_DEG
+        && edge.y0.abs() >= POLE_CLOSURE_LAT_DEG
+        && edge.y1.abs() >= POLE_CLOSURE_LAT_DEG;
+    if !is_vertical && !is_pole_closure {
+        return false;
+    }
+
+    let edge_ptr = edge as *const Edge2D;
+    for ring in spatial.part_rings(part) {
+        if ring.is_hole || ring.pole_mode == PoleMode::None {
+            continue;
+        }
+        let ring_edges = spatial.ring_edges(ring);
+        if !ring_edges.as_ptr_range().contains(&edge_ptr) {
+            continue;
+        }
+        if is_pole_closure {
+            return true;
+        }
+        if ring.bbox.max_lon - ring.bbox.min_lon < FULL_CIRCLE_SEAM_DEG {
+            return false;
+        }
+        let on_min = (edge.x0 - ring.bbox.min_lon).abs() <= SEAM_MERIDIAN_EPS_DEG;
+        let on_max = (edge.x0 - ring.bbox.max_lon).abs() <= SEAM_MERIDIAN_EPS_DEG;
+        if !on_min && !on_max {
+            return false;
+        }
+        let opposite_x = if on_min {
+            ring.bbox.max_lon
+        } else {
+            ring.bbox.min_lon
+        };
+        for oe in ring_edges {
+            if (oe.x1 - oe.x0).abs() <= SPLIT_PARAM_EPS
+                && (oe.x0 - opposite_x).abs() <= SEAM_MERIDIAN_EPS_DEG
+                && y >= oe.y_min - GEO_BOUNDARY_LAT_EPS
+                && y <= oe.y_max + GEO_BOUNDARY_LAT_EPS
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    false
+}
+
+/// Computes the exact latitude of the proper intersection between `a` and `(bx0, by0) -> (bx1, by1)`.
+#[inline]
+fn crossing_y_along_a(a: &Edge2D, bx0: f64, by0: f64, bx1: f64, by1: f64) -> f64 {
+    let o1 = orient_2d(bx0, by0, bx1, by1, a.x0, a.y0);
+    let o2 = orient_2d(bx0, by0, bx1, by1, a.x1, a.y1);
+    let denom = o1 - o2;
+    let t = if denom != 0.0 {
+        (o1 / denom).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    a.y0 + t * (a.y1 - a.y0)
 }
 
 #[inline]

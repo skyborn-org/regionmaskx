@@ -4025,6 +4025,240 @@ fn test_has_overlap_notched_polar_caps_vertex_split_and_prime_meridian_360() {
 }
 
 #[test]
+fn test_has_overlap_polar_and_global_cut_seam_crossing_holes() {
+    // 1. [-180, 180] global ocean with antimeridian-crossing hole [170, -170] x [-20, -10].
+    let glob180_x = [-180.0, 180.0, 180.0, -180.0];
+    let glob180_y = [-90.0, -90.0, 90.0, 90.0];
+    let hole180_x = [170.0, -170.0, -170.0, 170.0];
+    let hole180_y = [-20.0, -20.0, -10.0, -10.0];
+
+    // Island strictly inside hole (and exact plug filling hole) -> false.
+    for (isl_x, isl_y) in [
+        ([175.0, -175.0, -175.0, 175.0], [-18.0, -18.0, -12.0, -12.0]),
+        ([170.0, -170.0, -170.0, 170.0], [-20.0, -20.0, -10.0, -10.0]),
+    ] {
+        let mut b = RegionArenaBuilder::new();
+        b.push_region(
+            0,
+            "Ocean180",
+            "O180",
+            None,
+            &[(
+                &glob180_x,
+                &glob180_y,
+                vec![(&hole180_x[..], &hole180_y[..])],
+            )],
+        )
+        .unwrap();
+        b.push_region(1, "Fiji", "FJ", None, &[(&isl_x, &isl_y, vec![])])
+            .unwrap();
+        assert!(!PreparedRegions::new(b.build()).unwrap().has_overlap());
+    }
+
+    // Island extending past hole wall into ocean -> true.
+    let mut b_hit = RegionArenaBuilder::new();
+    b_hit
+        .push_region(
+            0,
+            "Ocean180",
+            "O180",
+            None,
+            &[(
+                &glob180_x,
+                &glob180_y,
+                vec![(&hole180_x[..], &hole180_y[..])],
+            )],
+        )
+        .unwrap();
+    b_hit
+        .push_region(
+            1,
+            "FijiOverlap",
+            "FJO",
+            None,
+            &[(
+                &[165.0, -175.0, -175.0, 165.0],
+                &[-18.0, -18.0, -12.0, -12.0],
+                vec![],
+            )],
+        )
+        .unwrap();
+    assert!(PreparedRegions::new(b_hit.build()).unwrap().has_overlap());
+
+    // 2. [0, 360] global ocean with Prime-Meridian hole [350, 10] x [-20, -10].
+    let glob360_x = [0.0, 360.0, 360.0, 0.0];
+    let glob360_y = [-90.0, -90.0, 90.0, 90.0];
+    let hole360_x = [350.0, 10.0, 10.0, 350.0];
+    let hole360_y = [-20.0, -20.0, -10.0, -10.0];
+
+    let mut b360_in = RegionArenaBuilder::new();
+    b360_in
+        .push_region(
+            0,
+            "Ocean360",
+            "O360",
+            None,
+            &[(
+                &glob360_x,
+                &glob360_y,
+                vec![(&hole360_x[..], &hole360_y[..])],
+            )],
+        )
+        .unwrap();
+    b360_in
+        .push_region(
+            1,
+            "PrimeIsland",
+            "PI",
+            None,
+            &[(
+                &[355.0, 5.0, 5.0, 355.0],
+                &[-18.0, -18.0, -12.0, -12.0],
+                vec![],
+            )],
+        )
+        .unwrap();
+    assert!(!PreparedRegions::new(b360_in.build()).unwrap().has_overlap());
+
+    let mut b360_hit = RegionArenaBuilder::new();
+    b360_hit
+        .push_region(
+            0,
+            "Ocean360",
+            "O360",
+            None,
+            &[(
+                &glob360_x,
+                &glob360_y,
+                vec![(&hole360_x[..], &hole360_y[..])],
+            )],
+        )
+        .unwrap();
+    b360_hit
+        .push_region(
+            1,
+            "PrimeOverlap",
+            "PO",
+            None,
+            &[(
+                &[355.0, 15.0, 15.0, 355.0],
+                &[-18.0, -18.0, -12.0, -12.0],
+                vec![],
+            )],
+        )
+        .unwrap();
+    assert!(PreparedRegions::new(b360_hit.build())
+        .unwrap()
+        .has_overlap());
+
+    // 3. Explicitly closed North Polar cap [-180, 180] x [70, 90] with seam-crossing hole
+    //    [170, -170] x [75, 85] (including island covering the cut seam midpoint at lon=180).
+    let ncap_x = [-180.0, 180.0, 180.0, -180.0];
+    let ncap_y = [70.0, 70.0, 90.0, 90.0];
+    let nhole_x = [170.0, -170.0, -170.0, 170.0];
+    let nhole_y = [75.0, 75.0, 85.0, 85.0];
+
+    let mut bcap_in = RegionArenaBuilder::new();
+    bcap_in
+        .push_region(
+            0,
+            "ClosedNorthCap",
+            "NC",
+            None,
+            &[(&ncap_x, &ncap_y, vec![(&nhole_x[..], &nhole_y[..])])],
+        )
+        .unwrap();
+    bcap_in
+        .push_region(
+            1,
+            "PolarHoleIsland",
+            "PHI",
+            None,
+            &[(
+                &[175.0, -175.0, -175.0, 175.0],
+                &[78.0, 78.0, 82.0, 82.0],
+                vec![],
+            )],
+        )
+        .unwrap();
+    assert!(!PreparedRegions::new(bcap_in.build()).unwrap().has_overlap());
+
+    let mut bcap_hit = RegionArenaBuilder::new();
+    bcap_hit
+        .push_region(
+            0,
+            "ClosedNorthCap",
+            "NC",
+            None,
+            &[(&ncap_x, &ncap_y, vec![(&nhole_x[..], &nhole_y[..])])],
+        )
+        .unwrap();
+    bcap_hit
+        .push_region(
+            1,
+            "PolarHoleWallHit",
+            "PHW",
+            None,
+            &[(
+                &[175.0, -175.0, -175.0, 175.0],
+                &[78.0, 78.0, 87.0, 87.0],
+                vec![],
+            )],
+        )
+        .unwrap();
+    assert!(PreparedRegions::new(bcap_hit.build())
+        .unwrap()
+        .has_overlap());
+
+    // 4. Unpaired vertical coastline cliff at ±180° (step from 70°N on east to 80°N on west):
+    //    box touching the real cliff from outside [175, 180] x [72, 78] -> false;
+    //    box crossing the real cliff [175, -175] x [72, 78] -> true.
+    let cliff_x = [-180.0, 0.0, 0.0, 180.0, 180.0, -180.0];
+    let cliff_y = [70.0, 70.0, 80.0, 80.0, 90.0, 90.0];
+    let mut bcliff_adj = RegionArenaBuilder::new();
+    bcliff_adj
+        .push_region(0, "CliffCap", "CC", None, &[(&cliff_x, &cliff_y, vec![])])
+        .unwrap();
+    bcliff_adj
+        .push_region(
+            1,
+            "OutsideCliff",
+            "OC",
+            None,
+            &[(
+                &[175.0, 180.0, 180.0, 175.0],
+                &[72.0, 72.0, 78.0, 78.0],
+                vec![],
+            )],
+        )
+        .unwrap();
+    assert!(!PreparedRegions::new(bcliff_adj.build())
+        .unwrap()
+        .has_overlap());
+
+    let mut bcliff_cross = RegionArenaBuilder::new();
+    bcliff_cross
+        .push_region(0, "CliffCap", "CC", None, &[(&cliff_x, &cliff_y, vec![])])
+        .unwrap();
+    bcliff_cross
+        .push_region(
+            1,
+            "CrossCliff",
+            "XC",
+            None,
+            &[(
+                &[175.0, -175.0, -175.0, 175.0],
+                &[72.0, 72.0, 78.0, 78.0],
+                vec![],
+            )],
+        )
+        .unwrap();
+    assert!(PreparedRegions::new(bcliff_cross.build())
+        .unwrap()
+        .has_overlap());
+}
+
+#[test]
 fn test_curvilinear_tile_preclip_exact_parity_across_modes_and_edges() {
     let mut b = RegionArenaBuilder::new();
 
