@@ -749,6 +749,7 @@ def dask_mask_rectilinear(
     lon_da: Any,
     lat_da: Any,
     *,
+    lon_values: NDArray[np.float64] | None = None,
     mode: str,
     map_numbers: bool = True,
     fill_value: int = -1,
@@ -778,7 +779,11 @@ def dask_mask_rectilinear(
         lon_c = lon_chunks[0]
 
     lat_vals = np.ascontiguousarray(lat_da.values, dtype=np.float64)
-    lon_vals = np.ascontiguousarray(lon_da.values, dtype=np.float64)
+    lon_vals = (
+        np.ascontiguousarray(lon_da.values, dtype=np.float64)
+        if lon_values is None
+        else np.ascontiguousarray(lon_values, dtype=np.float64)
+    )
 
     lat_dask = da.from_array(lat_vals, chunks=(lat_c,))
     lon_dask = da.from_array(lon_vals, chunks=(lon_c,))

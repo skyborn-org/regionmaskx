@@ -135,6 +135,105 @@ def set_region_indexes(obj: Any) -> Any:
     return out
 
 
+_VALID_MASK_METHODS = ("rasterize", "shapely", "pygeos", "rust")
+
+
+def _validate_mask_method(method: str | None) -> None:
+    if method is None:
+        return
+    if not isinstance(method, str) or method not in _VALID_MASK_METHODS:
+        raise ValueError(
+            f"Unsupported mask method {method!r}; expected None or one of {_VALID_MASK_METHODS}."
+        )
+
+
+def _wrap_lon_domain(wrap_lon: bool | int | None) -> int | None:
+    if isinstance(wrap_lon, (int, np.integer)) and not isinstance(wrap_lon, (bool, np.bool_)):
+        val = int(wrap_lon)
+        if val in (180, 360):
+            return val
+    return None
+
+
+def _wrap_lon_array(lon: NDArray[np.float64], target: int) -> NDArray[np.float64]:
+    with np.errstate(invalid="ignore"):
+        if target == 180:
+            out = ((lon + 180.0) % 360.0) - 180.0
+            out = np.where(out == 180.0, -180.0, out)
+        else:
+            out = np.mod(lon, 360.0)
+            out = np.where(out == 360.0, 0.0, out)
+    return np.ascontiguousarray(out, dtype=np.float64)
+
+
+def _is_strictly_monotonic_1d(arr: NDArray[np.float64]) -> bool:
+    if arr.size < 2:
+        return True
+    diffs = np.diff(arr)
+    return bool(np.all(diffs > 0.0) or np.all(diffs < 0.0))
+
+
+def _apply_wrap_lon_to_grid(
+    grid: GridCoords,
+    wrap_target: int | None,
+    lon_b: NDArray[np.float64] | None,
+    *,
+    infer_bounds_if_nonmonotonic: bool = False,
+) -> tuple[GridCoords, NDArray[np.float64] | None]:
+    if wrap_target is None or grid.lon.size == 0:
+        return grid, lon_b
+    orig_lon = grid.lon
+    wrapped_lon = _wrap_lon_array(orig_lon, wrap_target)
+    if grid.kind == "rectilinear":
+        n = orig_lon.size
+        with np.errstate(invalid="ignore"):
+            delta = wrapped_lon - orig_lon
+        if lon_b is not None:
+            pairs: NDArray[np.float64] | None
+            if lon_b.ndim == 1 and lon_b.size == n + 1:
+                pairs = np.column_stack((lon_b[:-1], lon_b[1:]))
+            elif lon_b.ndim == 1 and lon_b.size == n * 2:
+                pairs = lon_b.reshape(n, 2)
+            elif lon_b.ndim == 2 and lon_b.shape == (n, 2):
+                pairs = lon_b
+            else:
+                pairs = None
+            if pairs is not None:
+                lon_b = np.ascontiguousarray(pairs + delta[:, None], dtype=np.float64)
+        elif (
+            infer_bounds_if_nonmonotonic
+            and n >= 2
+            and bool(np.all(np.isfinite(orig_lon)))
+            and _is_strictly_monotonic_1d(orig_lon)
+            and not _is_strictly_monotonic_1d(wrapped_lon)
+        ):
+            edges = np.empty(n + 1, dtype=np.float64)
+            edges[1:-1] = 0.5 * (orig_lon[:-1] + orig_lon[1:])
+            edges[0] = orig_lon[0] - 0.5 * (orig_lon[1] - orig_lon[0])
+            edges[-1] = orig_lon[-1] + 0.5 * (orig_lon[-1] - orig_lon[-2])
+            inferred_pairs = np.column_stack((edges[:-1], edges[1:]))
+            lon_b = np.ascontiguousarray(inferred_pairs + delta[:, None], dtype=np.float64)
+    elif grid.kind == "curvilinear" and lon_b is not None:
+        lon_b = _wrap_lon_array(lon_b, wrap_target)
+
+    new_grid = GridCoords(
+        kind=grid.kind,
+        lon=wrapped_lon,
+        lat=grid.lat,
+        dims=grid.dims,
+        coords=grid.coords,
+        is_xarray=grid.is_xarray,
+        is_dask=grid.is_dask,
+        lon_source=grid.lon_source,
+        lat_source=grid.lat_source,
+        spatial_shape=grid.spatial_shape,
+        healpix_nside=grid.healpix_nside,
+        healpix_nest=grid.healpix_nest,
+        healpix_cell_ids=grid.healpix_cell_ids,
+    )
+    return new_grid, lon_b
+
+
 def _validate_min_frac(min_frac: float | None) -> float | None:
     if min_frac is None:
         return None
@@ -5035,10 +5134,16 @@ class Regions:
         b = self.bounds_global
         return b[0] < -360.001 or b[2] > 360.001 or b[1] < -90.001 or b[3] > 90.001
 
-    def _resolve_wrap_lon(self, wrap_lon: bool | None) -> bool:
-        if wrap_lon is not None:
+    def _resolve_wrap_lon(self, wrap_lon: bool | int | None) -> bool:
+        if wrap_lon is None:
+            return not self._is_projected_crs()
+        if isinstance(wrap_lon, (bool, np.bool_)):
             return bool(wrap_lon)
-        return not self._is_projected_crs()
+        if isinstance(wrap_lon, (int, np.integer)) and int(wrap_lon) in (180, 360):
+            return True
+        raise ValueError(
+            f"wrap_lon must be one of None, True, False, 180, or 360; got {wrap_lon!r}"
+        )
 
     def to_crs(
         self,
@@ -5134,14 +5239,21 @@ class Regions:
         grid: GridCoords,
         *,
         grid_crs: Any = None,
-        wrap_lon: bool | None = None,
+        wrap_lon: bool | int | None = None,
         lon_b: NDArray[np.float64] | None = None,
         lat_b: NDArray[np.float64] | None = None,
         infer_bounds_if_transformed: bool = False,
     ) -> tuple[GridCoords, bool, NDArray[np.float64] | None, NDArray[np.float64] | None]:
         wrap = self._resolve_wrap_lon(wrap_lon)
+        wrap_target = _wrap_lon_domain(wrap_lon)
         if grid_crs is None:
             validate_bounds_and_crs(grid.lon, grid.lat, self.bounds_global, wrap, self._crs)
+            grid, lon_b = _apply_wrap_lon_to_grid(
+                grid,
+                wrap_target,
+                lon_b,
+                infer_bounds_if_nonmonotonic=infer_bounds_if_transformed,
+            )
             return grid, wrap, lon_b, lat_b
 
         try:
@@ -5240,6 +5352,12 @@ class Regions:
                     lat_b = np.ascontiguousarray(tby, dtype=np.float64)
 
         validate_bounds_and_crs(grid.lon, grid.lat, self.bounds_global, wrap, self._crs)
+        grid, lon_b = _apply_wrap_lon_to_grid(
+            grid,
+            wrap_target,
+            lon_b,
+            infer_bounds_if_nonmonotonic=infer_bounds_if_transformed,
+        )
         return grid, wrap, lon_b, lat_b
 
     @staticmethod
@@ -5272,14 +5390,15 @@ class Regions:
         self,
         lon_or_obj: Any,
         lat: Any = None,
+        method: str | None = None,
+        wrap_lon: bool | int | None = None,
+        flag: str | None = "abbrevs",
+        use_cf: bool | None = None,
         *,
         dtype: Any = None,
         fill_value: int = -1,
-        flag: str | None = "abbrevs",
         name: str | None = None,
-        wrap_lon: bool | None = None,
         edge_rule: str = "regionmask",
-        use_cf: bool | None = None,
         overlap: bool | None = None,
         unstructured: bool = False,
         as_numpy: bool | None = None,
@@ -5288,6 +5407,7 @@ class Regions:
         grid_crs: Any = None,
     ) -> Any:
         """Create a 2D integer (``int16``/``int32``, ``-1`` sentinel), ``float64``, or ``str`` region mask."""
+        _validate_mask_method(method)
         effective_overlap = self._overlap if overlap is None else bool(overlap)
         if effective_overlap:
             raise ValueError(
@@ -5358,6 +5478,7 @@ class Regions:
                     self._prepared,
                     grid.lon_source,
                     grid.lat_source,
+                    lon_values=grid.lon,
                     mode="2d",
                     map_numbers=not is_str_dtype,
                     fill_value=eff_fill,
@@ -5678,7 +5799,7 @@ class Regions:
         max_distance_km: float | None = None,
         return_distance: bool = False,
         overlap: bool | None = None,
-        wrap_lon: bool | None = None,
+        wrap_lon: bool | int | None = None,
         edge_rule: str = "regionmask",
         grid_crs: Any = None,
         dtype: Any = None,
@@ -5707,6 +5828,7 @@ class Regions:
             lon, lat, lon_col=lon_col, lat_col=lat_col
         )
         wrap = self._resolve_wrap_lon(wrap_lon)
+        wrap_target = _wrap_lon_domain(wrap_lon)
 
         if grid_crs is not None:
             try:
@@ -5737,6 +5859,9 @@ class Regions:
                         ty_full[fin] = ty
                     lon_1d = np.ascontiguousarray(tx_full, dtype=np.float64)
                     lat_1d = np.ascontiguousarray(ty_full, dtype=np.float64)
+
+        if wrap_target is not None and lon_1d.size > 0:
+            lon_1d = _wrap_lon_array(lon_1d, wrap_target)
 
         planar_metric = self._is_projected_crs()
         use_ov_res = self._effective_overlap_resolution(overlap)
@@ -5915,11 +6040,12 @@ class Regions:
         self,
         lon_or_obj: Any,
         lat: Any = None,
-        *,
         drop: bool = True,
-        wrap_lon: bool | None = None,
-        edge_rule: str = "regionmask",
+        method: str | None = None,
+        wrap_lon: bool | int | None = None,
         use_cf: bool | None = None,
+        *,
+        edge_rule: str = "regionmask",
         overlap: bool | None = None,
         unstructured: bool = False,
         sparse: bool = False,
@@ -5931,6 +6057,7 @@ class Regions:
         grid_crs: Any = None,
     ) -> Any:
         """Create a 3D ``(region, ...)`` boolean mask (or ``SparseMask3D`` / ``BitpackedMask3D``)."""
+        _validate_mask_method(method)
         if sparse and bitpacked:
             raise ValueError("Cannot specify both sparse=True and bitpacked=True")
         if all_touched and min_frac is not None:
@@ -5975,6 +6102,7 @@ class Regions:
                     self._prepared,
                     grid.lon_source,
                     grid.lat_source,
+                    lon_values=grid.lon,
                     mode="3d_bool",
                     area_mode=area_mode_eff,
                     edge_rule=eff_edge_rule,
@@ -6507,7 +6635,7 @@ class Regions:
         lat_b: Any = None,
         drop: bool = True,
         area_mode: str = "spherical",
-        wrap_lon: bool | None = None,
+        wrap_lon: bool | int | None = None,
         edge_rule: str = "regionmask",
         use_cf: bool | None = None,
         overlap: bool | None = None,
@@ -6610,6 +6738,7 @@ class Regions:
                     self._prepared,
                     grid.lon_source,
                     grid.lat_source,
+                    lon_values=grid.lon,
                     mode="3d_frac",
                     dtype="float64" if is_f64 else "float32",
                     area_mode=area_mode,
@@ -6688,6 +6817,16 @@ class Regions:
             )
             lb_use = lb_arr if all_fin else _filter_1d_bounds(lb_arr, lon_fin)
             pb_use = pb_arr if all_fin else _filter_1d_bounds(pb_arr, lat_fin)
+            lon_order: NDArray[np.intp] | None = None
+            if (
+                _wrap_lon_domain(wrap_lon) is not None
+                and lo_use.size >= 2
+                and not _is_strictly_monotonic_1d(lo_use)
+            ):
+                lon_order = np.argsort(lo_use, kind="mergesort")
+                lo_use = np.ascontiguousarray(lo_use[lon_order], dtype=np.float64)
+                if lb_use is not None and lb_use.ndim == 2 and lb_use.shape == (lon_order.size, 2):
+                    lb_use = np.ascontiguousarray(lb_use[lon_order], dtype=np.float64)
             out_np_dtype: Any = np.float64 if is_f64 else np.float32
             arr: NDArray[Any]
             sub: NDArray[Any]
@@ -6746,6 +6885,10 @@ class Regions:
                             lon_b=lb_use,
                             lat_b=pb_use,
                         )
+                if lon_order is not None:
+                    unsorted = np.empty_like(sub)
+                    unsorted[:, :, lon_order] = sub
+                    sub = unsorted
                 if all_fin:
                     arr = sub
                 else:
@@ -6831,10 +6974,12 @@ class Regions:
         self,
         lon_or_obj: Any,
         lat: Any = None,
-        *,
         drop: bool = True,
-        wrap_lon: bool | None = None,
+        wrap_lon: bool | int | None = None,
         use_cf: bool | None = None,
+        *,
+        overlap: bool | None = None,
+        dtype: Any = "float64",
         as_numpy: bool | None = None,
         index_coords: bool = False,
     ) -> Any:
@@ -6846,6 +6991,8 @@ class Regions:
             area_mode="planar",
             wrap_lon=wrap_lon,
             use_cf=use_cf,
+            overlap=overlap,
+            dtype=dtype,
             as_numpy=as_numpy,
             index_coords=index_coords,
         )
@@ -6864,7 +7011,7 @@ class Regions:
         fractional: bool = False,
         area_mode: str = "spherical",
         edge_rule: str = "regionmask",
-        wrap_lon: bool | None = None,
+        wrap_lon: bool | int | None = None,
         overlap: bool | None = None,
         grid_crs: Any = None,
         pre_validated: bool = False,
@@ -9067,32 +9214,56 @@ def mask_geopandas(
     geodataframe: Any,
     lon_or_obj: Any,
     lat: Any = None,
-    *,
     numbers: str | Sequence[int] | None = None,
     names: str | Sequence[str] | None = None,
     abbrevs: str | Sequence[str] | None = None,
+    *,
+    method: str | None = None,
+    wrap_lon: bool | int | None = None,
+    flag: str | None = "abbrevs",
+    use_cf: bool | None = None,
     **mask_kwargs: Any,
 ) -> Any:
     """Create a 2D region mask directly from a GeoDataFrame."""
     return from_geopandas(
         geodataframe, numbers=numbers, names=names, abbrevs=abbrevs
-    ).mask(lon_or_obj, lat, **mask_kwargs)
+    ).mask(
+        lon_or_obj,
+        lat,
+        method=method,
+        wrap_lon=wrap_lon,
+        flag=flag,
+        use_cf=use_cf,
+        **mask_kwargs,
+    )
 
 
 def mask_3D_geopandas(
     geodataframe: Any,
     lon_or_obj: Any,
     lat: Any = None,
-    *,
     numbers: str | Sequence[int] | None = None,
     names: str | Sequence[str] | None = None,
     abbrevs: str | Sequence[str] | None = None,
+    *,
+    drop: bool = True,
+    method: str | None = None,
+    wrap_lon: bool | int | None = None,
+    use_cf: bool | None = None,
     **mask_kwargs: Any,
 ) -> Any:
     """Create a 3D boolean region mask directly from a GeoDataFrame."""
     return from_geopandas(
         geodataframe, numbers=numbers, names=names, abbrevs=abbrevs
-    ).mask_3D(lon_or_obj, lat, **mask_kwargs)
+    ).mask_3D(
+        lon_or_obj,
+        lat,
+        drop=drop,
+        method=method,
+        wrap_lon=wrap_lon,
+        use_cf=use_cf,
+        **mask_kwargs,
+    )
 
 
 def flatten_3D_mask(
@@ -9146,7 +9317,7 @@ def compare_regions(
     lon_or_obj: Any,
     lat: Any = None,
     *,
-    wrap_lon: bool | None = None,
+    wrap_lon: bool | int | None = None,
     use_cf: bool | None = None,
 ) -> dict[str, Any]:
     """Compare two :class:`Regions` collections on a target grid (upstream ``regionmask#356``)."""
