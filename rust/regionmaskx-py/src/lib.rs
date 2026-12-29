@@ -1,7 +1,6 @@
 //! PyO3 extension module (`regionmaskx._regionmaskx_rs`) exposing the
 //! `regionmaskx-core` rasterization engine and `regionmaskx-registry` built-in datasets.
 
-mod geo;
 mod geoarrow;
 mod ingest;
 mod reduce;
@@ -25,23 +24,23 @@ use regionmaskx_core::{
     bitpacked_any, bitpacked_count, bitpacked_to_2d_i32, bitpacked_to_u64,
     curvilinear_quad_areas_km2 as core_curvilinear_quad_areas_km2,
     fill_coastal_halo_f32 as core_fill_coastal_halo_f32,
-    fill_coastal_halo_f64 as core_fill_coastal_halo_f64,
+    fill_coastal_halo_f64 as core_fill_coastal_halo_f64, gcj02_to_wgs84 as core_gcj02_to_wgs84,
     geometry::{infer_cell_edges, infer_curvilinear_bounds, infer_lat_edges},
     healpix::{healpix_centers as core_healpix_centers, npix as core_healpix_npix},
     healpix_cell_area_km2 as core_healpix_cell_area_km2, pack_bool_3d,
     polygonize::polygonize_2d_mask_to_arena,
     read_fgb_file, rectilinear_cell_areas_km2 as core_rectilinear_cell_areas_km2,
     unpack_bitpacked_3d, unpack_bitpacked_region, validate_explicit_1d_bounds,
-    validate_min_valid_frac, write_fgb_polygons as core_write_fgb_polygons, AreaMode, CoreError,
-    EdgeRule, FgbCrs, FgbPropValue, MaskOptions, PreparedRegions, ReductionKind, ReductionPlan,
-    RegionArena, SparseMask3D,
+    validate_min_valid_frac, wgs84_to_gcj02 as core_wgs84_to_gcj02,
+    write_fgb_polygons as core_write_fgb_polygons, AreaMode, CoreError, EdgeRule, FgbCrs,
+    FgbPropValue, MaskOptions, PreparedRegions, ReductionKind, ReductionPlan, RegionArena,
+    SparseMask3D,
 };
 use regionmaskx_defc::{
     compile_dataset, EncodedDataset, EncodedRegistryBundle, DEFAULT_QUANT_SCALE,
 };
 use regionmaskx_registry::RegionRegistry;
 
-use crate::geo::{gcj02_to_wgs84_point, wgs84_to_gcj02_point};
 use crate::ingest::{
     arena_from_encoded_dataset, arena_from_geojson, arena_from_py_geometries, arena_from_shapefile,
     arena_from_wkb_list, arena_subset, arena_to_raw_regions, arena_union, disambiguate_arena_keys,
@@ -5790,7 +5789,7 @@ fn gcj02_to_wgs84<'py>(
     lon: &Bound<'py, PyAny>,
     lat: &Bound<'py, PyAny>,
 ) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
-    transform_coords_py(py, lon, lat, gcj02_to_wgs84_point)
+    transform_coords_py(py, lon, lat, core_gcj02_to_wgs84)
 }
 
 #[pyfunction]
@@ -5799,7 +5798,7 @@ fn wgs84_to_gcj02<'py>(
     lon: &Bound<'py, PyAny>,
     lat: &Bound<'py, PyAny>,
 ) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
-    transform_coords_py(py, lon, lat, wgs84_to_gcj02_point)
+    transform_coords_py(py, lon, lat, core_wgs84_to_gcj02)
 }
 
 #[pyfunction]
