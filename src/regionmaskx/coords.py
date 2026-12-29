@@ -754,6 +754,39 @@ def _finite_1d_scatter_3d(
     return out
 
 
+def _infer_global_1d_bounds_pairs(
+    vals: NDArray[np.float64], *, is_lat: bool
+) -> NDArray[np.float64] | None:
+    """Infer global ``(n, 2)`` cell bounds over finite monotonic 1D centers matching Rust edge inference."""
+    fin = np.isfinite(vals)
+    coords = vals[fin]
+    n = int(coords.size)
+    if n == 0:
+        return None
+    if n >= 2:
+        diffs = np.diff(coords)
+        if not (bool(np.all(diffs > 0.0)) or bool(np.all(diffs < 0.0))):
+            return None
+        b0 = np.empty(n, dtype=np.float64)
+        b1 = np.empty(n, dtype=np.float64)
+        b0[0] = coords[0] - 0.5 * (coords[1] - coords[0])
+        b0[1:] = 0.5 * (coords[:-1] + coords[1:])
+        b1[:-1] = b0[1:]
+        b1[-1] = coords[-1] + 0.5 * (coords[-1] - coords[-2])
+        lo = np.minimum(b0, b1)
+        hi = np.maximum(b0, b1)
+    else:
+        lo = np.array([coords[0] - 0.5], dtype=np.float64)
+        hi = np.array([coords[0] + 0.5], dtype=np.float64)
+    if is_lat and bool(np.all((coords >= -90.0) & (coords <= 90.0))):
+        lo = np.clip(lo, -90.0, 90.0)
+        hi = np.clip(hi, -90.0, 90.0)
+    pairs = np.full((vals.size, 2), np.nan, dtype=np.float64)
+    pairs[fin, 0] = lo
+    pairs[fin, 1] = hi
+    return pairs
+
+
 def dask_mask_rectilinear(
     prepared: Any,
     lon_da: Any,
@@ -905,31 +938,75 @@ def dask_mask_rectilinear(
 
     if n_reg == 0:
         out_da = da.zeros((0, lat_vals.size, lon_vals.size), chunks=((0,), lat_c, lon_c), dtype=out_dtype)
+    elif mode == "3d_frac":
+        lat_b_global = _infer_global_1d_bounds_pairs(lat_vals, is_lat=True)
+        lon_b_global = _infer_global_1d_bounds_pairs(lon_vals, is_lat=False)
+        idx_lat = da.from_array(np.arange(lat_vals.size, dtype=np.intp), chunks=(lat_c,))
+        idx_lon = da.from_array(np.arange(lon_vals.size, dtype=np.intp), chunks=(lon_c,))
+
+        def _chunk_3d_frac(r_idx: np.ndarray, c_idx: np.ndarray) -> np.ndarray:
+            lat_blk = lat_vals[r_idx]
+            lon_blk = lon_vals[c_idx]
+            lat_fin = np.isfinite(lat_blk)
+            lon_fin = np.isfinite(lon_blk)
+            all_fin = bool(np.all(lat_fin)) and bool(np.all(lon_fin))
+            if not all_fin and (not bool(np.any(lat_fin)) or not bool(np.any(lon_fin))):
+                return np.zeros((n_reg, lat_blk.size, lon_blk.size), dtype=out_dtype)
+            lo = np.ascontiguousarray(lon_blk if all_fin else lon_blk[lon_fin], dtype=np.float64)
+            la = np.ascontiguousarray(lat_blk if all_fin else lat_blk[lat_fin], dtype=np.float64)
+            lb = (
+                None
+                if lon_b_global is None
+                else np.ascontiguousarray(
+                    lon_b_global[c_idx if all_fin else c_idx[lon_fin]], dtype=np.float64
+                )
+            )
+            pb = (
+                None
+                if lat_b_global is None
+                else np.ascontiguousarray(
+                    lat_b_global[r_idx if all_fin else r_idx[lat_fin]], dtype=np.float64
+                )
+            )
+            fn = (
+                prepared.mask_rectilinear_3d_frac_f64
+                if out_dtype is np.float64
+                else prepared.mask_rectilinear_3d_frac
+            )
+            sub = fn(
+                lo,
+                la,
+                area_mode=area_mode,
+                edge_rule=edge_rule,
+                wrap_lon=wrap_lon,
+                use_overlap_resolution=use_overlap_resolution,
+                parallel=parallel,
+                lon_b=lb,
+                lat_b=pb,
+            )
+            if all_fin:
+                return sub
+            out = np.zeros((n_reg, lat_blk.size, lon_blk.size), dtype=out_dtype)
+            ri = np.flatnonzero(lat_fin)
+            ci = np.flatnonzero(lon_fin)
+            out[:, ri[:, None], ci[None, :]] = sub
+            return out
+
+        out_da = da.blockwise(
+            _chunk_3d_frac,
+            "kij",
+            idx_lat,
+            "i",
+            idx_lon,
+            "j",
+            new_axes={"k": n_reg},
+            dtype=out_dtype,
+            meta=np.empty((0, 0, 0), dtype=out_dtype),
+        )
     else:
         def _chunk_3d(lat_blk: np.ndarray, lon_blk: np.ndarray) -> np.ndarray:
             def _run(lo: np.ndarray, la: np.ndarray) -> np.ndarray:
-                if mode == "3d_bool":
-                    return prepared.mask_rectilinear_3d_bool(
-                        lo,
-                        la,
-                        area_mode=area_mode,
-                        edge_rule=edge_rule,
-                        wrap_lon=wrap_lon,
-                        use_overlap_resolution=use_overlap_resolution,
-                        parallel=parallel,
-                        min_frac=min_frac,
-                    )
-                if out_dtype is np.float64:
-                    return prepared.mask_rectilinear_3d_frac_f64(
-                        lo,
-                        la,
-                        area_mode=area_mode,
-                        edge_rule=edge_rule,
-                        wrap_lon=wrap_lon,
-                        use_overlap_resolution=use_overlap_resolution,
-                        parallel=parallel,
-                    )
-                return prepared.mask_rectilinear_3d_frac(
+                return prepared.mask_rectilinear_3d_bool(
                     lo,
                     la,
                     area_mode=area_mode,
@@ -937,6 +1014,7 @@ def dask_mask_rectilinear(
                     wrap_lon=wrap_lon,
                     use_overlap_resolution=use_overlap_resolution,
                     parallel=parallel,
+                    min_frac=min_frac,
                 )
 
             return _finite_1d_scatter_3d(lat_blk, lon_blk, n_reg, _run, out_dtype=out_dtype)
