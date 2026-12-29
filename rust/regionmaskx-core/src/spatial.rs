@@ -1028,7 +1028,7 @@ impl RegionSpatialIndex {
         if let Some(y_scan) = self.pick_scanline_y(part_a, ov_min_y, ov_max_y) {
             if part_a.pole_mode == PoleMode::None {
                 self.collect_nonpolar_scanline_crossings(part_a, 0.0, y_scan, crossings);
-                for pair in crossings.chunks_exact(2) {
+                for pair in crossings.as_chunks::<2>().0 {
                     if pair[1] > pair[0] {
                         let wx = 0.5 * (pair[0] + pair[1]);
                         if self.point_strictly_in_part_geo(part_b, wx, y_scan) {
@@ -1039,7 +1039,7 @@ impl RegionSpatialIndex {
             } else if part_b.pole_mode == PoleMode::None {
                 if let Some(y_scan_b) = self.pick_scanline_y(part_b, ov_min_y, ov_max_y) {
                     self.collect_nonpolar_scanline_crossings(part_b, 0.0, y_scan_b, crossings);
-                    for pair in crossings.chunks_exact(2) {
+                    for pair in crossings.as_chunks::<2>().0 {
                         if pair[1] > pair[0] {
                             let wx = 0.5 * (pair[0] + pair[1]);
                             if self.point_strictly_in_part_geo(part_a, wx, y_scan_b) {
@@ -1233,7 +1233,7 @@ impl RegionSpatialIndex {
             return false;
         };
         self.collect_nonpolar_scanline_crossings(src, src_shift, y_scan, crossings);
-        for pair in crossings.chunks_exact(2) {
+        for pair in crossings.as_chunks::<2>().0 {
             let lo = pair[0].max(ov_bbox.min_lon);
             let hi = pair[1].min(ov_bbox.max_lon);
             if hi > lo {
@@ -1249,7 +1249,7 @@ impl RegionSpatialIndex {
     /// Selects a latitude strictly inside `(min_y, max_y)` that does not coincide with any vertex
     /// latitude of `part`, ensuring clean even-odd scanline crossings.
     fn pick_scanline_y(&self, part: &PreparedPart, min_y: f64, max_y: f64) -> Option<f64> {
-        if !(min_y < max_y) {
+        if !min_y.is_finite() || !max_y.is_finite() || min_y >= max_y {
             return None;
         }
         let mut y_lo = min_y;
