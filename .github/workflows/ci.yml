@@ -39,6 +39,7 @@ jobs:
       rust_test_args: ${{ steps.filter.outputs.rust_test_args }}
       type_check: ${{ steps.filter.outputs.type_check }}
       python_test: ${{ steps.filter.outputs.python_test }}
+      docs_build: ${{ steps.filter.outputs.docs_build }}
       full_ci: ${{ steps.filter.outputs.full_ci }}
       rust_os_matrix: ${{ steps.filter.outputs.rust_os_matrix }}
       python_matrix: ${{ steps.filter.outputs.python_matrix }}
@@ -367,6 +368,38 @@ jobs:
           fi
           python -B tools/fast_verify.py "${ARGS[@]}"
 
+  docs-build:
+    needs: changes
+    if: needs.changes.outputs.docs_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: docs/requirements.txt
+
+      - name: Build strict MkDocs site and verify outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B -m pip install -r docs/requirements.txt
+          PYTHONDONTWRITEBYTECODE=1 python3 -B tools/build_docs.py --output "$RUNNER_TEMP/docs-html"
+          test -f "$RUNNER_TEMP/docs-html/index.html"
+          test -f "$RUNNER_TEMP/docs-html/atlas.html"
+          test -f "$RUNNER_TEMP/docs-html/assets/regionmaskx-logo.svg"
+          test -f "$RUNNER_TEMP/docs-html/assets/regionmaskx-promo.mp4"
+          test -f "$RUNNER_TEMP/docs-html/assets/regionmaskx-promo-poster.jpg"
+          test -f "$RUNNER_TEMP/docs-html/reference/index.html"
+          test -f "$RUNNER_TEMP/docs-html/reference/search/search_index.json"
+          test -f "$RUNNER_TEMP/docs-html/reference/api/index.html"
+          test -f "$RUNNER_TEMP/docs-html/reference/guides/migration/index.html"
+
   ci-gate:
     name: CI Gate
     needs:
@@ -376,6 +409,7 @@ jobs:
       - rust-test
       - python-test
       - hygiene-check
+      - docs-build
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -391,6 +425,7 @@ jobs:
           RESULT_RUST_TEST: ${{ needs.rust-test.result }}
           RESULT_PYTHON_TEST: ${{ needs.python-test.result }}
           RESULT_HYGIENE_CHECK: ${{ needs.hygiene-check.result }}
+          RESULT_DOCS_BUILD: ${{ needs.docs-build.result }}
         run: |
           set -euo pipefail
 
@@ -431,6 +466,7 @@ jobs:
           check_job "rust-clippy-cross-os" "conditional" "$RESULT_RUST_CLIPPY_CROSS_OS"
           check_job "rust-test" "conditional" "$RESULT_RUST_TEST"
           check_job "python-test" "conditional" "$RESULT_PYTHON_TEST"
+          check_job "docs-build" "conditional" "$RESULT_DOCS_BUILD"
 
           if [ "$failed" -ne 0 ]; then
             echo "CI Gate failed: one or more upstream jobs did not meet policy." >&2
