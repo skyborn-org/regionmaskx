@@ -3335,9 +3335,31 @@ class _OneRegion:
             proj=proj,
         )
 
-    def plot_regions(self, **kwargs: Any) -> Any:
-        """Plot this single region on a standard Matplotlib Axes."""
-        return self.to_regions().plot_regions(**kwargs)
+    def plot_regions(
+        self,
+        ax: Any = None,
+        *,
+        add_label: bool = True,
+        label: str = "number",
+        line_kws: dict[str, Any] | None = None,
+        text_kws: dict[str, Any] | None = None,
+        label_multipolygon: str = "largest",
+        tolerance: str | float | None = "auto",
+        transform: Any = None,
+        label_offset: tuple[float, float] | Sequence[float] | dict[Any, tuple[float, float]] | None = None,
+    ) -> Any:
+        """Plot this single region on a Matplotlib Axes or Cartopy GeoAxes."""
+        return self.to_regions().plot_regions(
+            ax=ax,
+            add_label=add_label,
+            label=label,
+            line_kws=line_kws,
+            text_kws=text_kws,
+            label_multipolygon=label_multipolygon,
+            tolerance=tolerance,
+            transform=transform,
+            label_offset=label_offset,
+        )
 
     def __add__(self, other: Regions | _OneRegion) -> Regions:
         rhs = other.to_regions() if isinstance(other, _OneRegion) else other
@@ -9300,11 +9322,34 @@ class Regions:
             proj=proj,
         )
 
-    def plot_regions(self, **kwargs: Any) -> Any:
-        """Plot regions on a plain Matplotlib Axes (lazy matplotlib import)."""
+    def plot_regions(
+        self,
+        ax: Any = None,
+        *,
+        add_label: bool = True,
+        label: str = "number",
+        line_kws: dict[str, Any] | None = None,
+        text_kws: dict[str, Any] | None = None,
+        label_multipolygon: str = "largest",
+        tolerance: str | float | None = "auto",
+        transform: Any = None,
+        label_offset: tuple[float, float] | Sequence[float] | dict[Any, tuple[float, float]] | None = None,
+    ) -> Any:
+        """Plot regions on a Matplotlib Axes or Cartopy GeoAxes (lazy matplotlib/cartopy import)."""
         from ..plot import plot_regions_axes
 
-        return plot_regions_axes(self, **kwargs)
+        return plot_regions_axes(
+            self,
+            ax=ax,
+            add_label=add_label,
+            label=label,
+            line_kws=line_kws,
+            text_kws=text_kws,
+            label_multipolygon=label_multipolygon,
+            tolerance=tolerance,
+            transform=transform,
+            label_offset=label_offset,
+        )
 
     def __repr__(self) -> str:
         max_rows = get_options()["display_max_rows"]
