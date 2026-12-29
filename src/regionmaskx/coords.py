@@ -82,6 +82,7 @@ class GridCoords:
     healpix_nside: int | None = None
     healpix_nest: bool = True
     healpix_cell_ids: NDArray[np.uint64] | None = None
+    lon_eval: NDArray[np.float64] | None = None
 
 
 def _as_f64_contiguous(
@@ -1635,6 +1636,8 @@ def dask_reduce(
             parallel=parallel,
         )
 
+    rect_lon = grid.lon_eval if (grid.kind == "rectilinear" and grid.lon_eval is not None) else grid.lon
+
     if single_spatial_chunk:
         w_raw = _unwrap_array_data(weights) if weights is not None else None
         w_is_dask = rs_plan is None and w_raw is not None and is_dask_collection(w_raw)
@@ -1645,7 +1648,7 @@ def dask_reduce(
                     w_np = _coerce_weights_np(w_raw)
                     if grid.kind == "nd" and w_np.ndim > 1:
                         w_np = np.ascontiguousarray(w_np.ravel())
-                rs_plan = _compile_plan(grid.lon, grid.lat, w_np, grid.healpix_cell_ids)
+                rs_plan = _compile_plan(rect_lon, grid.lat, w_np, grid.healpix_cell_ids)
 
             reg_ax = n_lead
 
@@ -1684,7 +1687,7 @@ def dask_reduce(
                     w_arr = np.asarray(w_blk)
                     if grid.kind == "nd" and w_arr.ndim > 1:
                         w_arr = np.ascontiguousarray(w_arr.ravel())
-                    compiled = _compile_plan(grid.lon, grid.lat, w_arr, grid.healpix_cell_ids)
+                    compiled = _compile_plan(rect_lon, grid.lat, w_arr, grid.healpix_cell_ids)
                     with plan_lock:
                         if plan_holder[0] is None:
                             plan_holder[0] = compiled
@@ -1715,7 +1718,7 @@ def dask_reduce(
             w_np_frac: NDArray[Any] | None = (
                 _coerce_weights_np(w_raw_frac) if w_raw_frac is not None else None
             )
-            rs_plan = _compile_plan(grid.lon, grid.lat, w_np_frac)
+            rs_plan = _compile_plan(rect_lon, grid.lat, w_np_frac)
 
         n_lat_len, n_lon_len = (
             grid.lat.shape if grid.kind == "curvilinear" else (grid.lat.size, grid.lon.size)
@@ -1739,7 +1742,7 @@ def dask_reduce(
             with frac_plan_lock:
                 base_plan = frac_plan_holder[0]
                 if base_plan is None:
-                    base_plan = _compile_plan(grid.lon, grid.lat, w_full)
+                    base_plan = _compile_plan(rect_lon, grid.lat, w_full)
                     frac_plan_holder[0] = base_plan
             plan = base_plan.slice_rectilinear(r0, r1, c0, c1)
             with slice_lock:
@@ -1887,7 +1890,7 @@ def dask_reduce(
 
             if grid.kind == "rectilinear":
                 r0, r1, c0, c1 = key
-                lon_c = np.ascontiguousarray(grid.lon[c0:c1], dtype=np.float64)
+                lon_c = np.ascontiguousarray(rect_lon[c0:c1], dtype=np.float64)
                 lat_c = np.ascontiguousarray(grid.lat[r0:r1], dtype=np.float64)
                 plan = _compile_plan(lon_c, lat_c, w_blk)
             elif grid.kind == "curvilinear":

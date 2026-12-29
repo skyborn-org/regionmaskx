@@ -271,3 +271,136 @@ def test_dask_fast_path_with_wrap_lon_180_and_360() -> None:
             m3d.compute().values,
             r.mask_3D(lon, lat, drop=False, method="shapely", wrap_lon=wrap_val, as_numpy=True),
         )
+
+
+def test_seam_crossing_wrap_lon_rectilinear_all_touched_min_frac_and_sparse() -> None:
+    """Seam-crossing wrap_lon=180/360 preserves rectilinear monotonicity across all_touched, min_frac, and sparse."""
+    r = rmx.Regions([_box(-10.0, 0.0, 10.0, 10.0)], numbers=[1], names=["Prime"], abbrevs=["PM"])
+    lon_360 = np.array([5.0, 175.0, 185.0, 355.0], dtype=np.float64)
+    lon_180 = np.array([-175.0, -5.0, 5.0, 175.0], dtype=np.float64)
+    lat = np.array([5.0], dtype=np.float64)
+
+    for lon_arr, wrap_val in ((lon_360, 180), (lon_180, 360)):
+        np.testing.assert_array_equal(
+            r.mask(lon_arr, lat, all_touched=True, wrap_lon=wrap_val, as_numpy=True),
+            r.mask(lon_arr, lat, all_touched=True, wrap_lon=True, as_numpy=True),
+        )
+        np.testing.assert_array_equal(
+            r.mask(lon_arr, lat, min_frac=0.25, wrap_lon=wrap_val, as_numpy=True),
+            r.mask(lon_arr, lat, min_frac=0.25, wrap_lon=True, as_numpy=True),
+        )
+        np.testing.assert_array_equal(
+            r.mask(lon_arr, lat, edge_rule="all_touched", wrap_lon=wrap_val, as_numpy=True),
+            r.mask(lon_arr, lat, edge_rule="all_touched", wrap_lon=True, as_numpy=True),
+        )
+        np.testing.assert_array_equal(
+            r.mask_3D(lon_arr, lat, drop=False, all_touched=True, wrap_lon=wrap_val, as_numpy=True),
+            r.mask_3D(lon_arr, lat, drop=False, all_touched=True, wrap_lon=True, as_numpy=True),
+        )
+        np.testing.assert_array_equal(
+            r.mask_3D(lon_arr, lat, drop=False, min_frac=0.25, wrap_lon=wrap_val, as_numpy=True),
+            r.mask_3D(lon_arr, lat, drop=False, min_frac=0.25, wrap_lon=True, as_numpy=True),
+        )
+        np.testing.assert_array_equal(
+            r.mask_3D(lon_arr, lat, drop=False, edge_rule="all_touched", wrap_lon=wrap_val, sparse=True).to_dense_bool(),
+            r.mask_3D(lon_arr, lat, drop=False, edge_rule="all_touched", wrap_lon=True, as_numpy=True),
+        )
+        np.testing.assert_array_equal(
+            r.mask_3D(lon_arr, lat, drop=False, min_frac=0.25, wrap_lon=wrap_val, bitpacked=True).unpack(),
+            r.mask_3D(lon_arr, lat, drop=False, min_frac=0.25, wrap_lon=True, as_numpy=True),
+        )
+        sp_frac = r.mask_3D_frac(lon_arr, lat, wrap_lon=wrap_val, sparse=True)
+        np.testing.assert_allclose(
+            sp_frac.to_dense_frac(),
+            r.mask_3D_frac(lon_arr, lat, drop=False, wrap_lon=True, as_numpy=True),
+            atol=1e-6,
+        )
+
+
+def test_seam_crossing_wrap_lon_dask_frac_and_reducers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Seam-crossing wrap_lon=180/360 stays lazy in Dask mask_3D_frac and matches wrap_lon=True in reducers."""
+    xr = pytest.importorskip("xarray")
+    da = pytest.importorskip("dask.array")
+    import regionmaskx.coords as coords_mod
+
+    r = rmx.Regions([_box(-10.0, 0.0, 10.0, 10.0)], numbers=[1], names=["Prime"], abbrevs=["PM"])
+    lon = np.array([5.0, 175.0, 185.0, 355.0], dtype=np.float64)
+    lat = np.array([5.0], dtype=np.float64)
+    data = xr.DataArray(
+        da.from_array(np.array([[10.0, 20.0, 30.0, 40.0]], dtype=np.float64), chunks=(1, 2)),
+        dims=("lat", "lon"),
+        coords={"lat": lat, "lon": lon},
+    )
+
+    dask_calls = 0
+    orig_dask_rect = coords_mod.dask_mask_rectilinear
+
+    def _spy_dask_rect(*args: object, **kwargs: object) -> object:
+        nonlocal dask_calls
+        dask_calls += 1
+        return orig_dask_rect(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr("regionmaskx.core.dask_mask_rectilinear", _spy_dask_rect)
+
+    mfrac = r.mask_3D_frac(data, drop=False, wrap_lon=180)
+    assert dask_calls == 1
+    assert hasattr(mfrac.data, "chunks")
+    assert mfrac.chunksizes == {"region": (1,), "lat": (1,), "lon": (2, 2)}
+    np.testing.assert_array_equal(mfrac.coords["lon"].values, lon)
+    np.testing.assert_allclose(
+        mfrac.compute().values,
+        r.mask_3D_frac(lon, lat, drop=False, wrap_lon=True, as_numpy=True),
+        atol=1e-6,
+    )
+
+    # Fractional/area/all_touched reducers match wrap_lon=True across seam-crossing wrap_lon=180
+    np_data = data.compute().values
+    plan_180 = r.compile_reducer(lon, lat, fractional=True, wrap_lon=180)
+    plan_true = r.compile_reducer(lon, lat, fractional=True, wrap_lon=True)
+    np.testing.assert_allclose(plan_180.mean(np_data), plan_true.mean(np_data), atol=1e-12)
+    np.testing.assert_allclose(plan_180.sum(np_data), plan_true.sum(np_data), atol=1e-12)
+
+    np.testing.assert_allclose(
+        r.regional_mean(np_data, lon, lat, fractional=True, wrap_lon=180),
+        r.regional_mean(np_data, lon, lat, fractional=True, wrap_lon=True),
+        atol=1e-12,
+    )
+    np.testing.assert_allclose(
+        r.regional_sum(np_data, lon, lat, weights="area", wrap_lon=180),
+        r.regional_sum(np_data, lon, lat, weights="area", wrap_lon=True),
+        atol=1e-12,
+    )
+    np.testing.assert_allclose(
+        r.regional_area_km2(lon, lat, fractional=True, wrap_lon=180),
+        r.regional_area_km2(lon, lat, fractional=True, wrap_lon=True),
+        atol=1e-12,
+    )
+    dask_mean = r.regional_mean(data, fractional=True, wrap_lon=180)
+    assert hasattr(dask_mean.data, "chunks")
+    np.testing.assert_allclose(
+        dask_mean.compute().values,
+        r.regional_mean(np_data, lon, lat, fractional=True, wrap_lon=True),
+        atol=1e-12,
+    )
+
+
+def test_oneregion_masking_signature_parity() -> None:
+    """_OneRegion masking methods accept positional regionmask arguments consistently with Regions."""
+    r = _sample_regions()
+    one = r[10]
+    lon = np.array([350.0, 15.0, 50.0], dtype=np.float64)
+    lat = np.array([5.0, 15.0], dtype=np.float64)
+
+    np.testing.assert_array_equal(
+        one.mask(lon, lat, "rasterize", 180, "names", False, as_numpy=True),
+        r[[10]].mask(lon, lat, "rasterize", 180, "names", False, as_numpy=True),
+    )
+    np.testing.assert_array_equal(
+        one.mask_3D(lon, lat, False, "shapely", 360, False, as_numpy=True),
+        r[[10]].mask_3D(lon, lat, False, "shapely", 360, False, as_numpy=True),
+    )
+    np.testing.assert_allclose(
+        one.mask_3D_frac_approx(lon[:2], lat, False, 180, False, as_numpy=True),
+        r[[10]].mask_3D_frac_approx(lon[:2], lat, False, 180, False, as_numpy=True),
+        atol=1e-12,
+    )
