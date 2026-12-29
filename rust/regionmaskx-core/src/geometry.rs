@@ -8,6 +8,121 @@ use crate::{BBox, CoreError, PoleMode, PolygonPart, RegionArena, RegionRecord, R
 const KRASOVSKY_A: f64 = 6_378_245.0;
 const KRASOVSKY_EE: f64 = 0.006_693_421_622_965_943;
 
+/// Degrees-to-radians conversion factor (`pi / 180`).
+pub(crate) const DEG2RAD: f64 = PI / 180.0;
+
+/// Squared cross-product norm threshold below which two unit-sphere endpoints are treated
+/// as degenerate (coincident or antipodal).
+pub(crate) const DEGENERATE_CROSS_NORM2_EPS: f64 = 1e-24;
+
+/// Converts geographic `(lon_deg, lat_deg)` to a 3D unit vector on `S^2`.
+#[inline]
+pub(crate) fn lon_lat_to_unit(lon_deg: f64, lat_deg: f64) -> [f64; 3] {
+    let phi = lat_deg.clamp(-90.0, 90.0) * DEG2RAD;
+    let lam = lon_deg * DEG2RAD;
+    let cphi = phi.cos();
+    [cphi * lam.cos(), cphi * lam.sin(), phi.sin()]
+}
+
+/// 3D Euclidean dot product.
+#[inline]
+pub(crate) fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// 3D Euclidean cross product.
+#[inline]
+pub(crate) fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// Cancellation-resistant 3D cross product `a x b` for unit vectors on `S^2`,
+/// preserving full precision on both micro-segments (`b ~= a`) and near-antipodal arcs (`b ~= -a`).
+#[inline]
+pub(crate) fn unit_arc_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    let d = if dot3(a, b) >= 0.0 {
+        [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+    } else {
+        [b[0] + a[0], b[1] + a[1], b[2] + a[2]]
+    };
+    cross3(a, d)
+}
+
+/// Squared 3D chord distance between two points on `S^2`.
+#[inline]
+pub(crate) fn chord_dist2(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    dx * dx + dy * dy + dz * dz
+}
+
+/// Exact great-circle central angle in radians corresponding to a squared 3D chord distance.
+#[inline]
+pub(crate) fn chord_dist2_to_angle_rad(d2: f64) -> f64 {
+    let chord_half = 0.5 * d2.max(0.0).sqrt();
+    2.0 * chord_half.clamp(0.0, 1.0).asin()
+}
+
+/// Exact great-circle central angle in radians between two unit vectors on `S^2`.
+#[inline]
+pub(crate) fn chord_angle_rad(a: [f64; 3], b: [f64; 3]) -> f64 {
+    chord_dist2_to_angle_rad(chord_dist2(a, b))
+}
+
+/// Axis-aligned bounding box in 3D unit-sphere coordinates (`S^2` subset of `[-1, 1]^3`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SphericalAabb3 {
+    pub min: [f64; 3],
+    pub max: [f64; 3],
+}
+
+impl SphericalAabb3 {
+    pub const FULL_SPHERE: Self = Self {
+        min: [-1.0; 3],
+        max: [1.0; 3],
+    };
+
+    pub const EMPTY: Self = Self {
+        min: [f64::INFINITY; 3],
+        max: [f64::NEG_INFINITY; 3],
+    };
+
+    #[inline]
+    pub const fn from_point(p: [f64; 3]) -> Self {
+        Self { min: p, max: p }
+    }
+
+    #[inline]
+    pub fn union(&self, other: &Self) -> Self {
+        Self {
+            min: [
+                self.min[0].min(other.min[0]),
+                self.min[1].min(other.min[1]),
+                self.min[2].min(other.min[2]),
+            ],
+            max: [
+                self.max[0].max(other.max[0]),
+                self.max[1].max(other.max[1]),
+                self.max[2].max(other.max[2]),
+            ],
+        }
+    }
+
+    /// Squared Euclidean (chord) distance from unit vector `p` to this 3D AABB.
+    #[inline]
+    pub fn min_chord_dist2(&self, p: [f64; 3]) -> f64 {
+        let dx = (self.min[0] - p[0]).max(p[0] - self.max[0]).max(0.0);
+        let dy = (self.min[1] - p[1]).max(p[1] - self.max[1]).max(0.0);
+        let dz = (self.min[2] - p[2]).max(p[2] - self.max[2]).max(0.0);
+        dx * dx + dy * dy + dz * dz
+    }
+}
+
 impl BBox {
     /// Returns the union (smallest enclosing bounding box) of `self` and `other`.
     #[inline]
@@ -134,16 +249,15 @@ pub fn ring_spherical_signed_area(lons: &[f64], lats: &[f64]) -> f64 {
     if lons.len() < 3 || lons.len() != lats.len() {
         return 0.0;
     }
-    let deg2rad = PI / 180.0;
     let mut acc = 0.0;
     for i in 0..lons.len() {
         let j = (i + 1) % lons.len();
-        let dlon = (lons[j] - lons[i]) * deg2rad;
+        let dlon = (lons[j] - lons[i]) * DEG2RAD;
         if dlon == 0.0 {
             continue;
         }
-        let phi0 = (lats[i].clamp(-90.0, 90.0)) * deg2rad;
-        let phi1 = (lats[j].clamp(-90.0, 90.0)) * deg2rad;
+        let phi0 = (lats[i].clamp(-90.0, 90.0)) * DEG2RAD;
+        let phi1 = (lats[j].clamp(-90.0, 90.0)) * DEG2RAD;
         let mid_phi = 0.5 * (phi0 + phi1);
         let half_dphi = 0.5 * (phi1 - phi0);
         let sinc = if half_dphi.abs() < 1e-6 {
@@ -452,31 +566,22 @@ pub fn infer_curvilinear_bounds(
     let is_geo_lat = lat
         .iter()
         .all(|&y| !y.is_finite() || (-90.0..=90.0).contains(&y));
-    let deg2rad = PI / 180.0;
 
     #[inline]
-    fn to_unit_vec(lon_deg: f64, lat_deg: f64, deg2rad: f64) -> [f64; 3] {
-        let phi = lat_deg.clamp(-90.0, 90.0) * deg2rad;
-        let lam = lon_deg * deg2rad;
-        let cphi = phi.cos();
-        [cphi * lam.cos(), cphi * lam.sin(), phi.sin()]
-    }
-
-    #[inline]
-    fn from_unit_vec(v: [f64; 3], ref_lon: Option<f64>, deg2rad: f64) -> Option<(f64, f64)> {
-        let norm2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
-        if !norm2.is_finite() || norm2 < 1e-24 {
+    fn from_unit_vec(v: [f64; 3], ref_lon: Option<f64>) -> Option<(f64, f64)> {
+        let norm2 = dot3(v, v);
+        if !norm2.is_finite() || norm2 < DEGENERATE_CROSS_NORM2_EPS {
             return None;
         }
         let inv = 1.0 / norm2.sqrt();
         let vx = v[0] * inv;
         let vy = v[1] * inv;
         let vz = (v[2] * inv).clamp(-1.0, 1.0);
-        let lat_out = vz.asin() / deg2rad;
-        let lon_out = if vx * vx + vy * vy < 1e-24 {
+        let lat_out = vz.asin() / DEG2RAD;
+        let lon_out = if vx * vx + vy * vy < DEGENERATE_CROSS_NORM2_EPS {
             ref_lon.unwrap_or(0.0)
         } else {
-            let raw = vy.atan2(vx) / deg2rad;
+            let raw = vy.atan2(vx) / DEG2RAD;
             match ref_lon {
                 Some(r) => r + wrap_delta_lon_180(raw - r),
                 None => raw,
@@ -515,13 +620,13 @@ pub fn infer_curvilinear_bounds(
             let mut sz = 0.0;
             for &(x, y) in pts {
                 if x.is_finite() && y.is_finite() {
-                    let u = to_unit_vec(x, y, deg2rad);
+                    let u = lon_lat_to_unit(x, y);
                     sx += u[0];
                     sy += u[1];
                     sz += u[2];
                 }
             }
-            if let Some(res) = from_unit_vec([sx, sy, sz], Some(x0), deg2rad) {
+            if let Some(res) = from_unit_vec([sx, sy, sz], Some(x0)) {
                 return res;
             }
         }
@@ -538,14 +643,14 @@ pub fn infer_curvilinear_bounds(
         }
         let dlon = wrap_delta_lon_180(far.0 - near.0);
         if is_geo_lat && (dlon.abs() > 90.0 || near.1.abs() > 80.0 || far.1.abs() > 80.0) {
-            let u_near = to_unit_vec(near.0, near.1, deg2rad);
-            let u_far = to_unit_vec(far.0, far.1, deg2rad);
+            let u_near = lon_lat_to_unit(near.0, near.1);
+            let u_far = lon_lat_to_unit(far.0, far.1);
             let u = [
                 1.5 * u_near[0] - 0.5 * u_far[0],
                 1.5 * u_near[1] - 0.5 * u_far[1],
                 1.5 * u_near[2] - 0.5 * u_far[2],
             ];
-            if let Some(res) = from_unit_vec(u, Some(near.0), deg2rad) {
+            if let Some(res) = from_unit_vec(u, Some(near.0)) {
                 return res;
             }
         }
@@ -680,9 +785,9 @@ pub fn infer_curvilinear_bounds(
                     || p_col.1.abs() > 80.0
                     || p_diag.1.abs() > 80.0)
             {
-                let u_row = to_unit_vec(p_row.0, p_row.1, deg2rad);
-                let u_col = to_unit_vec(p_col.0, p_col.1, deg2rad);
-                let u_diag = to_unit_vec(p_diag.0, p_diag.1, deg2rad);
+                let u_row = lon_lat_to_unit(p_row.0, p_row.1);
+                let u_col = lon_lat_to_unit(p_col.0, p_col.1);
+                let u_diag = lon_lat_to_unit(p_diag.0, p_diag.1);
                 if let Some((cx, cy)) = from_unit_vec(
                     [
                         u_row[0] + u_col[0] - u_diag[0],
@@ -690,7 +795,6 @@ pub fn infer_curvilinear_bounds(
                         u_row[2] + u_col[2] - u_diag[2],
                     ],
                     Some(p_diag.0),
-                    deg2rad,
                 ) {
                     lon_b[dst] = cx;
                     lat_b[dst] = cy;

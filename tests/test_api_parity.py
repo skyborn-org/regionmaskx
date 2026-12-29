@@ -220,6 +220,154 @@ def test_geodataframe_shapefile_and_plotting(tmp_path: Path) -> None:
     plt.close(ax.figure)
 
 
+def test_geoseries_and_all_geopandas_entrypoints() -> None:
+    """Verify GeoSeries support across from_geodataframe, from_geopandas, mask_geopandas, and mask_3D_geopandas."""
+    gpd = pytest.importorskip("geopandas")
+    from shapely.geometry import Polygon
+
+    gs = gpd.GeoSeries(
+        [
+            Polygon([(0, 0), (5, 0), (5, 5), (0, 5)]),
+            Polygon([(10, 0), (15, 0), (15, 5), (10, 5)]),
+        ],
+        index=[10, 20],
+        crs="EPSG:4326",
+    )
+
+    r_cls = rmx.Regions.from_geodataframe(gs)
+    r_fn = rmx.from_geopandas(gs, names=["North Basin", "North Bank"], abbrevs="_from_name")
+
+    assert r_cls.numbers == [10, 20]
+    assert r_cls.names == ["Region10", "Region20"]
+    assert r_cls.abbrevs == ["r10", "r20"]
+    assert r_cls.iso_a3s == [None, None]
+    assert r_cls.metadata == {}
+    assert r_cls.crs == "EPSG:4326"
+
+    assert r_fn.numbers == [10, 20]
+    assert len(set(r_fn.abbrevs)) == 2
+    assert r_fn[r_fn.abbrevs[0]].number == 10
+    assert r_fn[r_fn.abbrevs[1]].number == 20
+
+    lon = np.array([2.5, 7.5, 12.5])
+    lat = np.array([2.5])
+
+    m2d = rmx.mask_geopandas(gs, lon, lat, names=["North Basin", "North Bank"], abbrevs="_from_name")
+    m2d_arr = np.asarray(m2d)
+    assert m2d_arr.shape == (1, 3)
+    assert m2d_arr[0, 0] == 10
+    assert m2d_arr[0, 1] == -1
+    assert m2d_arr[0, 2] == 20
+
+    xr = pytest.importorskip("xarray")
+    grid = xr.Dataset(coords={"lon": lon, "lat": lat})
+    m2d_xr = rmx.mask_geopandas(gs, grid, names=["North Basin", "North Bank"], abbrevs="_from_name")
+    assert m2d_xr.values[0, 0] == 10
+    assert m2d_xr.values[0, 1] == -1
+    assert m2d_xr.values[0, 2] == 20
+
+    m3d = rmx.mask_3D_geopandas(gs, grid, names=["North Basin", "North Bank"], abbrevs="_from_name")
+    assert list(m3d.coords["region"].values) == [10, 20]
+    assert list(m3d.coords["abbrevs"].values) == r_fn.abbrevs
+    assert bool(m3d.sel(region=10).values[0, 0]) is True
+    assert bool(m3d.sel(region=20).values[0, 2]) is True
+
+    # Column-name strings for numbers/names/abbrevs must fail cleanly on GeoSeries
+    with pytest.raises(ValueError, match="has no columns"):
+        rmx.from_geopandas(gs, numbers="num")
+    with pytest.raises(ValueError, match="has no columns"):
+        rmx.from_geopandas(gs, names="name")
+    with pytest.raises(ValueError, match="has no columns"):
+        rmx.from_geopandas(gs, abbrevs="abbr")
+
+
+def test_from_geodataframe_abbrevs_from_name_and_deprecated_alias() -> None:
+    """Verify abbrevs='_from_name' uniqueness/whitespace handling and deprecated 'from_names' alias."""
+    gpd = pytest.importorskip("geopandas")
+    from shapely.geometry import Polygon
+
+    polys = [Polygon([(i * 10, 0), (i * 10 + 5, 0), (i * 10 + 5, 5), (i * 10, 5)]) for i in range(6)]
+    gdf = gpd.GeoDataFrame(
+        {
+            "name": [
+                "  Northland  ",
+                "Northeast",
+                "northland",
+                "  South   Basin ",
+                "South Bank",
+                "   ",
+            ]
+        },
+        geometry=polys,
+        index=[101, 102, 103, 104, 105, 106],
+        crs="EPSG:4326",
+    )
+
+    r = rmx.from_geopandas(gdf, names="name", abbrevs="_from_name")
+    assert r.numbers == [101, 102, 103, 104, 105, 106]
+    assert len(r.abbrevs) == 6
+    assert all(a and a == a.strip() and " " not in a for a in r.abbrevs)
+    assert len({a.lower() for a in r.abbrevs}) == 6
+    # Every generated abbreviation must resolve unambiguously via _build_key_indices
+    for expected_num, abbr in zip(r.numbers, r.abbrevs):
+        assert r[abbr].number == expected_num
+
+    # Deprecated 'from_names' alias warns when no such column exists
+    with pytest.warns(DeprecationWarning, match="_from_name"):
+        r_dep = rmx.Regions.from_geodataframe(gdf, names="name", abbrevs="from_names")
+    assert r_dep.abbrevs == r.abbrevs
+
+    # If a column is literally named 'from_names', read it directly without deprecation warning
+    gdf_with_col = gdf.copy()
+    gdf_with_col["from_names"] = [f"C{i}" for i in range(6)]
+    import warnings as _warnings
+
+    with _warnings.catch_warnings(record=True) as caught:
+        _warnings.simplefilter("always")
+        r_col = rmx.Regions.from_geodataframe(gdf_with_col, names="name", abbrevs="from_names")
+    assert not any(issubclass(w.category, DeprecationWarning) for w in caught)
+    assert r_col.abbrevs == [f"C{i}" for i in range(6)]
+
+
+def test_from_geodataframe_default_numbers_index_validation() -> None:
+    """Verify numbers=None uses integer index and rejects non-integer or duplicate indexes."""
+    gpd = pytest.importorskip("geopandas")
+    import pandas as pd
+    from shapely.geometry import Polygon
+
+    polys = [
+        Polygon([(0, 0), (5, 0), (5, 5), (0, 5)]),
+        Polygon([(10, 0), (15, 0), (15, 5), (10, 5)]),
+    ]
+
+    # Custom integer index (including negative numbers)
+    gdf_int = gpd.GeoDataFrame({"label": ["A", "B"]}, geometry=polys, index=[-5, 42], crs="EPSG:4326")
+    r_int = rmx.from_geopandas(gdf_int, names="label")
+    assert r_int.numbers == [-5, 42]
+    assert r_int.abbrevs == ["r-5", "r42"]
+
+    # Non-integer indexes must fail with ValueError when numbers=None
+    for bad_index in (["a", "b"], [1.0, 2.0], [True, False], pd.MultiIndex.from_tuples([(0, 1), (0, 2)])):
+        gdf_bad = gpd.GeoDataFrame({"label": ["A", "B"]}, geometry=polys, index=bad_index, crs="EPSG:4326")
+        with pytest.raises(ValueError, match="integer index"):
+            rmx.from_geopandas(gdf_bad, names="label")
+
+    # Explicit numbers still succeed even when the GeoDataFrame has a string index
+    gdf_str = gpd.GeoDataFrame(
+        {"num": [7, 8], "label": ["A", "B"]},
+        geometry=polys,
+        index=["first", "second"],
+        crs="EPSG:4326",
+    )
+    r_explicit = rmx.from_geopandas(gdf_str, numbers="num", names="label")
+    assert r_explicit.numbers == [7, 8]
+
+    # Duplicate integer index must fail with ValueError
+    gdf_dup = gpd.GeoDataFrame({"label": ["A", "B"]}, geometry=polys, index=[3, 3], crs="EPSG:4326")
+    with pytest.raises(ValueError, match="unique"):
+        rmx.from_geopandas(gdf_dup, names="label")
+
+
 def test_all_builtin_catalog_namespaces() -> None:
     """Verify all Tier 1 defined_regions namespaces and region counts."""
     assert len(rmx.defined_regions.ar6.land) == 46
