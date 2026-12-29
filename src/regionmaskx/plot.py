@@ -283,19 +283,21 @@ def _draw_labels(
 
 def plot_regions_axes(
     regions: Any,
-    *,
     ax: Any = None,
+    *,
     add_label: bool = True,
     label: str = "number",
     line_kws: dict[str, Any] | None = None,
     text_kws: dict[str, Any] | None = None,
     label_multipolygon: str = "largest",
+    tolerance: str | float | None = "auto",
     transform: Any = None,
     label_offset: tuple[float, float] | Sequence[float] | dict[Any, tuple[float, float]] | None = None,
 ) -> Any:
-    """Plot closed region polygons on a standard Matplotlib Axes."""
+    """Plot closed region polygons on a Matplotlib Axes or Cartopy GeoAxes."""
     _validate_label(label)
     _validate_label_multipolygon(label_multipolygon)
+    _resolve_tolerance(tolerance, None, None)
 
     plt = import_optional_dependency("matplotlib.pyplot", feature="plot_regions_axes()", extra="plot")
     PolyCollection = import_optional_dependency(
@@ -305,17 +307,27 @@ def plot_regions_axes(
     if ax is None:
         _, ax = plt.subplots()
 
-    segments, _ = _build_closed_segments(regions)
+    ax_proj = getattr(ax, "projection", None)
+    data_crs = transform
+    if data_crs is None and ax_proj is not None:
+        ccrs = import_optional_dependency("cartopy.crs", feature="plot_regions_axes()", extra="plot")
+        data_crs = ccrs.PlateCarree()
+
     lk = _normalize_line_kws(
         {"edgecolors": "0.2", "facecolors": "none", "linewidths": 0.9},
         line_kws,
     )
-    if transform is not None:
-        lk.setdefault("transform", transform)
+    if data_crs is not None:
+        lk.setdefault("transform", data_crs)
+
+    line_crs = lk.get("transform", data_crs)
+    max_deg = _resolve_tolerance(tolerance, ax_proj, line_crs)
+    segments, _ = _build_closed_segments(regions, max_deg=max_deg)
 
     pc = PolyCollection(segments, closed=True, **lk)
     ax.add_collection(pc)
-    ax.autoscale_view()
+    if ax_proj is None:
+        ax.autoscale_view()
 
     if add_label:
         _draw_labels(
@@ -323,7 +335,7 @@ def plot_regions_axes(
             regions,
             label=label,
             text_kws=text_kws,
-            transform=transform,
+            transform=data_crs,
             label_offset=label_offset,
             label_multipolygon=label_multipolygon,
         )
