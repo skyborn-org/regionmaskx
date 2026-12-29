@@ -26,28 +26,26 @@ pre-commit run --all-files
 Before opening a pull request, run the canonical verification gates with bytecode disabled and no on-disk caches:
 
 ```bash
-# 1. Diff-aware local verification (auto-selects Python/Rust checks from git diff)
-PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py
+# 1. Diff-aware local static verification (skip local Rust/pytest on macOS SSD)
+PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --skip-rust --no-pytest
 
-# 2. Full CI-parity hygiene gate (Ruff on src tests tools, Mypy 3.10 & 3.12 on
-#    src/regionmaskx tools, actionlint, guardrails & CPD <= 2.0%)
+# 2. Full CI-parity hygiene gate (direct Ruff on src tests tools, Mypy 3.10 & 3.12
+#    with --cache-dir=/dev/null on src/regionmaskx tools, actionlint, guardrails & CPD <= 2.0%)
 PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --hygiene
 
-# 3. Full CI-parity Rust quality gate (cargo fmt --all -- --check,
-#    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude regionmaskx-py --no-deps,
-#    and Clippy Tier 1 & 2 across default, --all-features, and --no-default-features)
-PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --rust-quality
+# 3. Full CI-parity Rust quality gate (pass --ramdisk on macOS to avoid SSD writes)
+PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --rust-quality --ramdisk
 
-# 4. Rust workspace tests & Python pytest suite (zero bytecode, no cacheprovider)
-RUSTFLAGS="-D warnings" cargo test --release --workspace
-PYTHONDONTWRITEBYTECODE=1 python3 -B -m pytest -p no:cacheprovider -v tests/
+# 4. Rust workspace tests & Python pytest suite (offload to Linux/CI or compute node;
+#    on macOS, wrap Rust tests with ./tools/with_ramdisk.sh and avoid local heavy numerical runs)
+./tools/with_ramdisk.sh env RUSTFLAGS="-D warnings" cargo test --release --workspace
+PYTHONDONTWRITEBYTECODE=1 python3 -B -m pytest -p no:cacheprovider -v tests/  # run on Linux/CI/compute node
 
-# 5. Strict lazy-import check & zero-cache verification
-PYTHONDONTWRITEBYTECODE=1 python3 -B -c "import sys, regionmaskx; bad = [m for m in ('xarray','pandas','geopandas','shapely','matplotlib','cartopy','dask') if m in sys.modules]; assert not bad, bad; print('OK')"
+# 5. Strict lazy-import check & zero-cache verification (offload import test if running alongside compiled wheel)
 find src tests tools -name "__pycache__" -o -name "*.pyc" -o -name ".pytest_cache" -o -name ".ruff_cache" -o -name ".mypy_cache"
 ```
 
-On macOS, pass `--ramdisk` to `tools/fast_verify.py` or wrap heavy `cargo`/`maturin` commands with `./tools/with_ramdisk.sh` (see `CONTRIBUTING.md`), then run `./tools/with_ramdisk.sh --clean` / `--eject`.
+On macOS, always pass `--ramdisk` to `tools/fast_verify.py` or wrap `cargo`/`maturin` commands with `./tools/with_ramdisk.sh` (building wheels into `$TMPDIR/wheels`, never `/tmp/wheels`; see `CONTRIBUTING.md`), then run `./tools/with_ramdisk.sh --clean` / `--eject`; offload full `pytest` and numerical workloads to Linux CI or a remote compute node.
 
 ## 3. AI & Coding Agent Policy
 

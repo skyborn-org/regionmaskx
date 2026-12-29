@@ -43,14 +43,15 @@ On Linux and Windows, use standard `cargo` and `maturin` commands with `PYTHONDO
 pre-commit install
 pre-commit run --all-files
 
-# Diff-aware local verification, full hygiene gate, and full Rust quality gate
-PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py
+# Lightweight static hygiene gate (Ruff, Mypy --cache-dir=/dev/null, guardrails & CPD)
 PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --hygiene
-PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --rust-quality
 
-# Full Rust and Python test suites (zero bytecode, no cacheprovider)
-RUSTFLAGS="-D warnings" cargo test --release --workspace
-PYTHONDONTWRITEBYTECODE=1 python3 -B -m pytest -p no:cacheprovider -v tests/
+# Rust quality gate (pass --ramdisk on macOS; use bare --rust-quality on Linux/CI)
+PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --rust-quality --ramdisk
+
+# Full Rust and Python test suites (macOS Rust via RAM disk; offload full pytest to Linux/CI or compute node)
+./tools/with_ramdisk.sh env RUSTFLAGS="-D warnings" cargo test --release --workspace
+PYTHONDONTWRITEBYTECODE=1 python3 -B -m pytest -p no:cacheprovider -v tests/  # run on Linux/CI/compute node
 ```
 
 ## AI & Coding Agent Policy
