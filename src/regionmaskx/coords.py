@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 import warnings
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 from numpy.typing import NDArray
@@ -1482,6 +1482,191 @@ def _validate_min_valid_frac(min_valid_frac: float | None) -> float | None:
     return val
 
 
+class _DaskLayout(NamedTuple):
+    mvf: float | None
+    dask_arr: Any
+    n_reg: int
+    sdim: int
+    n_lead: int
+    lead_dims: tuple[str, ...]
+    lead_axes: tuple[int, ...]
+    spatial_chunks: Any
+    single_spatial_chunk: bool
+
+
+def _prepare_dask_layout(
+    prepared: Any,
+    da_ordered: Any,
+    grid: GridCoords,
+    *,
+    min_valid_frac: float | None,
+    rs_plan: Any | None,
+) -> _DaskLayout:
+    mvf = _validate_min_valid_frac(min_valid_frac)
+    dask_arr = da_ordered.data
+    if prepared is not None:
+        n_reg = len(prepared)
+    elif rs_plan is not None:
+        n_reg = rs_plan.n_regions
+    else:
+        raise ValueError("Either prepared or rs_plan must be provided")
+    if grid.kind in ("unstructured", "healpix"):
+        sdim = 1
+    elif grid.kind == "nd" and grid.spatial_shape is not None:
+        sdim = len(grid.spatial_shape)
+    else:
+        sdim = 2
+    n_lead = da_ordered.ndim - sdim
+    lead_dims = tuple(da_ordered.dims[:n_lead])
+    lead_axes = tuple(range(n_lead))
+    spatial_chunks = dask_arr.chunks[n_lead:]
+    single_spatial_chunk = all(len(c) == 1 for c in spatial_chunks)
+    return _DaskLayout(
+        mvf=mvf,
+        dask_arr=dask_arr,
+        n_reg=n_reg,
+        sdim=sdim,
+        n_lead=n_lead,
+        lead_dims=lead_dims,
+        lead_axes=lead_axes,
+        spatial_chunks=spatial_chunks,
+        single_spatial_chunk=single_spatial_chunk,
+    )
+
+
+def _compile_dask_plan(
+    prepared: Any,
+    grid: GridCoords,
+    lon_blk: NDArray[np.float64] | None,
+    lat_blk: NDArray[np.float64] | None,
+    w_blk: NDArray[Any] | None,
+    hp_ids_blk: NDArray[np.uint64] | None = None,
+    *,
+    cos_lat: bool = False,
+    use_cell_area: bool = False,
+    fractional: bool = False,
+    area_mode: str = "spherical",
+    edge_rule: str = "regionmask",
+    wrap_lon: bool = True,
+    use_overlap_resolution: bool = True,
+    parallel: bool = True,
+    lon_b: NDArray[np.float64] | None = None,
+    lat_b: NDArray[np.float64] | None = None,
+) -> Any:
+    if grid.kind == "healpix":
+        assert grid.healpix_nside is not None
+        return prepared.compile_healpix_plan(
+            grid.healpix_nside,
+            nest=grid.healpix_nest,
+            cell_ids=hp_ids_blk,
+            weights=w_blk,
+            cos_lat=cos_lat,
+            edge_rule=edge_rule,
+            use_overlap_resolution=use_overlap_resolution,
+            parallel=parallel,
+        )
+    assert lon_blk is not None and lat_blk is not None
+    if grid.kind == "rectilinear":
+        return prepared.compile_rectilinear_plan(
+            lon_blk,
+            lat_blk,
+            weights=w_blk,
+            fractional=fractional,
+            cos_lat=cos_lat,
+            area_mode=area_mode,
+            edge_rule=edge_rule,
+            wrap_lon=wrap_lon,
+            use_overlap_resolution=use_overlap_resolution,
+            parallel=parallel,
+            lon_b=lon_b,
+            lat_b=lat_b,
+        )
+    if grid.kind == "curvilinear":
+        if fractional:
+            return prepared.compile_curvilinear_frac_plan(
+                lon_blk,
+                lat_blk,
+                lon_b=lon_b if (lon_b is not None and lon_b.ndim == 2) else None,
+                lat_b=lat_b if (lat_b is not None and lat_b.ndim == 2) else None,
+                weights=w_blk,
+                cos_lat=cos_lat,
+                use_cell_area=use_cell_area,
+                area_mode=area_mode,
+                edge_rule=edge_rule,
+                wrap_lon=wrap_lon,
+                use_overlap_resolution=use_overlap_resolution,
+                parallel=parallel,
+            )
+        return prepared.compile_curvilinear_plan(
+            lon_blk,
+            lat_blk,
+            weights=w_blk,
+            cos_lat=cos_lat,
+            area_mode=area_mode,
+            edge_rule=edge_rule,
+            wrap_lon=wrap_lon,
+            use_overlap_resolution=use_overlap_resolution,
+            parallel=parallel,
+        )
+    return prepared.compile_unstructured_plan(
+        lon_blk,
+        lat_blk,
+        weights=w_blk,
+        cos_lat=cos_lat,
+        area_mode=area_mode,
+        edge_rule=edge_rule,
+        wrap_lon=wrap_lon,
+        use_overlap_resolution=use_overlap_resolution,
+        parallel=parallel,
+    )
+
+
+def _prepare_eager_dask_plan(
+    prepared: Any,
+    grid: GridCoords,
+    weights: Any,
+    rs_plan: Any | None,
+    *,
+    cos_lat: bool = False,
+    use_cell_area: bool = False,
+    fractional: bool = False,
+    area_mode: str = "spherical",
+    edge_rule: str = "regionmask",
+    wrap_lon: bool = True,
+    use_overlap_resolution: bool = True,
+    parallel: bool = True,
+    lon_b: NDArray[np.float64] | None = None,
+    lat_b: NDArray[np.float64] | None = None,
+) -> tuple[Any, bool, Any | None]:
+    w_raw = _unwrap_array_data(weights) if weights is not None else None
+    w_is_dask = rs_plan is None and w_raw is not None and is_dask_collection(w_raw)
+    if rs_plan is None and not w_is_dask:
+        w_np: NDArray[Any] | None = None
+        if w_raw is not None:
+            w_np = _coerce_weights_np(w_raw)
+            if grid.kind == "nd" and w_np.ndim > 1:
+                w_np = np.ascontiguousarray(w_np.ravel())
+        rs_plan = _compile_dask_plan(
+            prepared,
+            grid,
+            grid.lon,
+            grid.lat,
+            w_np,
+            grid.healpix_cell_ids,
+            cos_lat=cos_lat,
+            use_cell_area=use_cell_area,
+            fractional=fractional,
+            area_mode=area_mode,
+            edge_rule=edge_rule,
+            wrap_lon=wrap_lon,
+            use_overlap_resolution=use_overlap_resolution,
+            parallel=parallel,
+            lon_b=lon_b,
+            lat_b=lat_b,
+        )
+    return w_raw, w_is_dask, rs_plan
+
+
 def dask_reduce(
     prepared: Any,
     da_ordered: Any,
@@ -1514,25 +1699,23 @@ def dask_reduce(
     import dask.array as da
     import xarray as xr
 
-    mvf = _validate_min_valid_frac(min_valid_frac)
-    dask_arr = da_ordered.data
-    if prepared is not None:
-        n_reg = len(prepared)
-    elif rs_plan is not None:
-        n_reg = rs_plan.n_regions
-    else:
-        raise ValueError("Either prepared or rs_plan must be provided")
-    if grid.kind in ("unstructured", "healpix"):
-        sdim = 1
-    elif grid.kind == "nd" and grid.spatial_shape is not None:
-        sdim = len(grid.spatial_shape)
-    else:
-        sdim = 2
-    n_lead = da_ordered.ndim - sdim
-    lead_dims = tuple(da_ordered.dims[:n_lead])
-    lead_axes = tuple(range(n_lead))
-    spatial_chunks = dask_arr.chunks[n_lead:]
-    single_spatial_chunk = all(len(c) == 1 for c in spatial_chunks)
+    (
+        mvf,
+        dask_arr,
+        n_reg,
+        sdim,
+        n_lead,
+        lead_dims,
+        lead_axes,
+        spatial_chunks,
+        single_spatial_chunk,
+    ) = _prepare_dask_layout(
+        prepared,
+        da_ordered,
+        grid,
+        min_valid_frac=min_valid_frac,
+        rs_plan=rs_plan,
+    )
 
     # Non-associative global-sample statistics (`var`, `std`, `quantile`) and
     # valid-weight coverage thresholding (`min_valid_frac`) lazily merge spatial
@@ -1543,79 +1726,6 @@ def dask_reduce(
         dask_arr = dask_arr.rechunk({ax: -1 for ax in range(n_lead, da_ordered.ndim)})
         spatial_chunks = dask_arr.chunks[n_lead:]
         single_spatial_chunk = True
-
-    def _compile_plan(
-        lon_blk: NDArray[np.float64] | None,
-        lat_blk: NDArray[np.float64] | None,
-        w_blk: NDArray[Any] | None,
-        hp_ids_blk: NDArray[np.uint64] | None = None,
-    ) -> Any:
-        if grid.kind == "healpix":
-            assert grid.healpix_nside is not None
-            return prepared.compile_healpix_plan(
-                grid.healpix_nside,
-                nest=grid.healpix_nest,
-                cell_ids=hp_ids_blk,
-                weights=w_blk,
-                cos_lat=cos_lat,
-                edge_rule=edge_rule,
-                use_overlap_resolution=use_overlap_resolution,
-                parallel=parallel,
-            )
-        assert lon_blk is not None and lat_blk is not None
-        if grid.kind == "rectilinear":
-            return prepared.compile_rectilinear_plan(
-                lon_blk,
-                lat_blk,
-                weights=w_blk,
-                fractional=fractional,
-                cos_lat=cos_lat,
-                area_mode=area_mode,
-                edge_rule=edge_rule,
-                wrap_lon=wrap_lon,
-                use_overlap_resolution=use_overlap_resolution,
-                parallel=parallel,
-                lon_b=lon_b,
-                lat_b=lat_b,
-            )
-        if grid.kind == "curvilinear":
-            if fractional:
-                return prepared.compile_curvilinear_frac_plan(
-                    lon_blk,
-                    lat_blk,
-                    lon_b=lon_b if (lon_b is not None and lon_b.ndim == 2) else None,
-                    lat_b=lat_b if (lat_b is not None and lat_b.ndim == 2) else None,
-                    weights=w_blk,
-                    cos_lat=cos_lat,
-                    use_cell_area=use_cell_area,
-                    area_mode=area_mode,
-                    edge_rule=edge_rule,
-                    wrap_lon=wrap_lon,
-                    use_overlap_resolution=use_overlap_resolution,
-                    parallel=parallel,
-                )
-            return prepared.compile_curvilinear_plan(
-                lon_blk,
-                lat_blk,
-                weights=w_blk,
-                cos_lat=cos_lat,
-                area_mode=area_mode,
-                edge_rule=edge_rule,
-                wrap_lon=wrap_lon,
-                use_overlap_resolution=use_overlap_resolution,
-                parallel=parallel,
-            )
-        return prepared.compile_unstructured_plan(
-            lon_blk,
-            lat_blk,
-            weights=w_blk,
-            cos_lat=cos_lat,
-            area_mode=area_mode,
-            edge_rule=edge_rule,
-            wrap_lon=wrap_lon,
-            use_overlap_resolution=use_overlap_resolution,
-            parallel=parallel,
-        )
 
     def _run_plan_reduce(plan: Any, arr: np.ndarray) -> np.ndarray:
         if grid.kind == "nd" and grid.spatial_shape is not None and arr.ndim > n_lead + 1:
@@ -1631,16 +1741,23 @@ def dask_reduce(
         )
 
     if single_spatial_chunk:
-        w_raw = _unwrap_array_data(weights) if weights is not None else None
-        w_is_dask = rs_plan is None and w_raw is not None and is_dask_collection(w_raw)
+        w_raw, w_is_dask, rs_plan = _prepare_eager_dask_plan(
+            prepared,
+            grid,
+            weights,
+            rs_plan,
+            cos_lat=cos_lat,
+            use_cell_area=use_cell_area,
+            fractional=fractional,
+            area_mode=area_mode,
+            edge_rule=edge_rule,
+            wrap_lon=wrap_lon,
+            use_overlap_resolution=use_overlap_resolution,
+            parallel=parallel,
+            lon_b=lon_b,
+            lat_b=lat_b,
+        )
         if not w_is_dask:
-            if rs_plan is None:
-                w_np: NDArray[Any] | None = None
-                if w_raw is not None:
-                    w_np = _coerce_weights_np(w_raw)
-                    if grid.kind == "nd" and w_np.ndim > 1:
-                        w_np = np.ascontiguousarray(w_np.ravel())
-                rs_plan = _compile_plan(grid.lon, grid.lat, w_np, grid.healpix_cell_ids)
 
             reg_ax = n_lead
 
@@ -1679,7 +1796,24 @@ def dask_reduce(
                     w_arr = np.asarray(w_blk)
                     if grid.kind == "nd" and w_arr.ndim > 1:
                         w_arr = np.ascontiguousarray(w_arr.ravel())
-                    compiled = _compile_plan(grid.lon, grid.lat, w_arr, grid.healpix_cell_ids)
+                    compiled = _compile_dask_plan(
+                        prepared,
+                        grid,
+                        grid.lon,
+                        grid.lat,
+                        w_arr,
+                        grid.healpix_cell_ids,
+                        cos_lat=cos_lat,
+                        use_cell_area=use_cell_area,
+                        fractional=fractional,
+                        area_mode=area_mode,
+                        edge_rule=edge_rule,
+                        wrap_lon=wrap_lon,
+                        use_overlap_resolution=use_overlap_resolution,
+                        parallel=parallel,
+                        lon_b=lon_b,
+                        lat_b=lat_b,
+                    )
                     with plan_lock:
                         if plan_holder[0] is None:
                             plan_holder[0] = compiled
@@ -1704,13 +1838,22 @@ def dask_reduce(
     ):
         # Exact full-grid cell-edge fractional overlap sliced lazily per (lat, lon) chunk
         # so non-uniform grids and size-1 chunks remain bit-identical to eager reduction.
-        w_raw_frac = _unwrap_array_data(weights) if weights is not None else None
-        w_is_dask_frac = rs_plan is None and w_raw_frac is not None and is_dask_collection(w_raw_frac)
-        if rs_plan is None and not w_is_dask_frac:
-            w_np_frac: NDArray[Any] | None = (
-                _coerce_weights_np(w_raw_frac) if w_raw_frac is not None else None
-            )
-            rs_plan = _compile_plan(grid.lon, grid.lat, w_np_frac)
+        w_raw_frac, w_is_dask_frac, rs_plan = _prepare_eager_dask_plan(
+            prepared,
+            grid,
+            weights,
+            rs_plan,
+            cos_lat=cos_lat,
+            use_cell_area=use_cell_area,
+            fractional=fractional,
+            area_mode=area_mode,
+            edge_rule=edge_rule,
+            wrap_lon=wrap_lon,
+            use_overlap_resolution=use_overlap_resolution,
+            parallel=parallel,
+            lon_b=lon_b,
+            lat_b=lat_b,
+        )
 
         n_lat_len, n_lon_len = (
             grid.lat.shape if grid.kind == "curvilinear" else (grid.lat.size, grid.lon.size)
@@ -1734,7 +1877,23 @@ def dask_reduce(
             with frac_plan_lock:
                 base_plan = frac_plan_holder[0]
                 if base_plan is None:
-                    base_plan = _compile_plan(grid.lon, grid.lat, w_full)
+                    base_plan = _compile_dask_plan(
+                        prepared,
+                        grid,
+                        grid.lon,
+                        grid.lat,
+                        w_full,
+                        cos_lat=cos_lat,
+                        use_cell_area=use_cell_area,
+                        fractional=fractional,
+                        area_mode=area_mode,
+                        edge_rule=edge_rule,
+                        wrap_lon=wrap_lon,
+                        use_overlap_resolution=use_overlap_resolution,
+                        parallel=parallel,
+                        lon_b=lon_b,
+                        lat_b=lat_b,
+                    )
                     frac_plan_holder[0] = base_plan
             plan = base_plan.slice_rectilinear(r0, r1, c0, c1)
             with slice_lock:
@@ -1880,39 +2039,56 @@ def dask_reduce(
             if plan is not None:
                 return plan
 
+            lon_c: NDArray[np.float64] | None = None
+            lat_c: NDArray[np.float64] | None = None
+            w_c: NDArray[Any] | None = w_blk
+            hp_ids: NDArray[np.uint64] | None = None
             if grid.kind == "rectilinear":
                 r0, r1, c0, c1 = key
                 lon_c = np.ascontiguousarray(grid.lon[c0:c1], dtype=np.float64)
                 lat_c = np.ascontiguousarray(grid.lat[r0:r1], dtype=np.float64)
-                plan = _compile_plan(lon_c, lat_c, w_blk)
             elif grid.kind == "curvilinear":
                 r0, r1, c0, c1 = key
                 lon_c = np.ascontiguousarray(grid.lon[r0:r1, c0:c1], dtype=np.float64)
                 lat_c = np.ascontiguousarray(grid.lat[r0:r1, c0:c1], dtype=np.float64)
-                plan = _compile_plan(lon_c, lat_c, w_blk)
             elif grid.kind == "unstructured":
                 i0, i1 = key
                 lon_c = np.ascontiguousarray(grid.lon[i0:i1], dtype=np.float64)
                 lat_c = np.ascontiguousarray(grid.lat[i0:i1], dtype=np.float64)
-                plan = _compile_plan(lon_c, lat_c, w_blk)
             elif grid.kind == "nd":
                 assert lon_nd_view is not None and lat_nd_view is not None
                 sl = tuple(slice(key[2 * d], key[2 * d + 1]) for d in range(sdim))
                 lon_c = np.ascontiguousarray(lon_nd_view[sl].ravel(), dtype=np.float64)
                 lat_c = np.ascontiguousarray(lat_nd_view[sl].ravel(), dtype=np.float64)
-                w_flat = (
+                w_c = (
                     np.ascontiguousarray(w_blk.ravel())
                     if (w_blk is not None and w_blk.ndim > 1)
                     else w_blk
                 )
-                plan = _compile_plan(lon_c, lat_c, w_flat)
             else:  # healpix
                 i0, i1 = key
                 if grid.healpix_cell_ids is None:
                     hp_ids = np.arange(i0, i1, dtype=np.uint64)
                 else:
                     hp_ids = np.ascontiguousarray(grid.healpix_cell_ids[i0:i1], dtype=np.uint64)
-                plan = _compile_plan(None, None, w_blk, hp_ids)
+            plan = _compile_dask_plan(
+                prepared,
+                grid,
+                lon_c,
+                lat_c,
+                w_c,
+                hp_ids,
+                cos_lat=cos_lat,
+                use_cell_area=use_cell_area,
+                fractional=fractional,
+                area_mode=area_mode,
+                edge_rule=edge_rule,
+                wrap_lon=wrap_lon,
+                use_overlap_resolution=use_overlap_resolution,
+                parallel=parallel,
+                lon_b=lon_b,
+                lat_b=lat_b,
+            )
 
             with cache_lock:
                 if len(local_cache) < 256:
@@ -2085,100 +2261,25 @@ def dask_reduce_multi(
     name_list = [str(s) for s in stat_names] if stat_names is not None else list(kind_list)
     if len(name_list) != len(kind_list):
         raise ValueError("stat_names must match length of kinds")
-    mvf = _validate_min_valid_frac(min_valid_frac)
-
-    dask_arr = da_ordered.data
-    if prepared is not None:
-        n_reg = len(prepared)
-    elif rs_plan is not None:
-        n_reg = rs_plan.n_regions
-    else:
-        raise ValueError("Either prepared or rs_plan must be provided")
-    if grid.kind in ("unstructured", "healpix"):
-        sdim = 1
-    elif grid.kind == "nd" and grid.spatial_shape is not None:
-        sdim = len(grid.spatial_shape)
-    else:
-        sdim = 2
-    n_lead = da_ordered.ndim - sdim
-    lead_dims = tuple(da_ordered.dims[:n_lead])
-    lead_axes = tuple(range(n_lead))
-    spatial_chunks = dask_arr.chunks[n_lead:]
-    if not all(len(c) == 1 for c in spatial_chunks):
+    (
+        mvf,
+        dask_arr,
+        n_reg,
+        sdim,
+        n_lead,
+        lead_dims,
+        lead_axes,
+        _spatial_chunks,
+        single_spatial_chunk,
+    ) = _prepare_dask_layout(
+        prepared,
+        da_ordered,
+        grid,
+        min_valid_frac=min_valid_frac,
+        rs_plan=rs_plan,
+    )
+    if not single_spatial_chunk:
         dask_arr = dask_arr.rechunk({ax: -1 for ax in range(n_lead, da_ordered.ndim)})
-
-    def _compile_plan(
-        lon_blk: NDArray[np.float64] | None,
-        lat_blk: NDArray[np.float64] | None,
-        w_blk: NDArray[Any] | None,
-        hp_ids_blk: NDArray[np.uint64] | None = None,
-    ) -> Any:
-        if grid.kind == "healpix":
-            assert grid.healpix_nside is not None
-            return prepared.compile_healpix_plan(
-                grid.healpix_nside,
-                nest=grid.healpix_nest,
-                cell_ids=hp_ids_blk,
-                weights=w_blk,
-                cos_lat=cos_lat,
-                edge_rule=edge_rule,
-                use_overlap_resolution=use_overlap_resolution,
-                parallel=parallel,
-            )
-        assert lon_blk is not None and lat_blk is not None
-        if grid.kind == "rectilinear":
-            return prepared.compile_rectilinear_plan(
-                lon_blk,
-                lat_blk,
-                weights=w_blk,
-                fractional=fractional,
-                cos_lat=cos_lat,
-                area_mode=area_mode,
-                edge_rule=edge_rule,
-                wrap_lon=wrap_lon,
-                use_overlap_resolution=use_overlap_resolution,
-                parallel=parallel,
-                lon_b=lon_b,
-                lat_b=lat_b,
-            )
-        if grid.kind == "curvilinear":
-            if fractional:
-                return prepared.compile_curvilinear_frac_plan(
-                    lon_blk,
-                    lat_blk,
-                    lon_b=lon_b if (lon_b is not None and lon_b.ndim == 2) else None,
-                    lat_b=lat_b if (lat_b is not None and lat_b.ndim == 2) else None,
-                    weights=w_blk,
-                    cos_lat=cos_lat,
-                    use_cell_area=use_cell_area,
-                    area_mode=area_mode,
-                    edge_rule=edge_rule,
-                    wrap_lon=wrap_lon,
-                    use_overlap_resolution=use_overlap_resolution,
-                    parallel=parallel,
-                )
-            return prepared.compile_curvilinear_plan(
-                lon_blk,
-                lat_blk,
-                weights=w_blk,
-                cos_lat=cos_lat,
-                area_mode=area_mode,
-                edge_rule=edge_rule,
-                wrap_lon=wrap_lon,
-                use_overlap_resolution=use_overlap_resolution,
-                parallel=parallel,
-            )
-        return prepared.compile_unstructured_plan(
-            lon_blk,
-            lat_blk,
-            weights=w_blk,
-            cos_lat=cos_lat,
-            area_mode=area_mode,
-            edge_rule=edge_rule,
-            wrap_lon=wrap_lon,
-            use_overlap_resolution=use_overlap_resolution,
-            parallel=parallel,
-        )
 
     def _run_multi(plan: Any, arr: np.ndarray) -> np.ndarray:
         if grid.kind == "nd" and grid.spatial_shape is not None and arr.ndim > n_lead + 1:
@@ -2197,16 +2298,23 @@ def dask_reduce_multi(
     out_ind = (stat_ax, *lead_axes, reg_ax)
     n_stats = len(kind_list)
 
-    w_raw = _unwrap_array_data(weights) if weights is not None else None
-    w_is_dask = rs_plan is None and w_raw is not None and is_dask_collection(w_raw)
+    w_raw, w_is_dask, rs_plan = _prepare_eager_dask_plan(
+        prepared,
+        grid,
+        weights,
+        rs_plan,
+        cos_lat=cos_lat,
+        use_cell_area=use_cell_area,
+        fractional=fractional,
+        area_mode=area_mode,
+        edge_rule=edge_rule,
+        wrap_lon=wrap_lon,
+        use_overlap_resolution=use_overlap_resolution,
+        parallel=parallel,
+        lon_b=lon_b,
+        lat_b=lat_b,
+    )
     if not w_is_dask:
-        if rs_plan is None:
-            w_np: NDArray[Any] | None = None
-            if w_raw is not None:
-                w_np = _coerce_weights_np(w_raw)
-                if grid.kind == "nd" and w_np.ndim > 1:
-                    w_np = np.ascontiguousarray(w_np.ravel())
-            rs_plan = _compile_plan(grid.lon, grid.lat, w_np, grid.healpix_cell_ids)
 
         def _multi_worker(blk: np.ndarray) -> np.ndarray:
             return _run_multi(rs_plan, _coerce_block_float(blk))
@@ -2240,7 +2348,24 @@ def dask_reduce_multi(
                 w_arr = np.asarray(w_blk)
                 if grid.kind == "nd" and w_arr.ndim > 1:
                     w_arr = np.ascontiguousarray(w_arr.ravel())
-                compiled = _compile_plan(grid.lon, grid.lat, w_arr, grid.healpix_cell_ids)
+                compiled = _compile_dask_plan(
+                    prepared,
+                    grid,
+                    grid.lon,
+                    grid.lat,
+                    w_arr,
+                    grid.healpix_cell_ids,
+                    cos_lat=cos_lat,
+                    use_cell_area=use_cell_area,
+                    fractional=fractional,
+                    area_mode=area_mode,
+                    edge_rule=edge_rule,
+                    wrap_lon=wrap_lon,
+                    use_overlap_resolution=use_overlap_resolution,
+                    parallel=parallel,
+                    lon_b=lon_b,
+                    lat_b=lat_b,
+                )
                 with plan_lock:
                     if plan_holder[0] is None:
                         plan_holder[0] = compiled

@@ -75,6 +75,9 @@ APPROVED_INTERNAL_LIB_SHIMS = frozenset(
         "_order_xarray_for_plan",
         "_want_xarray",
         "_try_import_xarray_lazy",
+        "_prepare_dask_layout",
+        "_compile_dask_plan",
+        "_prepare_eager_dask_plan",
     }
 )
 OVERSIZED_FILE_LINE_THRESHOLD = 3000
