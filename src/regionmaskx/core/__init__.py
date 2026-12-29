@@ -9601,7 +9601,7 @@ def flatten_3D_mask(
         fill_val = out_dtype(eff_fill)
 
     if is_lazy:
-        import dask.array as da
+        da = import_optional_dependency("dask.array", feature="lazy Dask flatten_3D_mask")
 
         lazy_arr = raw_data
         if len(lazy_arr.chunks[region_axis]) > 1:
