@@ -204,6 +204,7 @@
 
   var I18N = {
     en: {
+      'skip.main': 'Skip to main content',
       'nav.hero': 'REGIONMASKX',
       'nav.highlights': 'HIGHLIGHTS',
       'nav.arch': 'ARCHITECTURE',
@@ -285,7 +286,10 @@
       'aria.codeTabs': 'Code examples',
       'aria.catalogFilters': 'Dataset category filter',
       'aria.datasetSearch': 'Filter offline datasets',
+      'aria.datasetTable': 'Offline dataset catalog',
       'aria.benchMode': 'Benchmark metric mode',
+      'aria.benchTable': 'Benchmark comparison table',
+      'aria.installExtras': 'Optional installation commands',
       'eye.ref': '06 / API & INSTALL',
       'eye.refMeta': '4-CRATE ARCHITECTURE · PYPI · APACHE-2.0',
       'ref.title': 'API &amp; <span class="accent">installation.</span>',
@@ -303,6 +307,7 @@
       'foot.issues': 'ISSUES'
     },
     zh: {
+      'skip.main': '跳至主要内容',
       'nav.hero': 'REGIONMASKX',
       'nav.highlights': '核心特性',
       'nav.arch': '架构与数据集',
@@ -384,7 +389,10 @@
       'aria.codeTabs': '代码示例',
       'aria.catalogFilters': '数据集分类筛选',
       'aria.datasetSearch': '筛选内置离线数据集',
+      'aria.datasetTable': '内置离线数据集目录',
       'aria.benchMode': '基准指标模式',
+      'aria.benchTable': '性能基准对比表',
+      'aria.installExtras': '可选依赖安装命令',
       'eye.ref': '06 / 接口与安装',
       'eye.refMeta': '4-CRATE 架构 · PYPI · APACHE-2.0',
       'ref.title': 'API 概览与 <span class="accent">安装。</span>',
@@ -1311,7 +1319,7 @@
         }
       });
       document.addEventListener('click', function (e) {
-        if (primaryNav.classList.contains('is-open') && !primaryNav.contains(e.target) && e.target !== mobileNavBtn) {
+        if (primaryNav.classList.contains('is-open') && !primaryNav.contains(e.target) && !mobileNavBtn.contains(e.target)) {
           setMobileNav(false);
         }
       });
@@ -1321,6 +1329,19 @@
           mobileNavBtn.focus();
         }
       });
+      if (window.matchMedia) {
+        var desktopNavMq = window.matchMedia('(min-width: 681px)');
+        var closeOnDesktop = function (e) {
+          if (e.matches && primaryNav.classList.contains('is-open')) {
+            setMobileNav(false);
+          }
+        };
+        if (desktopNavMq.addEventListener) {
+          desktopNavMq.addEventListener('change', closeOnDesktop);
+        } else if (desktopNavMq.addListener) {
+          desktopNavMq.addListener(closeOnDesktop);
+        }
+      }
     }
 
     var enBtn = document.getElementById('lang-en');
