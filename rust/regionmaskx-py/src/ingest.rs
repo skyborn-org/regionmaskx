@@ -9,14 +9,14 @@ use numpy::{PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyAnyMethods, PyByteArray, PyBytes, PyDict, PySequence};
-use regionmaskx_core::geometry::{compute_bbox, repair_polygon_part, ring_signed_area};
+use regionmaskx_core::geometry::{
+    compute_bbox, gcj02_to_wgs84_in_place, repair_polygon_part, ring_signed_area,
+};
 use regionmaskx_core::{BBox, PoleMode, PolygonPart, RegionArena, RegionRecord, RingMeta};
 use regionmaskx_defc::{
     EncodedDataset, FormatError, PART_FLAG_ANTIMERIDIAN, PART_FLAG_POLE_NORTH, PART_FLAG_POLE_SOUTH,
 };
 use shapefile::{PolygonRing, Shape};
-
-use crate::geo::gcj02_to_wgs84_point;
 
 /// Extra stringified metadata columns preserved alongside region geometries.
 pub type MetadataColumns = HashMap<String, Vec<Option<String>>>;
@@ -66,12 +66,8 @@ fn ensure_closed_ring(lons: &mut Vec<f64>, lats: &mut Vec<f64>) {
     }
 }
 
-fn apply_gcj02_transform(lons: &mut [f64], lats: &mut [f64]) {
-    for (x, y) in lons.iter_mut().zip(lats.iter_mut()) {
-        let (wx, wy) = gcj02_to_wgs84_point(*x, *y);
-        *x = wx;
-        *y = wy;
-    }
+fn apply_gcj02_transform(lons: &mut [f64], lats: &mut [f64]) -> Result<(), String> {
+    gcj02_to_wgs84_in_place(lons, lats).map_err(|e| e.to_string())
 }
 
 fn infer_antimeridian(lons: &[f64]) -> bool {
@@ -181,7 +177,7 @@ fn push_region_parts_inner(
                     ));
                 }
                 if convert_gcj02 {
-                    apply_gcj02_transform(lons, lats);
+                    apply_gcj02_transform(lons, lats)?;
                 }
             }
             let valid_rings: Vec<&(Vec<f64>, Vec<f64>, bool)> = part
@@ -302,7 +298,7 @@ fn push_region_parts_inner(
                     continue;
                 }
                 if convert_gcj02 {
-                    apply_gcj02_transform(lons, lats);
+                    apply_gcj02_transform(lons, lats)?;
                 }
                 ensure_closed_ring(lons, lats);
 
@@ -989,7 +985,7 @@ pub fn arena_to_raw_regions(
                 let mut lons = lons_s.to_vec();
                 let mut lats = lats_s.to_vec();
                 if convert_gcj02 {
-                    apply_gcj02_transform(&mut lons, &mut lats);
+                    apply_gcj02_transform(&mut lons, &mut lats)?;
                 }
                 ensure_closed_ring(&mut lons, &mut lats);
                 let ring = RawRing {
