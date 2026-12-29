@@ -10,7 +10,7 @@ use rayon::prelude::*;
 use crate::fractional::{
     curvi_quad_vertices, eval_quad_part_frac, mask_rectilinear_3d_sparse_frac,
     mask_rectilinear_3d_sparse_frac_with_bounds, precompute_curvilinear_bound_tiles, prepare_quad,
-    validate_curvilinear_bounds, PreparedQuad,
+    validate_curvilinear_bounds, CurvilinearTileClipScratch, PreparedQuad,
 };
 use crate::healpix::build_healpix_plan_parts;
 use crate::points::EARTH_RADIUS_KM;
@@ -1515,15 +1515,15 @@ impl ReductionPlan {
         let spatial = regions.spatial_index();
         let parts = spatial.parts();
 
-        let eval_tile_row = |tr: usize| -> Vec<(u32, u32, f64)> {
+        let eval_tile_row = |tr: usize,
+                             candidates: &mut Vec<u32>,
+                             reg_parts: &mut Vec<(u32, u32)>,
+                             clip_scratch: &mut CurvilinearTileClipScratch|
+         -> Vec<(u32, u32, f64)> {
             let r0 = tr * TILE_DIM;
             let r1 = (r0 + TILE_DIM).min(n_lat);
             let rows_in_strip = r1 - r0;
             let tile_row_base = tr * n_tile_cols;
-            let mut candidates = Vec::new();
-            let mut reg_parts: Vec<(u32, u32)> = Vec::new();
-            let mut buf_a: Vec<(f64, f64)> = Vec::new();
-            let mut buf_b: Vec<(f64, f64)> = Vec::new();
             let mut out = Vec::new();
 
             for tc in 0..n_tile_cols {
@@ -1531,7 +1531,7 @@ impl ReductionPlan {
                 if !tile.any_finite {
                     continue;
                 }
-                tile.query_candidates_into(spatial, opts.wrap_lon, &mut candidates);
+                tile.query_candidates_into(spatial, opts.wrap_lon, candidates);
                 if candidates.is_empty() {
                     continue;
                 }
@@ -1577,7 +1577,7 @@ impl ReductionPlan {
                 }
 
                 reg_parts.clear();
-                for &p_idx in &candidates {
+                for &p_idx in candidates.iter() {
                     let part = &parts[p_idx as usize];
                     if tile.intersects_part(part, opts.wrap_lon) {
                         reg_parts.push((part.region_idx, p_idx));
@@ -1611,6 +1611,19 @@ impl ReductionPlan {
                         }
                     }
 
+                    let use_clipped = !fast_fill && !tile.straddles_antimeridian;
+                    if use_clipped {
+                        clip_scratch.clip_parts_to_tile(
+                            spatial,
+                            reg_parts[group_start..i].iter().map(|&(_, p)| p),
+                            tile.bbox,
+                            opts,
+                        );
+                        if clip_scratch.parts.is_empty() {
+                            continue;
+                        }
+                    }
+
                     let mut rem = valid_mask;
                     while rem != 0 {
                         let bit = rem.trailing_zeros() as usize;
@@ -1620,6 +1633,8 @@ impl ReductionPlan {
                         };
                         let frac = if fast_fill {
                             1.0
+                        } else if use_clipped {
+                            clip_scratch.eval_quad_clipped_parts(regions, quad, opts)
                         } else {
                             let mut reg_f = 0.0_f64;
                             for &(_, p_idx) in &reg_parts[group_start..i] {
@@ -1628,8 +1643,8 @@ impl ReductionPlan {
                                     &parts[p_idx as usize],
                                     quad,
                                     opts,
-                                    &mut buf_a,
-                                    &mut buf_b,
+                                    &mut clip_scratch.buf_a,
+                                    &mut clip_scratch.buf_b,
                                 );
                                 if pf > 0.0 {
                                     reg_f = (reg_f + pf).clamp(0.0, 1.0);
@@ -1663,10 +1678,26 @@ impl ReductionPlan {
         let strip_hits: Vec<Vec<(u32, u32, f64)>> = if opts.parallel && n_cells >= 4096 {
             (0..n_tile_rows)
                 .into_par_iter()
-                .map(eval_tile_row)
+                .map_init(
+                    || {
+                        (
+                            Vec::<u32>::new(),
+                            Vec::<(u32, u32)>::new(),
+                            CurvilinearTileClipScratch::default(),
+                        )
+                    },
+                    |(candidates, reg_parts, clip_scratch), tr| {
+                        eval_tile_row(tr, candidates, reg_parts, clip_scratch)
+                    },
+                )
                 .collect()
         } else {
-            (0..n_tile_rows).map(eval_tile_row).collect()
+            let mut candidates = Vec::new();
+            let mut reg_parts = Vec::new();
+            let mut clip_scratch = CurvilinearTileClipScratch::default();
+            (0..n_tile_rows)
+                .map(|tr| eval_tile_row(tr, &mut candidates, &mut reg_parts, &mut clip_scratch))
+                .collect()
         };
 
         let mut per_region: Vec<Vec<(u32, f64)>> = vec![Vec::new(); n_regions];
