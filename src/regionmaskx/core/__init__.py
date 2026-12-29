@@ -3388,6 +3388,28 @@ class _OneRegion:
             f"{self.name} ({self.abbrev}) bounds={self.bounds}>"
         )
 
+    def _repr_html_(self) -> str:
+        from .._repr import format_bounds, render_html_card
+
+        cx, cy = self.centroid
+        fields: list[tuple[str, Any]] = [
+            ("number", self.number),
+            ("abbrev", self.abbrev),
+            ("name", self.name),
+            ("bounds", format_bounds(self.bounds)),
+            ("centroid", f"({cx:.4g}, {cy:.4g})"),
+        ]
+        if self.iso_a3 is not None:
+            fields.append(("iso_a3", self.iso_a3))
+        if self._parent._crs is not None:
+            fields.append(("crs", self._parent._crs))
+        return render_html_card(
+            "regionmaskx._OneRegion",
+            subtitle=f"{self.name} ({self.abbrev})",
+            badges=[f"#{self.number}", self._parent._name],
+            fields=fields,
+        )
+
 
 class RegionGroupBy:
     """High-speed fused replacement for ``ds.groupby(regions.mask(ds))``."""
@@ -3732,6 +3754,32 @@ class RegionGroupBy:
 
     def __repr__(self) -> str:
         return f"<regionmaskx.RegionGroupBy regions={self._regions._name!r} n_regions={len(self._regions)}>"
+
+    def _repr_html_(self) -> str:
+        from .._repr import render_html_card
+
+        data_type = type(self._data).__name__
+        shape = getattr(self._data, "shape", None)
+        dims = getattr(self._data, "dims", None)
+        fields: list[tuple[str, Any]] = [
+            ("regions", self._regions._name),
+            ("n_regions", len(self._regions)),
+            ("data_type", data_type),
+        ]
+        if dims is not None:
+            fields.append(("dims", tuple(dims)))
+        if shape is not None:
+            fields.append(("shape", tuple(shape)))
+        fields.append(("drop", self._drop))
+        fields.append(("min_valid_frac", self._min_valid_frac))
+        if self._regions._crs is not None:
+            fields.append(("crs", self._regions._crs))
+        return render_html_card(
+            "regionmaskx.RegionGroupBy",
+            subtitle=self._regions._name,
+            badges=[f"{len(self._regions)} regions", data_type],
+            fields=fields,
+        )
 
 
 def _densify_ring_coords(
@@ -9391,6 +9439,9 @@ class Regions:
         lines = [header]
         if self._source:
             lines.append(f"Source:   {self._source}")
+        lines.append(f"overlap:  {self._overlap}")
+        if self._crs:
+            lines.append(f"crs:      {self._crs}")
         lines.append("Regions:")
         show_n = min(len(self), max_rows)
         for i in range(show_n):
@@ -9400,22 +9451,35 @@ class Regions:
         return "\n".join(lines)
 
     def _repr_html_(self) -> str:
-        max_rows = get_options()["display_max_rows"]
-        show_n = min(len(self), max_rows)
+        from .._repr import render_html_card
+
+        max_rows = int(get_options()["display_max_rows"])
+        show_n = min(len(self), max(0, max_rows))
+        badges = [f"{len(self)} regions", f"overlap={self._overlap}"]
+        if self._crs:
+            badges.append(str(self._crs))
+        fields: list[tuple[str, Any]] = []
+        if self._source:
+            fields.append(("source", self._source))
+        fields.append(("overlap", self._overlap))
+        if self._crs:
+            fields.append(("crs", self._crs))
         rows = [
-            f"<tr><td>{self._numbers[i]}</td><td><code>{self._abbrevs[i]}</code></td>"
-            f"<td>{self._names[i]}</td></tr>"
+            (
+                (self._numbers[i], True),
+                (self._abbrevs[i], True),
+                (self._names[i], False),
+            )
             for i in range(show_n)
         ]
-        if len(self) > show_n:
-            rows.append(
-                f"<tr><td colspan='3'><em>... {len(self) - show_n} more regions</em></td></tr>"
-            )
-        return (
-            f"<div><strong>regionmaskx.Regions</strong> <code>{self._name}</code> "
-            f"({len(self)} regions)"
-            f"<table><thead><tr><th>number</th><th>abbrev</th><th>name</th></tr></thead>"
-            f"<tbody>{''.join(rows)}</tbody></table></div>"
+        return render_html_card(
+            "regionmaskx.Regions",
+            subtitle=self._name,
+            badges=badges,
+            fields=fields,
+            sections=[
+                ("Regions", ("number", "abbrev", "name"), rows, len(self), "regions"),
+            ],
         )
 
 
