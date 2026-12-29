@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 import regionmaskx as rmx
-from regionmaskx.plot import plot_regions_cartopy
+from regionmaskx.plot import plot_regions_axes, plot_regions_cartopy
 
 
 def _make_sample_regions() -> rmx.Regions:
@@ -346,3 +346,271 @@ def test_plot_regions_axes_does_not_require_shapely() -> None:
     )
     proc = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, check=True)
     assert json.loads(proc.stdout.strip()) is False
+
+
+def test_plot_regions_signature_parity() -> None:
+    expected_kwonly_defaults: dict[str, Any] = {
+        "add_label": True,
+        "label": "number",
+        "line_kws": None,
+        "text_kws": None,
+        "label_multipolygon": "largest",
+        "tolerance": "auto",
+        "transform": None,
+        "label_offset": None,
+    }
+    r = _make_sample_regions()
+    targets = [
+        ("plot_regions_axes", plot_regions_axes, "regions"),
+        ("Regions.plot_regions", rmx.Regions.plot_regions, "self"),
+        ("_OneRegion.plot_regions", type(r[1]).plot_regions, "self"),
+    ]
+    for label, fn, first_param in targets:
+        sig = inspect.signature(fn)
+        params = list(sig.parameters.values())
+        assert params[0].name == first_param, label
+        assert params[1].name == "ax", label
+        assert params[1].kind == inspect.Parameter.POSITIONAL_OR_KEYWORD, label
+        assert params[1].default is None, label
+        for name, default in expected_kwonly_defaults.items():
+            assert name in sig.parameters, f"{label} missing {name}"
+            assert sig.parameters[name].kind == inspect.Parameter.KEYWORD_ONLY, (
+                f"{label}.{name} kind mismatch"
+            )
+            assert sig.parameters[name].default == default, f"{label}.{name} default mismatch"
+
+
+def test_plot_regions_positional_ax_and_geoaxes_transforms() -> None:
+    matplotlib = pytest.importorskip("matplotlib")
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    ccrs = pytest.importorskip("cartopy.crs")
+
+    r = _make_sample_regions()
+    one = r[1]
+
+    # Positional ax on plain Axes for both Regions and _OneRegion.
+    for obj, expected_texts in ((r, 2), (one, 1)):
+        fig, plain_ax = plt.subplots()
+        try:
+            returned = obj.plot_regions(plain_ax)
+            assert returned is plain_ax
+            assert len(plain_ax.collections) == 1
+            assert len(plain_ax.texts) == expected_texts
+        finally:
+            plt.close(fig)
+
+    # Positional ax on projected GeoAxes applies ccrs.PlateCarree() automatically.
+    for obj, expected_texts in ((r, 2), (one, 1)):
+        fig, geo_ax = plt.subplots(subplot_kw={"projection": ccrs.Robinson()})
+        try:
+            returned = obj.plot_regions(geo_ax)
+            assert returned is geo_ax
+            assert len(geo_ax.collections) == 1
+            assert len(geo_ax.texts) == expected_texts
+            expected_tr = ccrs.PlateCarree()._as_mpl_transform(geo_ax)
+            assert geo_ax.collections[0].get_transform() == expected_tr
+            assert geo_ax.texts[0].get_transform() == expected_tr
+        finally:
+            plt.close(fig)
+
+    # Explicit transform argument is preserved instead of forcing PlateCarree().
+    custom_crs = ccrs.PlateCarree(central_longitude=180.0)
+    fig, geo_ax_tr = plt.subplots(subplot_kw={"projection": ccrs.Robinson()})
+    try:
+        r.plot_regions(geo_ax_tr, transform=custom_crs)
+        expected_custom_tr = custom_crs._as_mpl_transform(geo_ax_tr)
+        assert geo_ax_tr.collections[0].get_transform() == expected_custom_tr
+        assert geo_ax_tr.texts[0].get_transform() == expected_custom_tr
+    finally:
+        plt.close(fig)
+
+    # Explicit line_kws["transform"] override applies to both outlines and labels, while
+    # explicit text_kws["transform"] still takes precedence for labels.
+    fig, geo_ax_lk = plt.subplots(subplot_kw={"projection": ccrs.Robinson()})
+    try:
+        r.plot_regions(geo_ax_lk, line_kws={"transform": custom_crs})
+        expected_custom_tr = custom_crs._as_mpl_transform(geo_ax_lk)
+        assert geo_ax_lk.collections[0].get_transform() == expected_custom_tr
+        assert len(geo_ax_lk.texts) == 2
+        for txt in geo_ax_lk.texts:
+            assert txt.get_transform() == expected_custom_tr
+    finally:
+        plt.close(fig)
+
+    other_crs = ccrs.PlateCarree(central_longitude=90.0)
+    fig, geo_ax_split = plt.subplots(subplot_kw={"projection": ccrs.Robinson()})
+    try:
+        r.plot_regions(
+            geo_ax_split,
+            line_kws={"transform": custom_crs},
+            text_kws={"transform": other_crs},
+        )
+        assert geo_ax_split.collections[0].get_transform() == custom_crs._as_mpl_transform(geo_ax_split)
+        for txt in geo_ax_split.texts:
+            assert txt.get_transform() == other_crs._as_mpl_transform(geo_ax_split)
+    finally:
+        plt.close(fig)
+
+    # Cartopy plot() also synchronizes line_kws["transform"] with label transforms.
+    fig, geo_ax_plot_lk = plt.subplots(subplot_kw={"projection": ccrs.Robinson()})
+    try:
+        r.plot(ax=geo_ax_plot_lk, add_coastlines=False, line_kws={"transform": custom_crs})
+        expected_custom_tr = custom_crs._as_mpl_transform(geo_ax_plot_lk)
+        assert geo_ax_plot_lk.collections[0].get_transform() == expected_custom_tr
+        for txt in geo_ax_plot_lk.texts:
+            assert txt.get_transform() == expected_custom_tr
+    finally:
+        plt.close(fig)
+
+
+def test_plot_regions_tolerance_validation_and_densification() -> None:
+    matplotlib = pytest.importorskip("matplotlib")
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    ccrs = pytest.importorskip("cartopy.crs")
+
+    r = _make_sample_regions()
+
+    for bad_tol in ("invalid", 0, -1.0, True, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="tolerance"):
+            r.plot_regions(tolerance=bad_tol)  # type: ignore[arg-type]
+
+    # Plain Axes: tolerance="auto" does not densify; explicit float does.
+    fig, ax_plain = plt.subplots()
+    try:
+        r.plot_regions(ax_plain, add_label=False, tolerance="auto")
+        assert [len(p.vertices) for p in ax_plain.collections[0].get_paths()] == [6, 6, 6]
+    finally:
+        plt.close(fig)
+
+    fig, ax_plain_dense = plt.subplots()
+    try:
+        r.plot_regions(ax_plain_dense, add_label=False, tolerance=2.0)
+        lengths = [len(p.vertices) for p in ax_plain_dense.collections[0].get_paths()]
+        assert lengths[0] > 6
+        assert lengths[1] > 6
+    finally:
+        plt.close(fig)
+
+    # PlateCarree GeoAxes: tolerance="auto" does not densify.
+    fig, ax_pc = plt.subplots(subplot_kw={"projection": ccrs.PlateCarree()})
+    try:
+        r.plot_regions(ax_pc, add_label=False, tolerance="auto")
+        assert [len(p.vertices) for p in ax_pc.collections[0].get_paths()] == [6, 6, 6]
+    finally:
+        plt.close(fig)
+
+    # Robinson GeoAxes: tolerance="auto" densifies; tolerance=None does not.
+    fig, ax_rob_auto = plt.subplots(subplot_kw={"projection": ccrs.Robinson()})
+    try:
+        r.plot_regions(ax_rob_auto, add_label=False, tolerance="auto")
+        lengths = [len(p.vertices) for p in ax_rob_auto.collections[0].get_paths()]
+        assert lengths[0] > 6
+        assert lengths[1] > 6
+    finally:
+        plt.close(fig)
+
+    fig, ax_rob_none = plt.subplots(subplot_kw={"projection": ccrs.Robinson()})
+    try:
+        r.plot_regions(ax_rob_none, add_label=False, tolerance=None)
+        assert [len(p.vertices) for p in ax_rob_none.collections[0].get_paths()] == [6, 6, 6]
+    finally:
+        plt.close(fig)
+
+
+def test_plot_regions_preserves_geoaxes_extent_and_autoscales_plain_axes() -> None:
+    matplotlib = pytest.importorskip("matplotlib")
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    ccrs = pytest.importorskip("cartopy.crs")
+
+    r = _make_sample_regions()
+
+    # Pre-existing PlateCarree GeoAxes preserves its configured extent.
+    fig, ax_pc = plt.subplots(subplot_kw={"projection": ccrs.PlateCarree()})
+    try:
+        ax_pc.set_extent([-25.0, 50.0, -10.0, 40.0], crs=ccrs.PlateCarree())
+        before = ax_pc.get_extent(crs=ccrs.PlateCarree())
+        r.plot_regions(ax_pc, add_label=False)
+        after = ax_pc.get_extent(crs=ccrs.PlateCarree())
+        np.testing.assert_allclose(after, before, atol=1e-6)
+    finally:
+        plt.close(fig)
+
+    # Pre-existing Robinson GeoAxes with global extent preserves its projected extent.
+    fig, ax_rob = plt.subplots(subplot_kw={"projection": ccrs.Robinson()})
+    try:
+        ax_rob.set_global()
+        before_xlim = ax_rob.get_xlim()
+        before_ylim = ax_rob.get_ylim()
+        r.plot_regions(ax_rob, add_label=False)
+        np.testing.assert_allclose(ax_rob.get_xlim(), before_xlim, rtol=1e-6)
+        np.testing.assert_allclose(ax_rob.get_ylim(), before_ylim, rtol=1e-6)
+    finally:
+        plt.close(fig)
+
+    # Fresh Cartopy GeoAxes without prior set_extent/set_global autoscales to encompass regions.
+    for proj in (
+        ccrs.PlateCarree(),
+        ccrs.Robinson(),
+        ccrs.LambertConformal(central_longitude=10.0, central_latitude=15.0),
+    ):
+        fig, fresh_ax = plt.subplots(subplot_kw={"projection": proj})
+        try:
+            r.plot_regions(fresh_ax, add_label=False)
+            xlim = fresh_ax.get_xlim()
+            ylim = fresh_ax.get_ylim()
+            assert not (np.allclose(xlim, (0.0, 1.0)) and np.allclose(ylim, (0.0, 1.0)))
+            sample_lons = np.array([-20.0, 0.0, 10.0, 30.0, 44.0], dtype=np.float64)
+            sample_lats = np.array([10.0, 30.0, 0.0, 20.0, 4.0], dtype=np.float64)
+            pts = proj.transform_points(ccrs.PlateCarree(), sample_lons, sample_lats)
+            assert xlim[0] <= float(np.min(pts[:, 0])) + 1e-6
+            assert xlim[1] >= float(np.max(pts[:, 0])) - 1e-6
+            assert ylim[0] <= float(np.min(pts[:, 1])) + 1e-6
+            assert ylim[1] >= float(np.max(pts[:, 1])) - 1e-6
+        finally:
+            plt.close(fig)
+
+    # Fresh Cartopy GeoAxes passed to plot(ax=..., add_coastlines=False) also autoscales cleanly.
+    fig, fresh_plot_ax = plt.subplots(subplot_kw={"projection": ccrs.PlateCarree()})
+    try:
+        r.plot(ax=fresh_plot_ax, add_coastlines=False, add_label=False)
+        xlim = fresh_plot_ax.get_xlim()
+        ylim = fresh_plot_ax.get_ylim()
+        assert xlim[0] <= -20.0 and xlim[1] >= 44.0
+        assert ylim[0] <= 0.0 and ylim[1] >= 30.0
+    finally:
+        plt.close(fig)
+
+    # Plain Axes still calls autoscale_view() to fit the plotted polygons.
+    fig, ax_plain = plt.subplots()
+    try:
+        r.plot_regions(ax_plain, add_label=False)
+        xlim = ax_plain.get_xlim()
+        ylim = ax_plain.get_ylim()
+        assert xlim[0] <= -20.0 and xlim[1] >= 44.0
+        assert ylim[0] <= 0.0 and ylim[1] >= 30.0
+    finally:
+        plt.close(fig)
+
+
+def test_plot_regions_plain_axes_does_not_import_cartopy_or_shapely() -> None:
+    """Verify plot_regions on plain Axes never imports cartopy or shapely."""
+    pytest.importorskip("matplotlib")
+    code = (
+        "import json, sys, matplotlib; matplotlib.use('Agg'); import matplotlib.pyplot as plt; "
+        "import regionmaskx as rmx; "
+        "box = {'type': 'Polygon', 'coordinates': [[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]]]}; "
+        "r = rmx.Regions([box], names=['B'], abbrevs=['B']); "
+        "fig, ax = plt.subplots(); "
+        "r.plot_regions(ax, label='abbrev'); "
+        "plt.close(fig); "
+        "print(json.dumps({'cartopy': 'cartopy' in sys.modules, 'shapely': 'shapely' in sys.modules}))"
+    )
+    proc = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, check=True)
+    loaded = json.loads(proc.stdout.strip())
+    assert loaded == {"cartopy": False, "shapely": False}
