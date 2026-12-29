@@ -70,31 +70,37 @@ def test_from_file_bbox_rejected_for_geojson_and_shapefile(tmp_path: Path, ext: 
         rmx.Regions.from_file(p, bbox=(0.0, 0.0, 10.0, 10.0))
 
 
-def test_dask_mask_3d_and_frac_reject_drop_true() -> None:
-    """mask_3D and mask_3D_frac must raise ValueError on Dask DataArray when drop=True."""
+def test_dask_mask_3d_and_frac_lazy_drop_true() -> None:
+    """mask_3D and mask_3D_frac stay lazy on Dask DataArray/Dataset for both drop=True and drop=False."""
     xr = pytest.importorskip("xarray")
     da = pytest.importorskip("dask.array")
 
-    r = rmx.Regions([_box(0.0, 0.0, 10.0, 10.0)], numbers=[0], names=["Box"], abbrevs=["BX"])
+    r = rmx.Regions(
+        [_box(0.0, 0.0, 10.0, 10.0), _box(80.0, 50.0, 90.0, 60.0)],
+        numbers=[0, 1],
+        names=["Box", "Far"],
+        abbrevs=["BX", "FR"],
+    )
     lon = np.linspace(-15.0, 15.0, 8)
     lat = np.linspace(-15.0, 15.0, 6)
     arr = da.zeros((2, 6, 8), chunks=(1, 3, 4), dtype=np.float32)
     data = xr.DataArray(arr, dims=("time", "lat", "lon"), coords={"lat": lat, "lon": lon})
+    ds = xr.Dataset({"temp": data})
 
-    with pytest.raises(ValueError, match=r"drop=False.*\.compute\(\)"):
-        r.mask_3D(data)
+    for obj in (data, ds):
+        m3d_drop = r.mask_3D(obj)
+        assert hasattr(m3d_drop.data, "chunks")
+        assert hasattr(m3d_drop.data, "dask")
+        assert m3d_drop.chunksizes == {"region": (1,), "lat": (3, 3), "lon": (4, 4)}
+        np.testing.assert_array_equal(m3d_drop.coords["region"].values, [0])
 
-    with pytest.raises(ValueError, match=r"drop=False.*\.compute\(\)"):
-        r.mask_3D(data, drop=True)
+        mfrac_drop = r.mask_3D_frac(obj)
+        assert hasattr(mfrac_drop.data, "chunks")
+        assert hasattr(mfrac_drop.data, "dask")
+        assert mfrac_drop.chunksizes == {"region": (1,), "lat": (3, 3), "lon": (4, 4)}
+        np.testing.assert_array_equal(mfrac_drop.coords["region"].values, [0])
 
-    with pytest.raises(ValueError, match=r"drop=False.*\.compute\(\)"):
-        r.mask_3D_frac(data)
-
-    with pytest.raises(ValueError, match=r"drop=False.*\.compute\(\)"):
-        r.mask_3D_frac(data, drop=True)
-
-    # drop=False remains lazy
-    m3d = r.mask_3D(data, drop=False)
-    assert hasattr(m3d.data, "chunks")
-    mfrac = r.mask_3D_frac(data, drop=False)
-    assert hasattr(mfrac.data, "chunks")
+        m3d_all = r.mask_3D(obj, drop=False)
+        assert hasattr(m3d_all.data, "chunks")
+        mfrac_all = r.mask_3D_frac(obj, drop=False)
+        assert hasattr(mfrac_all.data, "chunks")

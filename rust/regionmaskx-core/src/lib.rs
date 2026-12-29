@@ -1107,6 +1107,17 @@ impl PreparedRegions {
         unstructured::mask_unstructured_3d_bool_into(self, lon, lat, opts, out)
     }
 
+    /// Returns active (non-empty) region indices over 1D unstructured coordinates in O(n_regions)
+    /// memory without allocating a dense 2D mask array.
+    pub fn active_unstructured_regions(
+        &self,
+        lon: &[f64],
+        lat: &[f64],
+        opts: MaskOptions,
+    ) -> Result<Vec<usize>, CoreError> {
+        unstructured::active_unstructured_bool_regions(self, lon, lat, opts)
+    }
+
     /// Computes a packed 2D `(active_region, ncells)` boolean (`0`/`1` `u8`) mask over 1D unstructured
     /// coordinates (`drop=True` native fast-path), skipping empty regions without R-tree rebuilds.
     pub fn mask_unstructured_3d_bool_active(
@@ -1276,6 +1287,18 @@ impl PreparedRegions {
         out: &mut [u8],
     ) -> Result<(), CoreError> {
         healpix::mask_healpix_3d_bool_into(self, nside, nest, cell_ids, opts, out)
+    }
+
+    /// Returns active (non-empty) region indices over HEALPix pixels in O(n_regions) memory
+    /// without allocating a dense 2D mask array.
+    pub fn active_healpix_regions(
+        &self,
+        nside: u64,
+        nest: bool,
+        cell_ids: Option<&[u64]>,
+        opts: MaskOptions,
+    ) -> Result<Vec<usize>, CoreError> {
+        healpix::active_healpix_bool_regions(self, nside, nest, cell_ids, opts)
     }
 
     /// Computes a packed 2D `(active_region, ncells)` boolean (`0`/`1` `u8`) mask over HEALPix
