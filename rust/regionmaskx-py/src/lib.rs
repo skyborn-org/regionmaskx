@@ -2832,6 +2832,229 @@ impl PyPreparedRegions {
 
     #[pyo3(signature = (lon, lat, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, min_frac=None))]
     #[allow(clippy::too_many_arguments)]
+    fn active_rectilinear_regions<'py>(
+        &self,
+        py: Python<'py>,
+        lon: PyReadonlyArray1<'py, f64>,
+        lat: PyReadonlyArray1<'py, f64>,
+        area_mode: &str,
+        edge_rule: &str,
+        wrap_lon: bool,
+        use_overlap_resolution: bool,
+        parallel: bool,
+        min_frac: Option<f64>,
+    ) -> PyResult<Vec<usize>> {
+        let opts = build_mask_options(
+            area_mode,
+            edge_rule,
+            wrap_lon,
+            use_overlap_resolution,
+            parallel,
+        )?;
+        let lon_cow = extract_1d_f64_cow(&lon);
+        let lat_cow = extract_1d_f64_cow(&lat);
+        let lon_slice = lon_cow.as_ref();
+        let lat_slice = lat_cow.as_ref();
+        let work = self.inner.len().max(1) * lat_slice.len() * lon_slice.len();
+        let prep = Arc::clone(&self.inner);
+        maybe_detach(py, work, || match min_frac {
+            Some(mf) => prep.active_rectilinear_min_frac_regions(lon_slice, lat_slice, mf, opts),
+            None => prep.active_rectilinear_regions(lon_slice, lat_slice, opts),
+        })
+        .map_err(core_err_to_py)
+    }
+
+    #[pyo3(signature = (lon, lat, area_mode="spherical", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, lon_b=None, lat_b=None, f64=false))]
+    #[allow(clippy::too_many_arguments)]
+    fn active_rectilinear_frac_regions<'py>(
+        &self,
+        py: Python<'py>,
+        lon: PyReadonlyArray1<'py, f64>,
+        lat: PyReadonlyArray1<'py, f64>,
+        area_mode: &str,
+        edge_rule: &str,
+        wrap_lon: bool,
+        use_overlap_resolution: bool,
+        parallel: bool,
+        lon_b: Option<&Bound<'py, PyAny>>,
+        lat_b: Option<&Bound<'py, PyAny>>,
+        f64: bool,
+    ) -> PyResult<Vec<usize>> {
+        let prepared = prepare_rectilinear_frac_input(
+            &lon,
+            &lat,
+            area_mode,
+            edge_rule,
+            wrap_lon,
+            use_overlap_resolution,
+            parallel,
+            lon_b,
+            lat_b,
+        )?;
+        let opts = prepared.opts;
+        let lon_slice = prepared.lon.as_ref();
+        let lat_slice = prepared.lat.as_ref();
+        let has_bounds = prepared.lon_b.is_some() || prepared.lat_b.is_some();
+        let lb_ref = prepared.lon_b.as_deref();
+        let pb_ref = prepared.lat_b.as_deref();
+        let work = self.inner.len().max(1) * prepared.n_lat * prepared.n_lon;
+        let prep = Arc::clone(&self.inner);
+        maybe_detach(py, work, || match (has_bounds, f64) {
+            (true, true) => prep.active_rectilinear_frac_f64_regions_with_bounds(
+                lon_slice, lat_slice, lb_ref, pb_ref, opts,
+            ),
+            (true, false) => prep.active_rectilinear_frac_regions_with_bounds(
+                lon_slice, lat_slice, lb_ref, pb_ref, opts,
+            ),
+            (false, true) => prep.active_rectilinear_frac_f64_regions(lon_slice, lat_slice, opts),
+            (false, false) => prep.active_rectilinear_frac_regions(lon_slice, lat_slice, opts),
+        })
+        .map_err(core_err_to_py)
+    }
+
+    #[pyo3(signature = (lon, lat, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, min_frac=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn active_curvilinear_regions<'py>(
+        &self,
+        py: Python<'py>,
+        lon: PyReadonlyArray2<'py, f64>,
+        lat: PyReadonlyArray2<'py, f64>,
+        area_mode: &str,
+        edge_rule: &str,
+        wrap_lon: bool,
+        use_overlap_resolution: bool,
+        parallel: bool,
+        min_frac: Option<f64>,
+    ) -> PyResult<Vec<usize>> {
+        let prepared = prepare_curvilinear_input(
+            &lon,
+            &lat,
+            area_mode,
+            edge_rule,
+            wrap_lon,
+            use_overlap_resolution,
+            parallel,
+        )?;
+        let (n_lat, n_lon) = prepared.shape;
+        let opts = prepared.opts;
+        let lon_slice = prepared.lon.as_ref();
+        let lat_slice = prepared.lat.as_ref();
+        let work = self.inner.len().max(1) * n_lat * n_lon;
+        let prep = Arc::clone(&self.inner);
+        maybe_detach(py, work, || match min_frac {
+            Some(mf) => {
+                let (lb, pb) = infer_curvilinear_bounds(lon_slice, lat_slice, (n_lat, n_lon))?;
+                prep.active_curvilinear_min_frac_regions(&lb, &pb, (n_lat, n_lon), mf, opts)
+            }
+            None => {
+                prep.active_curvilinear_bool_regions(lon_slice, lat_slice, (n_lat, n_lon), opts)
+            }
+        })
+        .map_err(core_err_to_py)
+    }
+
+    #[pyo3(signature = (lon=None, lat=None, lon_b=None, lat_b=None, area_mode="spherical", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, f64=false))]
+    #[allow(clippy::too_many_arguments)]
+    fn active_curvilinear_frac_regions<'py>(
+        &self,
+        py: Python<'py>,
+        lon: Option<PyReadonlyArray2<'py, f64>>,
+        lat: Option<PyReadonlyArray2<'py, f64>>,
+        lon_b: Option<PyReadonlyArray2<'py, f64>>,
+        lat_b: Option<PyReadonlyArray2<'py, f64>>,
+        area_mode: &str,
+        edge_rule: &str,
+        wrap_lon: bool,
+        use_overlap_resolution: bool,
+        parallel: bool,
+        f64: bool,
+    ) -> PyResult<Vec<usize>> {
+        let opts = build_mask_options(
+            area_mode,
+            edge_rule,
+            wrap_lon,
+            use_overlap_resolution,
+            parallel,
+        )?;
+        let (shape, lb, pb) = extract_curvilinear_bounds_vecs(lon, lat, lon_b, lat_b)?;
+        let work = self.inner.len().max(1) * shape.0 * shape.1;
+        let prep = Arc::clone(&self.inner);
+        maybe_detach(py, work, || {
+            if f64 {
+                prep.active_curvilinear_frac_f64_regions(&lb, &pb, shape, opts)
+            } else {
+                prep.active_curvilinear_frac_regions(&lb, &pb, shape, opts)
+            }
+        })
+        .map_err(core_err_to_py)
+    }
+
+    #[pyo3(signature = (lon, lat, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true))]
+    #[allow(clippy::too_many_arguments)]
+    fn active_unstructured_regions<'py>(
+        &self,
+        py: Python<'py>,
+        lon: PyReadonlyArray1<'py, f64>,
+        lat: PyReadonlyArray1<'py, f64>,
+        area_mode: &str,
+        edge_rule: &str,
+        wrap_lon: bool,
+        use_overlap_resolution: bool,
+        parallel: bool,
+    ) -> PyResult<Vec<usize>> {
+        let prepared = prepare_unstructured_input(
+            &lon,
+            &lat,
+            area_mode,
+            edge_rule,
+            wrap_lon,
+            use_overlap_resolution,
+            parallel,
+        )?;
+        let opts = prepared.opts;
+        let lon_slice = prepared.lon.as_ref();
+        let lat_slice = prepared.lat.as_ref();
+        let work = self.inner.len().max(1) * prepared.n_cells;
+        let prep = Arc::clone(&self.inner);
+        maybe_detach(py, work, move || {
+            prep.active_unstructured_regions(lon_slice, lat_slice, opts)
+        })
+        .map_err(core_err_to_py)
+    }
+
+    #[pyo3(signature = (nside, nest=true, cell_ids=None, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true))]
+    #[allow(clippy::too_many_arguments)]
+    fn active_healpix_regions<'py>(
+        &self,
+        py: Python<'py>,
+        nside: u64,
+        nest: bool,
+        cell_ids: Option<&Bound<'py, PyAny>>,
+        area_mode: &str,
+        edge_rule: &str,
+        wrap_lon: bool,
+        use_overlap_resolution: bool,
+        parallel: bool,
+    ) -> PyResult<Vec<usize>> {
+        let opts = build_mask_options(
+            area_mode,
+            edge_rule,
+            wrap_lon,
+            use_overlap_resolution,
+            parallel,
+        )?;
+        let ids_vec = extract_healpix_cell_ids(cell_ids)?;
+        let n_cells = healpix_n_cells(nside, ids_vec.as_deref())?;
+        let work = self.inner.len().max(1) * n_cells;
+        let prep = Arc::clone(&self.inner);
+        maybe_detach(py, work, move || {
+            prep.active_healpix_regions(nside, nest, ids_vec.as_deref(), opts)
+        })
+        .map_err(core_err_to_py)
+    }
+
+    #[pyo3(signature = (lon, lat, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, min_frac=None))]
+    #[allow(clippy::too_many_arguments)]
     fn mask_rectilinear_3d_bool_active<'py>(
         &self,
         py: Python<'py>,
