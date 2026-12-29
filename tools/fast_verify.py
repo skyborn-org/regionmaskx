@@ -534,6 +534,7 @@ def build_hygiene_commands(
     guardrail_argv.extend(["--cpd", "--cpd-threshold", CPD_THRESHOLD])
     if cpd_summary is not None:
         guardrail_argv.extend(["--cpd-summary", str(cpd_summary)])
+    specs.append(CommandSpec(argv=(py_exe, "-B", "tools/check_contrast.py")))
     specs.append(CommandSpec(argv=tuple(guardrail_argv)))
     return specs
 
