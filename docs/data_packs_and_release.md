@@ -190,8 +190,10 @@ For Natural Earth `10m` Tier-2 overrides, register entry points matching keys su
 
 1. Tag and push `v0.1.0` (or publish the GitHub Release for `v0.1.0`) to trigger `.github/workflows/build-wheels.yml`.
 2. Verify all **30 wheels** (`cp310–cp315` × `manylinux2014_x86_64`, `manylinux2014_aarch64`, `macosx_arm64`, `macosx_x86_64`, `win_amd64`) pass wheel allowlist and smoke tests before the `publish` job uploads via PyPI Trusted Publishing (OIDC) and attaches `SHA256SUMS.txt` + release notes to the GitHub Release.
-3. Post-publish smoke check in a clean environment:
+3. Post-publish smoke check and provenance verification in a clean environment:
    ```bash
+   gh attestation verify <wheel-file>.whl --repo skyborn-org/regionmaskx
+   gh attestation verify SHA256SUMS.txt --repo skyborn-org/regionmaskx
    python3 -B -m pip install "regionmaskx[xarray]==0.1.0"
    python3 -B -c "import regionmaskx as rmx; print(rmx.__version__, rmx.registry_info())"
    ```

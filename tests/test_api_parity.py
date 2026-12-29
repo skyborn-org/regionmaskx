@@ -82,13 +82,28 @@ def test_geojson_roundtrip_and_gcj02_transform(tmp_path: Path) -> None:
     assert r["BJ"].name == "BeijingBox"
     assert r["CHN"].number == 1
 
-    # WGS-84 <-> GCJ-02 roundtrip precision < 1e-6 deg
+    # WGS-84 <-> GCJ-02 roundtrip precision matches regionmaskx-core (< 1e-10 deg)
     lon0, lat0 = 116.397128, 39.916527
     glon, glat = rmx.wgs84_to_gcj02(lon0, lat0)
     assert abs(glon - lon0) > 1e-3  # Non-trivial shift inside China
+    assert abs(glat - lat0) > 1e-4
     rlon, rlat = rmx.gcj02_to_wgs84(glon, glat)
-    assert abs(rlon - lon0) < 1e-7
-    assert abs(rlat - lat0) < 1e-7
+    assert abs(rlon - lon0) < 1e-10
+    assert abs(rlat - lat0) < 1e-10
+
+    # Outside China -> exact identity (scalar and array)
+    out_lon, out_lat = -74.0, 40.7
+    assert rmx.wgs84_to_gcj02(out_lon, out_lat) == (out_lon, out_lat)
+    assert rmx.gcj02_to_wgs84(out_lon, out_lat) == (out_lon, out_lat)
+
+    lons_arr = np.array([lon0, out_lon], dtype=np.float64)
+    lats_arr = np.array([lat0, out_lat], dtype=np.float64)
+    glons_arr, glats_arr = rmx.wgs84_to_gcj02(lons_arr, lats_arr)
+    rlons_arr, rlats_arr = rmx.gcj02_to_wgs84(glons_arr, glats_arr)
+    assert abs(float(rlons_arr[0]) - lon0) < 1e-10
+    assert abs(float(rlats_arr[0]) - lat0) < 1e-10
+    assert (float(glons_arr[1]), float(glats_arr[1])) == (out_lon, out_lat)
+    assert (float(rlons_arr[1]), float(rlats_arr[1])) == (out_lon, out_lat)
 
 
 def test_provider_registry() -> None:
