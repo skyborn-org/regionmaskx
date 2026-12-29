@@ -395,6 +395,7 @@
   var state = {
     lang: getSavedLang(),
     theme: document.documentElement.getAttribute('data-theme') || 'light',
+    contrast: document.documentElement.getAttribute('data-contrast') === 'high' ? 'high' : 'standard',
     tab: 'migrate',
     cat: 'all',
     query: '',
@@ -472,6 +473,23 @@
     var icon = document.getElementById('theme-icon');
     if (icon) {
       icon.textContent = state.theme === 'dark' ? '☀' : '◐';
+    }
+  }
+
+  function applyContrast(contrast, persist) {
+    var isHigh = contrast === 'high';
+    state.contrast = isHigh ? 'high' : 'standard';
+    if (persist) {
+      document.documentElement.setAttribute('data-contrast', state.contrast);
+      try {
+        localStorage.setItem('regionmaskx-contrast', state.contrast);
+      } catch (e) {}
+    } else if (isHigh) {
+      document.documentElement.setAttribute('data-contrast', 'high');
+    }
+    var btn = document.getElementById('contrast-toggle');
+    if (btn) {
+      btn.setAttribute('aria-pressed', isHigh ? 'true' : 'false');
     }
   }
 
@@ -1214,11 +1232,19 @@
     collectSections();
     ensureRulerFrost();
     applyTheme(state.theme);
+    applyContrast(state.contrast, false);
     buildOdometer();
     buildRulerTape();
     buildRulerLabels();
     renderBenchExplorer('speedup');
     applyLanguage(state.lang);
+
+    var contrastBtn = document.getElementById('contrast-toggle');
+    if (contrastBtn) {
+      contrastBtn.addEventListener('click', function () {
+        applyContrast(state.contrast === 'high' ? 'standard' : 'high', true);
+      });
+    }
 
     var themeBtn = document.getElementById('theme-toggle');
     if (themeBtn) {
