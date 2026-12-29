@@ -14,6 +14,8 @@ from typing import Any
 
 import numpy as np
 
+from ._optional import import_optional_dependency, try_import_optional
+
 _VALID_LABELS: tuple[str, ...] = ("number", "abbrev", "name")
 _VALID_RESOLUTIONS: tuple[str, ...] = ("110m", "50m", "10m")
 _VALID_LABEL_MULTIPOLYGON: tuple[str, ...] = ("largest", "all")
@@ -305,8 +307,12 @@ def plot_regions_axes(
     _validate_label(label)
     _validate_label_multipolygon(label_multipolygon)
 
-    import matplotlib.pyplot as plt
-    from matplotlib.collections import PolyCollection
+    plt = import_optional_dependency(
+        "matplotlib.pyplot", feature="plot_regions_axes()", extra="plot"
+    )
+    PolyCollection = import_optional_dependency(
+        "matplotlib.collections", feature="plot_regions_axes()", extra="plot"
+    ).PolyCollection
 
     if ax is None:
         _, ax = plt.subplots()
@@ -376,9 +382,15 @@ def plot_regions_cartopy(
     _validate_label_multipolygon(label_multipolygon)
     _resolve_tolerance(tolerance, None, None)
 
-    import cartopy.crs as ccrs
-    import matplotlib.pyplot as plt
-    from matplotlib.collections import PolyCollection
+    ccrs = import_optional_dependency(
+        "cartopy.crs", feature="plot_regions_cartopy()", extra="plot"
+    )
+    plt = import_optional_dependency(
+        "matplotlib.pyplot", feature="plot_regions_cartopy()", extra="plot"
+    )
+    PolyCollection = import_optional_dependency(
+        "matplotlib.collections", feature="plot_regions_cartopy()", extra="plot"
+    ).PolyCollection
 
     data_crs = transform if transform is not None else ccrs.PlateCarree()
     created_ax = ax is None
@@ -391,7 +403,9 @@ def plot_regions_cartopy(
     max_deg = _resolve_tolerance(tolerance, getattr(ax, "projection", None), data_crs)
 
     if (add_ocean or add_land) and hasattr(ax, "add_feature"):
-        import cartopy.feature as cfeature
+        cfeature = import_optional_dependency(
+            "cartopy.feature", feature="plot_regions_cartopy()", extra="plot"
+        )
 
         if add_ocean:
             okws = _merge_feature_kws(
@@ -446,7 +460,9 @@ def plot_3D_mask(mask_3D: Any, *, ax: Any = None, **kwargs: Any) -> Any:
     flat = flatten_3D_mask(mask_3D, dtype="float64")
     if hasattr(flat, "plot"):
         return flat.plot(ax=ax, **kwargs)
-    import matplotlib.pyplot as plt
+    plt = import_optional_dependency(
+        "matplotlib.pyplot", feature="plot_3D_mask()", extra="plot"
+    )
 
     if ax is None:
         _, ax = plt.subplots()
@@ -474,7 +490,9 @@ def add_mini_axes(
         projection = ax.projection
 
     if projection is not None:
-        import cartopy.crs as ccrs
+        ccrs = import_optional_dependency(
+            "cartopy.crs", feature="add_mini_axes()", extra="plot"
+        )
 
         mini = fig.add_axes(rect, projection=projection)
         mini.set_extent(list(extent), crs=ccrs.PlateCarree())
@@ -498,7 +516,9 @@ def add_nine_dash_line(
     **line_kws: Any,
 ) -> Any:
     """Plot Nine-Dash Line cartographic segments (pure polyline, separate from area masking)."""
-    from matplotlib.collections import LineCollection
+    LineCollection = import_optional_dependency(
+        "matplotlib.collections", feature="add_nine_dash_line()", extra="plot"
+    ).LineCollection
 
     # Default schematic 10/9-dash segments if user has not supplied a custom official pack.
     default_segs: list[list[tuple[float, float]]] = [
@@ -518,7 +538,9 @@ def add_nine_dash_line(
     if transform is not None:
         kws["transform"] = transform
     elif hasattr(ax, "projection"):
-        import cartopy.crs as ccrs
+        ccrs = import_optional_dependency(
+            "cartopy.crs", feature="add_nine_dash_line()", extra="plot"
+        )
 
         kws["transform"] = ccrs.PlateCarree()
 
@@ -546,7 +568,9 @@ def _ring_signed_area_2d(verts: np.ndarray) -> float:
 
 def _build_region_clip_path(region: Any) -> Any:
     """Build (and cache) a closed Matplotlib compound ``Path`` from a ``Regions`` or ``_OneRegion``."""
-    from matplotlib.path import Path
+    Path = import_optional_dependency(
+        "matplotlib.path", feature="clip_by_region()", extra="plot"
+    ).Path
 
     cache_owner = getattr(region, "_parent", region)
     idx_key: int | None = getattr(region, "_idx", None)
@@ -603,8 +627,16 @@ def _build_region_clip_path(region: Any) -> Any:
 
 def _orient_projected_geometry(geom: Any) -> Any:
     """Ensure Shapely polygons use canonical CCW exterior / CW hole winding."""
-    from shapely.geometry import GeometryCollection, MultiPolygon, Polygon
-    from shapely.geometry.polygon import orient
+    shapely_geom = import_optional_dependency(
+        "shapely.geometry", feature="clip_by_region()", extra="plot"
+    )
+    shapely_poly = import_optional_dependency(
+        "shapely.geometry.polygon", feature="clip_by_region()", extra="plot"
+    )
+    GeometryCollection = shapely_geom.GeometryCollection
+    MultiPolygon = shapely_geom.MultiPolygon
+    Polygon = shapely_geom.Polygon
+    orient = shapely_poly.orient
 
     if isinstance(geom, Polygon):
         return orient(geom, sign=1.0)
@@ -619,16 +651,25 @@ def _orient_projected_geometry(geom: Any) -> Any:
 
 def _build_projected_clip_path(region: Any, proj: Any, src_crs: Any) -> Any:
     """Project *region* polygons onto Cartopy *proj* and cache the resulting Matplotlib ``Path``."""
-    from matplotlib.path import Path
+    Path = import_optional_dependency(
+        "matplotlib.path", feature="clip_by_region()", extra="plot"
+    ).Path
 
-    try:
-        from cartopy.mpl.path import shapely_to_path as _to_path
-    except ImportError:  # pragma: no cover
-        from cartopy.mpl.patch import geos_to_path as _geos_to_path
+    cartopy_path = try_import_optional("cartopy.mpl.path")
+    if cartopy_path is not None and hasattr(cartopy_path, "shapely_to_path"):
+        _to_path = cartopy_path.shapely_to_path
+    else:  # pragma: no cover
+        _geos_to_path = import_optional_dependency(
+            "cartopy.mpl.patch", feature="clip_by_region()", extra="plot"
+        ).geos_to_path
 
         def _to_path(geom: Any) -> Any:
             paths = _geos_to_path(geom)
-            return Path.make_compound_path(*paths) if paths else Path(np.zeros((0, 2)), np.zeros(0, dtype=Path.code_type))
+            return (
+                Path.make_compound_path(*paths)
+                if paths
+                else Path(np.zeros((0, 2)), np.zeros(0, dtype=Path.code_type))
+            )
 
     cache_owner = getattr(region, "_parent", region)
     idx_key: int | None = getattr(region, "_idx", None)
@@ -642,6 +683,13 @@ def _build_projected_clip_path(region: Any, proj: Any, src_crs: Any) -> Any:
     if cache is not None and cache_key in cache:
         return cache[cache_key]
 
+    MultiPolygon = import_optional_dependency(
+        "shapely.geometry", feature="clip_by_region()", extra="plot"
+    ).MultiPolygon
+    unary_union = import_optional_dependency(
+        "shapely.ops", feature="clip_by_region()", extra="plot"
+    ).unary_union
+
     if idx_key is not None and hasattr(cache_owner, "polygons"):
         geoms = [cache_owner.polygons[idx_key]]
     elif hasattr(region, "polygons"):
@@ -650,9 +698,6 @@ def _build_projected_clip_path(region: Any, proj: Any, src_crs: Any) -> Any:
         raise TypeError(
             f"region must be a Regions or _OneRegion instance; got {type(region).__name__}"
         )
-
-    from shapely.geometry import MultiPolygon
-    from shapely.ops import unary_union
 
     combined = geoms[0] if len(geoms) == 1 else unary_union(geoms)
     if isinstance(combined, MultiPolygon) or hasattr(proj, "project_geometry"):
@@ -684,7 +729,9 @@ def _invert_clip_path(path: Any, outer_bounds: tuple[float, float, float, float]
     vertex ring reversed so Matplotlib's nonzero winding rule clips the region
     interior and keeps the surrounding domain with identical float64 coastlines.
     """
-    from matplotlib.path import Path
+    Path = import_optional_dependency(
+        "matplotlib.path", feature="clip_by_region()", extra="plot"
+    ).Path
 
     xmin, ymin, xmax, ymax = (float(v) for v in outer_bounds)
     if not (np.isfinite(xmin) and np.isfinite(ymin) and np.isfinite(xmax) and np.isfinite(ymax)):
@@ -862,7 +909,9 @@ def clip_by_region(
         raise ValueError("artist must be attached to a Matplotlib Axes or Cartopy GeoAxes")
 
     if hasattr(ax, "projection"):
-        import cartopy.crs as ccrs
+        ccrs = import_optional_dependency(
+            "cartopy.crs", feature="clip_by_region()", extra="plot"
+        )
 
         if transform is None or isinstance(transform, ccrs.CRS):
             src_crs = transform if transform is not None else ccrs.PlateCarree()
@@ -898,12 +947,7 @@ def clip_by_region(
 
 
 def _try_import_xarray_lazy() -> Any | None:
-    try:
-        import xarray as xr
-
-        return xr
-    except ImportError:
-        return None
+    return try_import_optional("xarray")
 
 
 def _normalize_halo_array(raw: Any) -> tuple[np.ndarray, bool]:
@@ -1088,9 +1132,9 @@ def _fill_coastal_halo_dataset(
 ) -> Any:
     from .coords import detect_coord_pair
 
-    xr = _try_import_xarray_lazy()
-    if xr is None:  # pragma: no cover
-        raise ImportError("xarray is required to process xarray.Dataset objects")
+    xr = import_optional_dependency(
+        "xarray", feature="fill_coastal_halo() on xarray.Dataset objects"
+    )
 
     if not ds.data_vars:
         return xr.Dataset({}, coords=ds.coords, attrs=dict(ds.attrs))
@@ -1231,9 +1275,9 @@ def fill_coastal_halo(
                 dims=dims_pair,
                 parallel=parallel,
             )
-        xr = _try_import_xarray_lazy()
-        if xr is None:  # pragma: no cover
-            raise ImportError("xarray is required to process xarray.DataArray objects")
+        xr = import_optional_dependency(
+            "xarray", feature="fill_coastal_halo() on xarray.DataArray objects"
+        )
         return _fill_coastal_halo_dataarray(
             data,
             iterations=n_iters,
