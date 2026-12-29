@@ -320,6 +320,75 @@ class PreparedRegions:
         lon_b: NDArray[np.float64] | None = None,
         lat_b: NDArray[np.float64] | None = None,
     ) -> SparseMask3D: ...
+    def active_rectilinear_regions(
+        self,
+        lon: NDArray[np.float64],
+        lat: NDArray[np.float64],
+        area_mode: str = "planar",
+        edge_rule: str = "regionmask",
+        wrap_lon: bool = True,
+        use_overlap_resolution: bool = True,
+        parallel: bool = True,
+        min_frac: float | None = None,
+    ) -> list[int]: ...
+    def active_rectilinear_frac_regions(
+        self,
+        lon: NDArray[np.float64],
+        lat: NDArray[np.float64],
+        area_mode: str = "spherical",
+        edge_rule: str = "regionmask",
+        wrap_lon: bool = True,
+        use_overlap_resolution: bool = True,
+        parallel: bool = True,
+        lon_b: NDArray[np.float64] | None = None,
+        lat_b: NDArray[np.float64] | None = None,
+        f64: bool = False,
+    ) -> list[int]: ...
+    def active_curvilinear_regions(
+        self,
+        lon: NDArray[np.float64],
+        lat: NDArray[np.float64],
+        area_mode: str = "planar",
+        edge_rule: str = "regionmask",
+        wrap_lon: bool = True,
+        use_overlap_resolution: bool = True,
+        parallel: bool = True,
+        min_frac: float | None = None,
+    ) -> list[int]: ...
+    def active_curvilinear_frac_regions(
+        self,
+        lon: NDArray[np.float64] | None = None,
+        lat: NDArray[np.float64] | None = None,
+        lon_b: NDArray[np.float64] | None = None,
+        lat_b: NDArray[np.float64] | None = None,
+        area_mode: str = "spherical",
+        edge_rule: str = "regionmask",
+        wrap_lon: bool = True,
+        use_overlap_resolution: bool = True,
+        parallel: bool = True,
+        f64: bool = False,
+    ) -> list[int]: ...
+    def active_unstructured_regions(
+        self,
+        lon: NDArray[np.float64],
+        lat: NDArray[np.float64],
+        area_mode: str = "planar",
+        edge_rule: str = "regionmask",
+        wrap_lon: bool = True,
+        use_overlap_resolution: bool = True,
+        parallel: bool = True,
+    ) -> list[int]: ...
+    def active_healpix_regions(
+        self,
+        nside: int,
+        nest: bool = True,
+        cell_ids: NDArray[np.uint64] | None = None,
+        area_mode: str = "planar",
+        edge_rule: str = "regionmask",
+        wrap_lon: bool = True,
+        use_overlap_resolution: bool = True,
+        parallel: bool = True,
+    ) -> list[int]: ...
     def mask_rectilinear_3d_bool_active(
         self,
         lon: NDArray[np.float64],

@@ -188,7 +188,7 @@ For Natural Earth `10m` Tier-2 overrides, register entry points matching keys su
 
 ### PyPI Release (`v0.1.0`)
 
-1. Tag and push `v0.1.0` (or publish the GitHub Release for `v0.1.0`) to trigger `.github/workflows/build-wheels.yml`.
+1. Tag and push `v0.1.0` to trigger `.github/workflows/build-wheels.yml`, which builds and publishes the release wheels and creates or updates the GitHub Release for `v0.1.0`.
 2. Verify all **30 wheels** (`cp310–cp315` × `manylinux2014_x86_64`, `manylinux2014_aarch64`, `macosx_arm64`, `macosx_x86_64`, `win_amd64`) pass wheel allowlist and smoke tests before the `publish` job uploads via PyPI Trusted Publishing (OIDC) and attaches `SHA256SUMS.txt` + release notes to the GitHub Release.
 3. Post-publish smoke check and provenance verification in a clean environment:
    ```bash
