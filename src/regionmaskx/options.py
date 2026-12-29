@@ -30,9 +30,7 @@ def _validate_option(key: str, value: Any) -> Any:
         return str(Path(value))
     if key == "mask_dtype":
         if value not in _VALID_MASK_DTYPES:
-            raise ValueError(
-                f"mask_dtype must be one of {sorted(_VALID_MASK_DTYPES)}, got {value!r}"
-            )
+            raise ValueError(f"mask_dtype must be one of {sorted(_VALID_MASK_DTYPES)}, got {value!r}")
         return value
     if key == "mask_2d_name":
         if not isinstance(value, str) or not value:

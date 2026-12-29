@@ -27,8 +27,8 @@ def test_rectilinear_half_open_edge_rule() -> None:
     expected = np.array(
         [
             [-1, -1, -1],  # lat=0.0 excluded (bottom edge)
-            [-1, 5, 5],    # lon=0.0 excluded (left edge); lon=5,10 included
-            [-1, 5, 5],    # lat=10.0 included (top edge)
+            [-1, 5, 5],  # lon=0.0 excluded (left edge); lon=5,10 included
+            [-1, 5, 5],  # lat=10.0 included (top edge)
         ],
         dtype=np.int16,
     )

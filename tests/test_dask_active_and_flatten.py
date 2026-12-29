@@ -40,13 +40,16 @@ def _assert_3d_parity(lazy_da: object, eager_da: object, *, rtol: float = 0.0) -
     assert computed.dims == eager_da.dims  # type: ignore[attr-defined]
     assert computed.dtype == eager_da.dtype  # type: ignore[attr-defined]
     np.testing.assert_array_equal(
-        computed.coords["region"].values, eager_da.coords["region"].values  # type: ignore[attr-defined]
+        computed.coords["region"].values,
+        eager_da.coords["region"].values,  # type: ignore[attr-defined]
     )
     np.testing.assert_array_equal(
-        computed.coords["abbrevs"].values, eager_da.coords["abbrevs"].values  # type: ignore[attr-defined]
+        computed.coords["abbrevs"].values,
+        eager_da.coords["abbrevs"].values,  # type: ignore[attr-defined]
     )
     np.testing.assert_array_equal(
-        computed.coords["names"].values, eager_da.coords["names"].values  # type: ignore[attr-defined]
+        computed.coords["names"].values,
+        eager_da.coords["names"].values,  # type: ignore[attr-defined]
     )
     if rtol > 0.0:
         np.testing.assert_allclose(computed.values, eager_da.values, rtol=rtol, atol=1e-6)  # type: ignore[attr-defined]
@@ -298,12 +301,8 @@ def test_flatten_3d_mask_lazy_transposed_options_attrs_and_overlap() -> None:
         assert "_FillValue" not in flat_lazy.attrs
 
         eager_2d = regs.mask(ds.compute(), dtype="float64")
-        np.testing.assert_array_equal(
-            np.isnan(flat_lazy.compute().values), np.isnan(eager_2d.values)
-        )
-        np.testing.assert_allclose(
-            flat_lazy.compute().values, eager_2d.values, equal_nan=True
-        )
+        np.testing.assert_array_equal(np.isnan(flat_lazy.compute().values), np.isnan(eager_2d.values))
+        np.testing.assert_allclose(flat_lazy.compute().values, eager_2d.values, equal_nan=True)
 
     # Integer mask attaches _FillValue and honors middle region axis + chunked region axis
     mid_region = mask_3d_lazy.transpose("lat", "region", "lon").chunk({"region": 1, "lat": 4, "lon": 6})
@@ -316,9 +315,7 @@ def test_flatten_3d_mask_lazy_transposed_options_attrs_and_overlap() -> None:
     np.testing.assert_array_equal(flat_int.attrs["flag_values"], [10, 30])
     assert flat_int.attrs["flag_meanings"] == "Region_A Region_C"
     assert flat_int.attrs["_FillValue"] == -1
-    np.testing.assert_array_equal(
-        flat_int.compute().values, regs.mask(ds.compute(), dtype="int16").values
-    )
+    np.testing.assert_array_equal(flat_int.compute().values, regs.mask(ds.compute(), dtype="int16").values)
 
     # Eager numpy parity with transposed DataArray
     flat_eager = rmx.flatten_3D_mask(mask_3d_eager.transpose("lat", "lon", "region"), dtype="int16")
@@ -462,7 +459,9 @@ def test_dask_antimeridian_lon_eval_nan_coords_datetime_and_true_laziness() -> N
     assert dask.is_dask_collection(flat_empty_str)
     np.testing.assert_array_equal(flat_empty_str.compute().values, np.full((4, 6), "", dtype="<U1"))
 
-    flat_str = rmx.flatten_3D_mask(regs.mask_3D(ds_trap, drop=True, wrap_lon=180), dtype="str", flag="abbrevs")
+    flat_str = rmx.flatten_3D_mask(
+        regs.mask_3D(ds_trap, drop=True, wrap_lon=180), dtype="str", flag="abbrevs"
+    )
     assert dask.is_dask_collection(flat_str)
     np.testing.assert_array_equal(
         flat_str.compute().values,

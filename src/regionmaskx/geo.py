@@ -15,9 +15,7 @@ def gcj02_to_wgs84(lon: float, lat: float) -> tuple[float, float]: ...
 
 
 @overload
-def gcj02_to_wgs84(
-    lon: ArrayLike, lat: ArrayLike
-) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
+def gcj02_to_wgs84(lon: ArrayLike, lat: ArrayLike) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
 
 
 def gcj02_to_wgs84(lon: float | ArrayLike, lat: float | ArrayLike) -> tuple[Any, Any]:
@@ -34,9 +32,7 @@ def wgs84_to_gcj02(lon: float, lat: float) -> tuple[float, float]: ...
 
 
 @overload
-def wgs84_to_gcj02(
-    lon: ArrayLike, lat: ArrayLike
-) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
+def wgs84_to_gcj02(lon: ArrayLike, lat: ArrayLike) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
 
 
 def wgs84_to_gcj02(lon: float | ArrayLike, lat: float | ArrayLike) -> tuple[Any, Any]:

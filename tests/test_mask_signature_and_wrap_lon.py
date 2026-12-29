@@ -113,7 +113,9 @@ def test_mask_3d_frac_approx_positional_float64_and_overlap(monkeypatch: pytest.
     assert approx_f32.dtype == np.float32
     np.testing.assert_allclose(
         approx_f32,
-        r.mask_3D_frac(lon, lat, drop=False, area_mode="planar", overlap=False, dtype="float32", as_numpy=True),
+        r.mask_3D_frac(
+            lon, lat, drop=False, area_mode="planar", overlap=False, dtype="float32", as_numpy=True
+        ),
         atol=1e-6,
     )
 
@@ -302,7 +304,9 @@ def test_seam_crossing_wrap_lon_rectilinear_all_touched_min_frac_and_sparse() ->
             r.mask_3D(lon_arr, lat, drop=False, min_frac=0.25, wrap_lon=True, as_numpy=True),
         )
         np.testing.assert_array_equal(
-            r.mask_3D(lon_arr, lat, drop=False, edge_rule="all_touched", wrap_lon=wrap_val, sparse=True).to_dense_bool(),
+            r.mask_3D(
+                lon_arr, lat, drop=False, edge_rule="all_touched", wrap_lon=wrap_val, sparse=True
+            ).to_dense_bool(),
             r.mask_3D(lon_arr, lat, drop=False, edge_rule="all_touched", wrap_lon=True, as_numpy=True),
         )
         np.testing.assert_array_equal(

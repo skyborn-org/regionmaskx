@@ -69,7 +69,9 @@ def test_geojson_roundtrip_and_gcj02_transform(tmp_path: Path) -> None:
                 "properties": {"number": 1, "name": "BeijingBox", "abbrev": "BJ", "iso_a3": "CHN"},
                 "geometry": {
                     "type": "Polygon",
-                    "coordinates": [[[116.0, 39.5], [116.8, 39.5], [116.8, 40.2], [116.0, 40.2], [116.0, 39.5]]],
+                    "coordinates": [
+                        [[116.0, 39.5], [116.8, 39.5], [116.8, 40.2], [116.0, 40.2], [116.0, 39.5]]
+                    ],
                 },
             }
         ],
@@ -165,9 +167,7 @@ def test_dask_spatial_chunk_masking() -> None:
     m3d = r.mask_3D(data, drop=False)
     assert hasattr(m3d.data, "chunks")
     assert m3d.chunksizes == {"region": (1,), "lat": (3, 3), "lon": (4, 4)}
-    np.testing.assert_array_equal(
-        m3d.compute().values, r.mask_3D(lon, lat, drop=False, as_numpy=True)
-    )
+    np.testing.assert_array_equal(m3d.compute().values, r.mask_3D(lon, lat, drop=False, as_numpy=True))
 
     mfrac = r.mask_3D_frac(data, drop=False)
     assert hasattr(mfrac.data, "chunks")
@@ -231,4 +231,3 @@ def test_all_builtin_catalog_namespaces() -> None:
     assert len(rmx.defined_regions.natural_earth_v5_1_2.land_50) == 1
     assert len(rmx.defined_regions.natural_earth_v5_1_2.ocean_basins_50) == 117
     assert len(rmx.defined_regions.natural_earth_v5_1_2.us_states_50) == 51
-

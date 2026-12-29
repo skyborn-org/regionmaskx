@@ -26,9 +26,21 @@ STATIC_ROOT_FILES = ("index.html", "atlas.html", "styles.css", "app.js", ".nojek
 GUIDES: list[tuple[str, str, Path]] = [
     ("overview", "Overview & Quickstart", DOCS_DIR / "index.md"),
     ("migration", "Migrating from regionmask", DOCS_DIR / "migration.md"),
-    ("unstructured-and-healpix", "Curvilinear, Unstructured & HEALPix", DOCS_DIR / "unstructured_and_healpix.md"),
-    ("china-boundaries-and-packs", "China Boundaries, Packs & Cartography", DOCS_DIR / "china_boundaries_and_packs.md"),
-    ("data-packs-and-release", "xarray Accessor, Data Packs & Release", DOCS_DIR / "data_packs_and_release.md"),
+    (
+        "unstructured-and-healpix",
+        "Curvilinear, Unstructured & HEALPix",
+        DOCS_DIR / "unstructured_and_healpix.md",
+    ),
+    (
+        "china-boundaries-and-packs",
+        "China Boundaries, Packs & Cartography",
+        DOCS_DIR / "china_boundaries_and_packs.md",
+    ),
+    (
+        "data-packs-and-release",
+        "xarray Accessor, Data Packs & Release",
+        DOCS_DIR / "data_packs_and_release.md",
+    ),
     ("benchmarks", "Benchmarks", DOCS_DIR / "benchmarks.md"),
     ("architecture", "Architecture", REPO_ROOT / "ARCHITECTURE.md"),
 ]
@@ -145,9 +157,7 @@ def _generate_guides(docs_root: Path) -> list[tuple[str, str]]:
     for svg_path in (DOCS_DIR / "assets").glob("*.svg"):
         shutil.copy2(svg_path, assets_dst / svg_path.name)
 
-    known_slugs: dict[str, str] = {
-        src_path.name: slug for slug, _title, src_path in GUIDES
-    }
+    known_slugs: dict[str, str] = {src_path.name: slug for slug, _title, src_path in GUIDES}
     known_slugs["ARCHITECTURE.md"] = "architecture"
 
     nav_entries: list[tuple[str, str]] = []

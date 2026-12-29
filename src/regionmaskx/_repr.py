@@ -115,9 +115,7 @@ def render_html_card(
     subtitle: str | None = None,
     badges: Iterable[str] = (),
     fields: Sequence[tuple[str, Any]] = (),
-    sections: Sequence[
-        tuple[str, Sequence[str], Sequence[Sequence[tuple[Any, bool]]], int, str]
-    ] = (),
+    sections: Sequence[tuple[str, Sequence[str], Sequence[Sequence[tuple[Any, bool]]], int, str]] = (),
 ) -> str:
     """Render a scoped, theme-aware, HTML-escaped inspection card.
 

@@ -58,15 +58,9 @@ def import_optional_dependency(
         root = module_name.split(".", 1)[0]
         install_cmd = format_install_command(root, extra=extra)
         if feature:
-            msg = (
-                f"{root} is required for {feature}. "
-                f"Install it with `{install_cmd}`."
-            )
+            msg = f"{root} is required for {feature}. Install it with `{install_cmd}`."
         else:
-            msg = (
-                f"{root} is required for this operation. "
-                f"Install it with `{install_cmd}`."
-            )
+            msg = f"{root} is required for this operation. Install it with `{install_cmd}`."
         raise ImportError(msg) from exc
 
 

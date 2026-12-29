@@ -114,9 +114,7 @@ def _load_dataset(
             overlay = base / "overlay.rmx.zst"
             if overlay.is_file():
                 try:
-                    reg = Regions.from_pack(
-                        overlay, dataset_id=ds_id, name=display_name, overlap=overlap
-                    )
+                    reg = Regions.from_pack(overlay, dataset_id=ds_id, name=display_name, overlap=overlap)
                     _CACHE[cache_key] = reg
                     return reg
                 except KeyError:
@@ -130,7 +128,8 @@ def _load_dataset(
             reg = Regions(
                 prep,
                 name=display_name,
-                source=fallback_source or f"regionmaskx built-in ({ds_id} v{meta.get('upstream_version', '?')})",
+                source=fallback_source
+                or f"regionmaskx built-in ({ds_id} v{meta.get('upstream_version', '?')})",
                 overlap=overlap,
                 crs=str(meta.get("crs", "EPSG:4326")),
                 metadata=cols,
@@ -323,9 +322,7 @@ class _DefinedRegions:
     def __init__(self) -> None:
         self.ar6 = _AR6Namespace()
         self.natural_earth_v5_1_2 = _NaturalEarthVersionNamespace("v5_1_2")
-        self.natural_earth_v5_0_0 = _NaturalEarthVersionNamespace(
-            "v5_0_0", fallback_version=("v5_1_2",)
-        )
+        self.natural_earth_v5_0_0 = _NaturalEarthVersionNamespace("v5_0_0", fallback_version=("v5_1_2",))
         self.natural_earth_v4_1_0 = _NaturalEarthVersionNamespace(
             "v4_1_0", fallback_version=("v5_0_0", "v5_1_2")
         )
@@ -408,8 +405,7 @@ class _DefinedRegions:
                 except KeyError:
                     pass
         raise AttributeError(
-            f"'defined_regions' has no dataset or provider {name!r}; "
-            f"registered providers: {list_providers()}"
+            f"'defined_regions' has no dataset or provider {name!r}; registered providers: {list_providers()}"
         )
 
     def __repr__(self) -> str:
@@ -439,9 +435,7 @@ class _DefinedRegions:
         ]
         providers = list_providers()
         badges = [f"{len(builtin_rows)} built-in"]
-        sections: list[
-            tuple[str, Sequence[str], Sequence[Sequence[tuple[Any, bool]]], int, str]
-        ] = [
+        sections: list[tuple[str, Sequence[str], Sequence[Sequence[tuple[Any, bool]]], int, str]] = [
             (
                 "Built-in Datasets & Namespaces",
                 ("name", "kind", "description"),
@@ -454,9 +448,7 @@ class _DefinedRegions:
             badges.append(f"{len(providers)} providers")
             max_rows = max(1, int(get_options()["display_max_rows"]))
             prov_rows = [((p, True), ("provider", False)) for p in providers[:max_rows]]
-            sections.append(
-                ("Custom Providers", ("name", "kind"), prov_rows, len(providers), "providers")
-            )
+            sections.append(("Custom Providers", ("name", "kind"), prov_rows, len(providers), "providers"))
         return render_html_card(
             "regionmaskx.defined_regions",
             badges=badges,

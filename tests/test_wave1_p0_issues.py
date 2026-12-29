@@ -152,13 +152,21 @@ def test_reduce_multi_and_regional_stats_single_pass() -> None:
     assert isinstance(stats_xr, xr.Dataset)
     assert set(stats_xr.data_vars) == {"mean", "std", "var", "min", "max", "count", "median", "q90"}
     assert np.allclose(stats_xr["mean"].values, plan.mean(da, min_valid_frac=0.5).values, equal_nan=True)
-    assert np.allclose(stats_xr["std"].values, plan.std(da, ddof=1, min_valid_frac=0.5).values, equal_nan=True)
-    assert np.allclose(stats_xr["var"].values, plan.var(da, ddof=1, min_valid_frac=0.5).values, equal_nan=True)
+    assert np.allclose(
+        stats_xr["std"].values, plan.std(da, ddof=1, min_valid_frac=0.5).values, equal_nan=True
+    )
+    assert np.allclose(
+        stats_xr["var"].values, plan.var(da, ddof=1, min_valid_frac=0.5).values, equal_nan=True
+    )
     assert np.allclose(stats_xr["min"].values, plan.min(da, min_valid_frac=0.5).values, equal_nan=True)
     assert np.allclose(stats_xr["max"].values, plan.max(da, min_valid_frac=0.5).values, equal_nan=True)
     assert np.allclose(stats_xr["count"].values, plan.count(da, min_valid_frac=0.5).values, equal_nan=True)
-    assert np.allclose(stats_xr["median"].values, plan.quantile(da, 0.5, min_valid_frac=0.5).values, equal_nan=True)
-    assert np.allclose(stats_xr["q90"].values, plan.quantile(da, 0.9, min_valid_frac=0.5).values, equal_nan=True)
+    assert np.allclose(
+        stats_xr["median"].values, plan.quantile(da, 0.5, min_valid_frac=0.5).values, equal_nan=True
+    )
+    assert np.allclose(
+        stats_xr["q90"].values, plan.quantile(da, 0.9, min_valid_frac=0.5).values, equal_nan=True
+    )
 
     # Regions.regional_stats + _OneRegion.regional_stats + NumPy dict output
     reg_stats = regs.regional_stats(da, weights="cos_lat", stats=specs, ddof=1, min_valid_frac=0.5)
@@ -168,7 +176,9 @@ def test_reduce_multi_and_regional_stats_single_pass() -> None:
     np_stats = plan.stats(arr.astype(np.float32), ["mean", "p95"], min_valid_frac=0.5)
     assert isinstance(np_stats, dict)
     assert np.allclose(np_stats["mean"], stats_xr["mean"].values, rtol=1e-5, equal_nan=True)
-    assert np.allclose(np_stats["p95"], plan.quantile(arr, 0.95, min_valid_frac=0.5), rtol=1e-5, equal_nan=True)
+    assert np.allclose(
+        np_stats["p95"], plan.quantile(arr, 0.95, min_valid_frac=0.5), rtol=1e-5, equal_nan=True
+    )
 
     # Dataset input prefixes variable names
     ds = xr.Dataset({"tas": da, "pr": da * 2.0})
@@ -333,9 +343,7 @@ def test_core_subpackage_shims_and_strict_lazy_imports() -> None:
     root = Path(__file__).resolve().parents[1]
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env["PYTHONPATH"] = str(root / "src") + (
-        os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
-    )
+    env["PYTHONPATH"] = str(root / "src") + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     code = (
         "import sys; sys.dont_write_bytecode = True; "
         "import regionmaskx; "

@@ -258,9 +258,7 @@ def test_geoparquet_polars_optional_issue_37(tmp_path: Path) -> None:
             ],
         }
     )
-    regs = Regions.from_geoarrow(
-        df, geom_col="geometry", number_col="id", name_col="name", abbrev_col="abbr"
-    )
+    regs = Regions.from_geoarrow(df, geom_col="geometry", number_col="id", name_col="name", abbrev_col="abbr")
     assert regs.numbers == [5, 6]
     assert list(regs.mask(np.array([4.0, 16.0]), np.array([4.0]))[0]) == [5, 6]
 
@@ -511,9 +509,7 @@ def test_mask_points_nearest_and_assign_regions_issue_40() -> None:
     assert np.all(np.isnan(strict_d[1:]))
 
     # 0.5 deg at lat=5 is ~55.38 km; 0.2 deg is ~22.15 km
-    near, near_d = regs.nearest_region(
-        lons, lats, max_distance_km=60.0, return_distance=True
-    )
+    near, near_d = regs.nearest_region(lons, lats, max_distance_km=60.0, return_distance=True)
     assert list(near) == [1, 1, 2, -1, -1]
     assert near_d[0] == 0.0
     assert 40.0 < near_d[1] < 60.0
@@ -636,7 +632,9 @@ def test_reduction_plan_save_load_mmap_and_bitpacked_compile_issue_41(tmp_path: 
         assert np.allclose(loaded.skew(data).values, plan.skew(data).values, equal_nan=True)
         assert np.allclose(loaded.kurtosis(data).values, plan.kurtosis(data).values, equal_nan=True)
         assert np.allclose(loaded.argmax(data)["lon"].values, plan.argmax(data)["lon"].values, equal_nan=True)
-        assert np.allclose(loaded.argmin(data)["index"].values, plan.argmin(data)["index"].values, equal_nan=True)
+        assert np.allclose(
+            loaded.argmin(data)["index"].values, plan.argmin(data)["index"].values, equal_nan=True
+        )
 
     # Corruption detection via BLAKE3 checksum & truncation
     raw = bytearray(rmxp_path.read_bytes())

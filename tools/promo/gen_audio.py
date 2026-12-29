@@ -39,7 +39,9 @@ def _clamp16(x: float) -> int:
     return int(round(x * 32767.0))
 
 
-def _add_marimba(left: array, right: array, t0: float, freq: float, pan: float = 0.5, gain: float = 0.22) -> None:
+def _add_marimba(
+    left: array, right: array, t0: float, freq: float, pan: float = 0.5, gain: float = 0.22
+) -> None:
     """Warm resonant marimba / wooden bar tone with fast mallet transient."""
     s0 = int(t0 * SAMPLE_RATE)
     dur_s = 0.52
@@ -57,7 +59,9 @@ def _add_marimba(left: array, right: array, t0: float, freq: float, pan: float =
         right[i] += sig * pan * 1.28
 
 
-def _add_pluck_synth(left: array, right: array, t0: float, freq: float, pan: float = 0.5, gain: float = 0.14) -> None:
+def _add_pluck_synth(
+    left: array, right: array, t0: float, freq: float, pan: float = 0.5, gain: float = 0.14
+) -> None:
     """Crisp bright editorial plucked synth (glassy fifths + soft decay)."""
     s0 = int(t0 * SAMPLE_RATE)
     s1 = min(NUM_SAMPLES, int((t0 + 0.36) * SAMPLE_RATE))
@@ -66,10 +70,14 @@ def _add_pluck_synth(left: array, right: array, t0: float, freq: float, pan: flo
         attack = 1.0 - math.exp(-dt * 650.0)
         env = attack * math.exp(-dt * 11.5)
         sig = (
-            math.sin(2.0 * math.pi * freq * dt) * 0.65
-            + math.sin(2.0 * math.pi * (freq * 2.0) * dt) * 0.24
-            + math.sin(2.0 * math.pi * (freq * 3.0) * dt) * 0.08
-        ) * env * gain
+            (
+                math.sin(2.0 * math.pi * freq * dt) * 0.65
+                + math.sin(2.0 * math.pi * (freq * 2.0) * dt) * 0.24
+                + math.sin(2.0 * math.pi * (freq * 3.0) * dt) * 0.08
+            )
+            * env
+            * gain
+        )
         left[i] += sig * (1.0 - pan) * 1.25
         right[i] += sig * pan * 1.25
 
@@ -110,7 +118,9 @@ def _add_warm_pad(
         right[i] += val_r * env * n_inv
 
 
-def _add_warm_bass(left: array, right: array, t0: float, freq: float, dur_s: float, gain: float = 0.20) -> None:
+def _add_warm_bass(
+    left: array, right: array, t0: float, freq: float, dur_s: float, gain: float = 0.20
+) -> None:
     """Round upright/warm-synth bass note (clean fundamental + soft 2nd harmonic)."""
     s0 = int(t0 * SAMPLE_RATE)
     s1 = min(NUM_SAMPLES, int((t0 + dur_s) * SAMPLE_RATE))
@@ -121,9 +131,13 @@ def _add_warm_bass(left: array, right: array, t0: float, freq: float, dur_s: flo
         if rem < 0.015:
             env *= max(0.0, rem / 0.015)
         sig = (
-            math.sin(2.0 * math.pi * freq * dt) * 0.78
-            + math.sin(2.0 * math.pi * (freq * 2.0) * dt) * math.exp(-dt * 7.0) * 0.22
-        ) * env * gain
+            (
+                math.sin(2.0 * math.pi * freq * dt) * 0.78
+                + math.sin(2.0 * math.pi * (freq * 2.0) * dt) * math.exp(-dt * 7.0) * 0.22
+            )
+            * env
+            * gain
+        )
         left[i] += sig
         right[i] += sig
 
@@ -143,7 +157,9 @@ def _add_soft_pulse_kick(left: array, right: array, t0: float, gain: float = 0.4
         right[i] += sig
 
 
-def _add_woodblock_tick(left: array, right: array, t0: float, freq: float = 1180.0, pan: float = 0.5, gain: float = 0.09) -> None:
+def _add_woodblock_tick(
+    left: array, right: array, t0: float, freq: float = 1180.0, pan: float = 0.5, gain: float = 0.09
+) -> None:
     """Crisp precision woodblock / tick accent."""
     s0 = int(t0 * SAMPLE_RATE)
     s1 = min(NUM_SAMPLES, s0 + int(0.055 * SAMPLE_RATE))
@@ -151,9 +167,10 @@ def _add_woodblock_tick(left: array, right: array, t0: float, freq: float = 1180
         dt = (i - s0) / SAMPLE_RATE
         env = (1.0 - math.exp(-dt * 1800.0)) * math.exp(-dt * 68.0)
         sig = (
-            math.sin(2.0 * math.pi * freq * dt) * 0.72
-            + math.sin(2.0 * math.pi * (freq * 1.48) * dt) * 0.28
-        ) * env * gain
+            (math.sin(2.0 * math.pi * freq * dt) * 0.72 + math.sin(2.0 * math.pi * (freq * 1.48) * dt) * 0.28)
+            * env
+            * gain
+        )
         left[i] += sig * (1.0 - pan) * 1.2
         right[i] += sig * pan * 1.2
 
@@ -183,10 +200,14 @@ def _add_editorial_chime(left: array, right: array, t0: float, freq: float, gain
         dt = (i - s0) / SAMPLE_RATE
         env = (1.0 - math.exp(-dt * 850.0)) * math.exp(-dt * 4.5)
         sig = (
-            math.sin(2.0 * math.pi * freq * dt) * 0.68
-            + math.sin(2.0 * math.pi * (freq * 2.0) * dt) * 0.24
-            + math.sin(2.0 * math.pi * (freq * 3.0) * dt) * 0.08
-        ) * env * gain
+            (
+                math.sin(2.0 * math.pi * freq * dt) * 0.68
+                + math.sin(2.0 * math.pi * (freq * 2.0) * dt) * 0.24
+                + math.sin(2.0 * math.pi * (freq * 3.0) * dt) * 0.08
+            )
+            * env
+            * gain
+        )
         left[i] += sig * 0.94
         right[i] += sig * 1.06
 
@@ -205,13 +226,13 @@ def render_soundtrack(out_path: Path) -> None:
         73.42,  # Bar 1: D2  (Act 1 Stack Hint)
         98.00,  # Bar 2: G2  (Transition into Act 2 Explosion at 4.50s)
         98.00,  # Bar 3: G2  (Act 2 Curvilinear Tripolar morph)
-        123.47, # Bar 4: B2  (Act 2 HEALPix + 8x8 tile sweep)
-        110.00, # Bar 5: A2  (Act 2 ReductionPlan streaming)
+        123.47,  # Bar 4: B2  (Act 2 HEALPix + 8x8 tile sweep)
+        110.00,  # Bar 5: A2  (Act 2 ReductionPlan streaming)
         98.00,  # Bar 6: G2  (Act 3 Fused plate compression at 11.50s)
-        110.00, # Bar 7: A2  (Act 3 Benchmark bars)
-        146.83, # Bar 8: D3  (Act 3 2,070x & 27.2x climax)
+        110.00,  # Bar 7: A2  (Act 3 Benchmark bars)
+        146.83,  # Bar 8: D3  (Act 3 2,070x & 27.2x climax)
         98.00,  # Bar 9: G2  (Act 4 Migration card at 17.50s)
-        110.00, # Bar 10: A2 (Act 4 CTA cards)
+        110.00,  # Bar 10: A2 (Act 4 CTA cards)
         73.42,  # Bar 11: D2 (Act 4 Seamless loop bookend settle)
     ]
 
@@ -224,8 +245,8 @@ def render_soundtrack(out_path: Path) -> None:
         7: (220.00, 277.18, 329.63, 440.00),  # A major
         8: (293.66, 369.99, 440.00, 587.33),  # D major bright lift
         9: (246.94, 293.66, 369.99, 493.88),  # Gmaj7
-        10: (220.00, 277.18, 329.63, 493.88), # A9sus4
-        11: (293.66, 369.99, 440.00, 554.37), # Dmaj7/9 loop resolution
+        10: (220.00, 277.18, 329.63, 493.88),  # A9sus4
+        11: (293.66, 369.99, 440.00, 554.37),  # Dmaj7/9 loop resolution
     }
 
     for bar_idx, freqs in chords.items():
@@ -259,7 +280,14 @@ def render_soundtrack(out_path: Path) -> None:
 
                 # Precision woodblock tick on offbeats during Act 2 & Act 3
                 if 2 <= bar <= 9 and sub == 2 and (b_in_bar in (1, 3)):
-                    _add_woodblock_tick(left, right, st, freq=1240.0 if b_in_bar == 1 else 1480.0, pan=0.65 if b_in_bar == 1 else 0.35, gain=0.07)
+                    _add_woodblock_tick(
+                        left,
+                        right,
+                        st,
+                        freq=1240.0 if b_in_bar == 1 else 1480.0,
+                        pan=0.65 if b_in_bar == 1 else 0.35,
+                        gain=0.07,
+                    )
 
                 # Marimba melodic ostinato (eighth-note subdivisions)
                 if sub in (0, 2) and beat_idx <= 45:
@@ -283,10 +311,10 @@ def render_soundtrack(out_path: Path) -> None:
                 _add_warm_bass(left, right, t + BEAT * 0.5, root * 1.5, BEAT * 0.42, gain=0.14)
 
     # Exact act-boundary chimes aligned to the 4-act visual transitions
-    _add_editorial_chime(left, right, 0.00, 1174.66, gain=0.14)   # Act 1 Gallery opener (D6)
-    _add_editorial_chime(left, right, 4.50, 987.77, gain=0.18)    # Act 2 Hero 4-layer explosion (B5)
-    _add_editorial_chime(left, right, 6.80, 1174.66, gain=0.15)   # Act 2 Curvilinear Tripolar morph (D6)
-    _add_editorial_chime(left, right, 9.00, 1318.51, gain=0.16)   # Act 2 HEALPix + 8x8 tile sweep (E6)
+    _add_editorial_chime(left, right, 0.00, 1174.66, gain=0.14)  # Act 1 Gallery opener (D6)
+    _add_editorial_chime(left, right, 4.50, 987.77, gain=0.18)  # Act 2 Hero 4-layer explosion (B5)
+    _add_editorial_chime(left, right, 6.80, 1174.66, gain=0.15)  # Act 2 Curvilinear Tripolar morph (D6)
+    _add_editorial_chime(left, right, 9.00, 1318.51, gain=0.16)  # Act 2 HEALPix + 8x8 tile sweep (E6)
     _add_editorial_chime(left, right, 11.50, 1479.98, gain=0.20)  # Act 3 Fused plate compression (F#6)
     _add_editorial_chime(left, right, 14.06, 1760.00, gain=0.18)  # Act 3 2,070x benchmark highlight (A6)
     _add_editorial_chime(left, right, 17.50, 1174.66, gain=0.17)  # Act 4 One-line migration card (D6)
