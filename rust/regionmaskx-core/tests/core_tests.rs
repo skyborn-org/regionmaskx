@@ -3103,11 +3103,19 @@ fn test_mask_points_and_nearest_region_coastal_snapping() {
         parallel: false,
         ..Default::default()
     };
+    // Spherical snapping operates on S^2 (inherently periodic mod 360 deg), so (-179.5, 5.0)
+    // still matches Region 1 (~166 km) even when wrap_lon=false; planar mode does not wrap.
     let (idx_nowrap, dist_nowrap) = regions
         .mask_points_i32_with_distance(&[-179.5], &[5.0], false, Some(200.0), false, opts_nowrap)
         .unwrap();
-    assert_eq!(idx_nowrap[0], -1);
-    assert!(dist_nowrap[0].is_nan());
+    assert_eq!(idx_nowrap[0], 1);
+    assert!(dist_nowrap[0] > 155.0 && dist_nowrap[0] < 175.0);
+
+    let (idx_planar_nowrap, dist_planar_nowrap) = regions
+        .mask_points_i32_with_distance(&[-179.5], &[5.0], false, Some(10.0), true, opts_nowrap)
+        .unwrap();
+    assert_eq!(idx_planar_nowrap[0], -1);
+    assert!(dist_planar_nowrap[0].is_nan());
 }
 
 #[test]
@@ -3773,14 +3781,19 @@ fn test_bnb_nearest_boundary_matches_brute_force_planar_and_spherical() {
 
 #[test]
 fn test_bnb_spherical_nowrap_antimeridian_polar_caps_and_tie_breaking() {
-    // 1. Spherical wrap_lon=false across the antimeridian:
-    //    Region 0 at [170, 179] x [0, 10]; query at (-179.5, 5.0) is 1.5 deg (~166 km) across seam
-    //    when wrap_lon=true, but must NOT wrap within 200 km when wrap_lon=false.
+    // 1. Spherical wrap_lon=false across the antimeridian matches S^2 brute-force:
+    //    Region 0 at [170, 179] x [0, 10] is ~166.2 km from (-179.5, 5.0) on the unit sphere,
+    //    while Region 1 at [-160, -150] x [0, 10] is ~2,160 km away.
     let mut am_builder = RegionArenaBuilder::new();
-    let rx = [170.0, 179.0, 179.0, 170.0];
-    let ry = [0.0, 0.0, 10.0, 10.0];
+    let r0_x = [170.0, 179.0, 179.0, 170.0];
+    let r0_y = [0.0, 0.0, 10.0, 10.0];
+    let r1_x = [-160.0, -150.0, -150.0, -160.0];
+    let r1_y = [0.0, 0.0, 10.0, 10.0];
     am_builder
-        .push_region(0, "East", "E", None, &[(&rx, &ry, vec![])])
+        .push_region(0, "East", "E", None, &[(&r0_x, &r0_y, vec![])])
+        .unwrap();
+    am_builder
+        .push_region(1, "West", "W", None, &[(&r1_x, &r1_y, vec![])])
         .unwrap();
     let am_regions = PreparedRegions::new(am_builder.build()).unwrap();
 
@@ -3789,22 +3802,29 @@ fn test_bnb_spherical_nowrap_antimeridian_polar_caps_and_tie_breaking() {
         parallel: false,
         ..Default::default()
     };
-    let (idx_nw, dist_nw) = am_regions
-        .mask_points_i32_with_distance(&[-179.5], &[5.0], false, Some(200.0), false, opts_nowrap)
-        .unwrap();
-    assert_eq!(idx_nw[0], -1);
-    assert!(dist_nw[0].is_nan());
-
     let opts_wrap = MaskOptions {
         wrap_lon: true,
         parallel: false,
         ..Default::default()
     };
-    let (idx_w, dist_w) = am_regions
-        .mask_points_i32_with_distance(&[-179.5], &[5.0], false, Some(200.0), false, opts_wrap)
-        .unwrap();
-    assert_eq!(idx_w[0], 0);
-    assert!(dist_w[0] > 155.0 && dist_w[0] < 175.0);
+
+    let (bf_idx, bf_d) = brute_force_nearest_boundary(&am_regions, -179.5, 5.0, None, false);
+    assert_eq!(bf_idx, 0);
+    assert!(bf_d > 160.0 && bf_d < 170.0);
+
+    for opts in [opts_nowrap, opts_wrap] {
+        let (idx_unb, dist_unb) = am_regions
+            .mask_points_i32_with_distance(&[-179.5], &[5.0], true, None, false, opts)
+            .unwrap();
+        assert_eq!(idx_unb[0], bf_idx);
+        assert_eq!((dist_unb[0] - bf_d).abs(), 0.0);
+
+        let (idx_bnd, dist_bnd) = am_regions
+            .mask_points_i32_with_distance(&[-179.5], &[5.0], false, Some(200.0), false, opts)
+            .unwrap();
+        assert_eq!(idx_bnd[0], bf_idx);
+        assert_eq!((dist_bnd[0] - bf_d).abs(), 0.0);
+    }
 
     // 2. Polar caps (North and South) + mid-latitude polygon: exact agreement with brute-force.
     let mut polar_builder = RegionArenaBuilder::new();
@@ -3894,4 +3914,273 @@ fn test_bnb_spherical_nowrap_antimeridian_polar_caps_and_tie_breaking() {
     let expected_km =
         regionmaskx_core::spherical_point_to_segment_km(0.0, 0.0, 10.0, -5.0, 10.0, 5.0);
     assert!((t_dist_s[0] - expected_km).abs() <= 1e-9);
+}
+
+#[test]
+fn test_spherical_great_circle_bulge_pruning_exactness() {
+    // Top edge (0, 60) -> (60, 60) bulges poleward along its minor great-circle arc to
+    // atan(tan(60 deg) / cos(30 deg)) ~= 63.4349488 deg N (+382 km north of planar max_lat=60).
+    let apex_lat = (60.0_f64.to_radians().tan() / 30.0_f64.to_radians().cos())
+        .atan()
+        .to_degrees();
+    let q_lon = [30.0];
+    let q_lat = [apex_lat];
+
+    // Verify both simple (4-edge) and multi-block (>32-edge) polygon representations.
+    for subdivide_bottom in [false, true] {
+        let mut r0_x = vec![0.0];
+        let mut r0_y = vec![50.0];
+        if subdivide_bottom {
+            for k in 1..40 {
+                r0_x.push(60.0 * (k as f64) / 40.0);
+                r0_y.push(50.0);
+            }
+        }
+        r0_x.extend_from_slice(&[60.0, 60.0, 0.0]);
+        r0_y.extend_from_slice(&[50.0, 60.0, 60.0]);
+
+        let mut single_b = RegionArenaBuilder::new();
+        single_b
+            .push_region(0, "WideHighLat", "WH", None, &[(&r0_x, &r0_y, vec![])])
+            .unwrap();
+        let single_regions = PreparedRegions::new(single_b.build()).unwrap();
+
+        let mut compete_b = RegionArenaBuilder::new();
+        compete_b
+            .push_region(0, "WideHighLat", "WH", None, &[(&r0_x, &r0_y, vec![])])
+            .unwrap();
+        // Competing region ~100 km north of the great-circle apex.
+        let r1_x = [29.0, 31.0, 31.0, 29.0];
+        let r1_y = [64.35, 64.35, 65.0, 65.0];
+        compete_b
+            .push_region(1, "NorthDecoy", "ND", None, &[(&r1_x, &r1_y, vec![])])
+            .unwrap();
+        let compete_regions = PreparedRegions::new(compete_b.build()).unwrap();
+
+        for wrap_lon in [true, false] {
+            let opts = MaskOptions {
+                wrap_lon,
+                parallel: false,
+                ..Default::default()
+            };
+            // (a) Thresholded query with max_distance = Some(200.0) must not prune the bulge.
+            let (s_idx, s_dist) = single_regions
+                .mask_points_i32_with_distance(&q_lon, &q_lat, false, Some(200.0), false, opts)
+                .unwrap();
+            assert_eq!(s_idx[0], 0);
+            assert!(
+                s_dist[0] < 1e-6,
+                "expected ~0 km at great-circle apex, got {}",
+                s_dist[0]
+            );
+
+            // (b) Competing decoy region under both max_distance=None and Some(200.0) must select Region 0.
+            let (c_idx_unb, c_dist_unb) = compete_regions
+                .mask_points_i32_with_distance(&q_lon, &q_lat, true, None, false, opts)
+                .unwrap();
+            assert_eq!(c_idx_unb[0], 0);
+            assert!(c_dist_unb[0] < 1e-6);
+
+            let (c_idx_bnd, c_dist_bnd) = compete_regions
+                .mask_points_i32_with_distance(&q_lon, &q_lat, false, Some(200.0), false, opts)
+                .unwrap();
+            assert_eq!(c_idx_bnd[0], 0);
+            assert!(c_dist_bnd[0] < 1e-6);
+        }
+    }
+}
+
+fn great_circle_midpoint_deg(lon0: f64, lat0: f64, lon1: f64, lat1: f64) -> (f64, f64) {
+    let to_u = |lon: f64, lat: f64| -> [f64; 3] {
+        let phi = lat.to_radians();
+        let lam = lon.to_radians();
+        [phi.cos() * lam.cos(), phi.cos() * lam.sin(), phi.sin()]
+    };
+    let a = to_u(lon0, lat0);
+    let b = to_u(lon1, lat1);
+    let s = [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+    let norm = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt();
+    let u = [s[0] / norm, s[1] / norm, s[2] / norm];
+    (
+        u[1].atan2(u[0]).to_degrees(),
+        u[2].clamp(-1.0, 1.0).asin().to_degrees(),
+    )
+}
+
+#[test]
+fn test_spherical_wide_dlon_high_latitude_and_polar_brute_force_parity() {
+    let mut builder = RegionArenaBuilder::new();
+    let specs: &[(f64, f64, f64, f64, bool)] = &[
+        // (lon0, dlon, lat_edge, lat_other, subdivide_other)
+        (-10.0, 10.0, 45.0, 40.0, false),
+        (10.0, 60.0, 45.0, 38.0, true),
+        (-130.0, 120.0, 70.0, 62.0, false),
+        (5.0, 175.0, 70.0, 65.0, true),
+        (-170.0, 120.0, -85.0, -78.0, false),
+        (15.0, 175.0, -85.0, -80.0, true),
+        (140.0, 60.0, 70.0, 64.0, false),
+        (-60.0, 10.0, -85.0, -82.0, false),
+    ];
+
+    let mut q_lons = Vec::new();
+    let mut q_lats = Vec::new();
+    for (idx, &(lon0, dlon, lat_e, lat_o, subdiv)) in specs.iter().enumerate() {
+        let lon1 = lon0 + dlon;
+        let mut xs = vec![lon0];
+        let mut ys = vec![lat_o];
+        if subdiv {
+            for k in 1..36 {
+                xs.push(lon0 + dlon * (k as f64) / 36.0);
+                ys.push(lat_o);
+            }
+        }
+        xs.extend_from_slice(&[lon1, lon1, lon0]);
+        ys.extend_from_slice(&[lat_o, lat_e, lat_e]);
+        builder
+            .push_region(
+                idx as i32,
+                format!("Wide{idx}"),
+                format!("W{idx}"),
+                None,
+                &[(&xs, &ys, vec![])],
+            )
+            .unwrap();
+
+        // Exact great-circle midpoint and slight north/south/east/west perturbations.
+        let (mlon, mlat) = great_circle_midpoint_deg(lon0, lat_e, lon1, lat_e);
+        q_lons.extend_from_slice(&[mlon, mlon, mlon, lon0, lon1, mlon + 0.4, mlon - 0.4]);
+        q_lats.extend_from_slice(&[
+            mlat,
+            (mlat + 0.5).min(89.9),
+            (mlat - 0.5).max(-89.9),
+            lat_e,
+            lat_e,
+            mlat,
+            mlat,
+        ]);
+    }
+    // Add exact polar and global off-boundary probes.
+    q_lons.extend_from_slice(&[0.0, 90.0, -179.5, 179.5, -45.0, 120.0]);
+    q_lats.extend_from_slice(&[90.0, -90.0, 75.0, -86.0, 50.0, 0.0]);
+
+    let regions = PreparedRegions::new(builder.build()).unwrap();
+
+    for wrap_lon in [true, false] {
+        let opts = MaskOptions {
+            wrap_lon,
+            parallel: false,
+            ..Default::default()
+        };
+        let (strict_idx, _) = regions
+            .mask_points_i32_with_distance(&q_lons, &q_lats, false, None, false, opts)
+            .unwrap();
+        let (idx_unb, dist_unb) = regions
+            .mask_points_i32_with_distance(&q_lons, &q_lats, true, None, false, opts)
+            .unwrap();
+        let (idx_bnd, dist_bnd) = regions
+            .mask_points_i32_with_distance(&q_lons, &q_lats, false, Some(150.0), false, opts)
+            .unwrap();
+
+        let mut region_diffs = 0usize;
+        let mut max_abs_diff = 0.0_f64;
+        for i in 0..q_lons.len() {
+            if strict_idx[i] >= 0 {
+                assert_eq!(idx_unb[i], strict_idx[i]);
+                assert_eq!(dist_unb[i], 0.0);
+                continue;
+            }
+            let (bf_idx, bf_d) =
+                brute_force_nearest_boundary(&regions, q_lons[i], q_lats[i], None, false);
+            if idx_unb[i] != bf_idx {
+                region_diffs += 1;
+            }
+            max_abs_diff = max_abs_diff.max((dist_unb[i] - bf_d).abs());
+
+            let (bf_b_idx, bf_b_d) =
+                brute_force_nearest_boundary(&regions, q_lons[i], q_lats[i], Some(150.0), false);
+            if idx_bnd[i] != bf_b_idx {
+                region_diffs += 1;
+            }
+            if bf_b_idx >= 0 {
+                max_abs_diff = max_abs_diff.max((dist_bnd[i] - bf_b_d).abs());
+            } else {
+                assert!(dist_bnd[i].is_nan());
+            }
+        }
+        assert_eq!(
+            region_diffs, 0,
+            "expected 0 region diffs for wrap_lon={wrap_lon}"
+        );
+        assert_eq!(
+            max_abs_diff, 0.0,
+            "expected bit-exact distance parity for wrap_lon={wrap_lon}, got {max_abs_diff}"
+        );
+    }
+}
+
+#[test]
+fn test_spherical_antipodal_edge_endpoint_distance() {
+    // Direct standalone segment distance at both antipodal endpoints (equatorial and polar).
+    assert_eq!(
+        regionmaskx_core::spherical_point_to_segment_km(180.0, 0.0, 0.0, 0.0, 180.0, 0.0),
+        0.0
+    );
+    assert_eq!(
+        regionmaskx_core::spherical_point_to_segment_km(0.0, 0.0, 0.0, 0.0, 180.0, 0.0),
+        0.0
+    );
+    assert_eq!(
+        regionmaskx_core::spherical_point_to_segment_km(0.0, -90.0, 0.0, 90.0, 0.0, -90.0),
+        0.0
+    );
+    let dist_1deg =
+        regionmaskx_core::spherical_point_to_segment_km(179.0, 0.0, 0.0, 0.0, 180.0, 0.0);
+    assert!((dist_1deg - (PI / 180.0) * EARTH_RADIUS_KM).abs() < 1e-6);
+
+    // Polygon containing an exact antipodal edge (0, 0) -> (180, 0) queried at (180, 0),
+    // (-180, 0), and (0, 0). Under EdgeRule::Regionmask, points on the bottom edge y = 0
+    // are outside strict containment and exercise spherical B&B nearest-boundary snapping.
+    let mut builder = RegionArenaBuilder::new();
+    let xs = [0.0, 180.0, 90.0];
+    let ys = [0.0, 0.0, 10.0];
+    builder
+        .push_region(0, "AntipodalBase", "AB", None, &[(&xs, &ys, vec![])])
+        .unwrap();
+    let regions = PreparedRegions::new(builder.build()).unwrap();
+
+    let opts = MaskOptions {
+        wrap_lon: true,
+        parallel: false,
+        ..Default::default()
+    };
+    let (strict_idx, _) = regions
+        .mask_points_i32_with_distance(
+            &[180.0, -180.0, 0.0],
+            &[0.0, 0.0, 0.0],
+            false,
+            None,
+            false,
+            opts,
+        )
+        .unwrap();
+    assert_eq!(strict_idx, vec![-1, -1, -1]);
+
+    let (idx, dist) = regions
+        .mask_points_i32_with_distance(
+            &[180.0, -180.0, 0.0, 179.0],
+            &[0.0, 0.0, 0.0, -1.0],
+            true,
+            None,
+            false,
+            opts,
+        )
+        .unwrap();
+    assert_eq!(idx, vec![0, 0, 0, 0]);
+    assert_eq!(dist[0], 0.0);
+    // (-180, 0) and (180, 0) differ by 2*sin(pi)*R_earth ~= 1.56e-12 km in IEEE-754 f64.
+    assert!(dist[1] < 1e-11);
+    assert_eq!(dist[2], 0.0);
+    let (bf_idx, bf_d) = brute_force_nearest_boundary(&regions, 179.0, -1.0, None, false);
+    assert_eq!(idx[3], bf_idx);
+    assert_eq!((dist[3] - bf_d).abs(), 0.0);
 }
