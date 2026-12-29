@@ -105,6 +105,7 @@
     },
     dask: {
       code: [
+        'import numpy as np',
         'import dask.array as da',
         'import xarray as xr',
         'import regionmaskx as rmx',
@@ -209,12 +210,14 @@
       'nav.benchmarks': 'BENCHMARKS',
       'nav.code': 'CODE',
       'nav.ref': 'API & INSTALL',
+      'nav.docs': 'DOCS',
       'nav.atlas': 'ATLAS ↗',
       'eye.hero': '01 / REGIONMASKX',
       'eye.heroMeta': 'PURE RUST · ZERO GDAL/GEOS · V0.1.1',
       'hero.title': 'Spatial masks, <span class="accent">analytical &amp; fused</span> in pure Rust.',
       'hero.sub': 'Drop-in regionmask replacement for NumPy, xarray, Dask, and HEALPix grids—delivering exact spherical fractional overlap, 16 offline RMXR v2 datasets, and up to 2,070× faster fused zonal stats with zero GDAL or GEOS installs.',
       'hero.ctaInstall': 'PIP INSTALL REGIONMASKX',
+      'hero.ctaDocs': 'DOCUMENTATION →',
       'hero.ctaAtlas': 'ATLAS ↗',
       'hero.ctaGithub': 'VIEW ON GITHUB ↗',
       'hero.meta': 'APACHE-2.0 · &lt; 4 MIB WHEEL · MACOS · LINUX · WINDOWS',
@@ -282,6 +285,7 @@
       'get.pkgHead': 'PYTHON PACKAGE',
       'get.resHead': 'RESOURCES & LINKS',
       'get.resDesc': 'Browse source crates, architecture guides, upstream notices, and prebuilt release wheels on GitHub and PyPI.',
+      'get.docsBtn': 'DOCUMENTATION →',
       'get.repoBtn': 'GITHUB REPO ↗',
       'foot.copy': 'REGIONMASKX · APACHE-2.0 · SKYBORN-ORG',
       'foot.atlas': 'ATLAS ↗',
@@ -295,12 +299,14 @@
       'nav.benchmarks': '性能基准',
       'nav.code': '代码示例',
       'nav.ref': '接口与安装',
+      'nav.docs': '文档',
       'nav.atlas': '架构图谱 ↗',
       'eye.hero': '01 / REGIONMASKX',
       'eye.heroMeta': '纯 RUST 内核 · 零 GDAL/GEOS · V0.1.1',
       'hero.title': '气候空间掩膜，<span class="accent">纯 Rust 解析裁剪</span>。',
       'hero.sub': '面向 NumPy、xarray、Dask 与 HEALPix 的 regionmask 无缝替代品——零 GDAL/GEOS 依赖，内置 16 套 RMXR v2 离线数据集，精确球面面积分数裁剪，融合区域统计提速高达 2,070 倍。',
       'hero.ctaInstall': 'PIP INSTALL REGIONMASKX',
+      'hero.ctaDocs': '在线文档 →',
       'hero.ctaAtlas': '架构图谱 ↗',
       'hero.ctaGithub': '访问 GITHUB ↗',
       'hero.meta': 'APACHE-2.0 · &lt; 4 MIB 轮子 · MACOS · LINUX · WINDOWS',
@@ -368,6 +374,7 @@
       'get.pkgHead': 'PYTHON 安装包',
       'get.resHead': '文档与资源链接',
       'get.resDesc': '前往 PyPI 与 GitHub 查阅源码架构、许可证声明与预编译发行版。',
+      'get.docsBtn': '在线文档 →',
       'get.repoBtn': 'GITHUB 仓库 ↗',
       'foot.copy': 'REGIONMASKX · APACHE-2.0 · SKYBORN-ORG',
       'foot.atlas': '架构图谱 ↗',
@@ -1217,6 +1224,35 @@
     if (themeBtn) {
       themeBtn.addEventListener('click', function () {
         applyTheme(state.theme === 'dark' ? 'light' : 'dark');
+      });
+    }
+
+    var mobileNavBtn = document.getElementById('mobile-nav-toggle');
+    var primaryNav = document.getElementById('primary-nav');
+    if (mobileNavBtn && primaryNav) {
+      var setMobileNav = function (open) {
+        primaryNav.classList.toggle('is-open', open);
+        mobileNavBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+      };
+      mobileNavBtn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        setMobileNav(!primaryNav.classList.contains('is-open'));
+      });
+      primaryNav.addEventListener('click', function (e) {
+        if (e.target && e.target.closest && e.target.closest('a')) {
+          setMobileNav(false);
+        }
+      });
+      document.addEventListener('click', function (e) {
+        if (primaryNav.classList.contains('is-open') && !primaryNav.contains(e.target) && e.target !== mobileNavBtn) {
+          setMobileNav(false);
+        }
+      });
+      document.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape' && primaryNav.classList.contains('is-open')) {
+          setMobileNav(false);
+          mobileNavBtn.focus();
+        }
       });
     }
 

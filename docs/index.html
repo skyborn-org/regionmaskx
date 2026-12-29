@@ -32,13 +32,14 @@
         <a href="#regionmaskx" class="brand-cell" aria-label="regionmaskx home">
           <img src="assets/regionmaskx-logo.svg?v=0.1.1" alt="regionmaskx" width="26" height="26" />
         </a>
-        <nav class="topbar-nav" aria-label="Primary navigation">
+        <nav id="primary-nav" class="topbar-nav" aria-label="Primary navigation">
           <a href="#regionmaskx" class="nav-link hud-label is-active" data-section="regionmaskx" data-i18n="nav.hero">REGIONMASKX</a>
           <a href="#highlights" class="nav-link hud-label" data-section="highlights" data-i18n="nav.highlights">HIGHLIGHTS</a>
           <a href="#architecture" class="nav-link hud-label" data-section="architecture" data-i18n="nav.arch">ARCHITECTURE</a>
           <a href="#benchmarks" class="nav-link hud-label" data-section="benchmarks" data-i18n="nav.benchmarks">BENCHMARKS</a>
           <a href="#code" class="nav-link hud-label" data-section="code" data-i18n="nav.code">CODE</a>
           <a href="#reference" class="nav-link hud-label" data-section="reference" data-i18n="nav.ref">API &amp; INSTALL</a>
+          <a href="reference/" class="nav-link hud-label" data-i18n="nav.docs">DOCS</a>
           <a href="atlas.html" class="nav-link hud-label" data-i18n="nav.atlas">ATLAS ↗</a>
         </nav>
       </div>
@@ -55,6 +56,9 @@
           <span>GITHUB</span>
           <span aria-hidden="true">↗</span>
         </a>
+        <button type="button" id="mobile-nav-toggle" class="tool-btn mobile-nav-toggle" aria-label="Toggle navigation menu" aria-expanded="false" aria-controls="primary-nav" title="Menu">
+          <span aria-hidden="true">☰</span>
+        </button>
       </div>
     </div>
   </header>
@@ -85,6 +89,7 @@
 
           <div class="hero-actions" data-reveal>
             <a href="#reference" class="invert-block invert-block--primary hud-label" data-i18n="hero.ctaInstall">PIP INSTALL REGIONMASKX</a>
+            <a href="reference/" class="invert-block hud-label" data-i18n="hero.ctaDocs">DOCUMENTATION →</a>
             <a href="atlas.html" class="invert-block hud-label" data-i18n="hero.ctaAtlas">ATLAS ↗</a>
             <a href="https://github.com/skyborn-org/regionmaskx" class="invert-block hud-label" target="_blank" rel="noopener noreferrer" data-i18n="hero.ctaGithub">VIEW ON GITHUB ↗</a>
           </div>
@@ -374,26 +379,26 @@
             <div class="split-panel" data-reveal>
               <h3 class="split-panel__head hud-label" data-i18n="ref.apiHead">PUBLIC PYTHON API</h3>
               <div class="spec-list">
-                <div class="spec-row">
-                  <span class="spec-row__key">Regions &amp; _OneRegion</span>
+                <a class="spec-row spec-row--link" href="reference/api/regions/">
+                  <span class="spec-row__key">Regions &amp; _OneRegion →</span>
                   <span class="spec-row__val">mask(dtype=int16/float64/str, min_frac), mask_3D(drop, sparse, index_coords), mask_3D_frac, to_crs, plot, plot_regions</span>
-                </div>
-                <div class="spec-row">
-                  <span class="spec-row__key">Fused Reductions</span>
+                </a>
+                <a class="spec-row spec-row--link" href="reference/api/mask/">
+                  <span class="spec-row__key">Fused Reductions →</span>
                   <span class="spec-row__val">compile_reducer, ReductionPlan.from_mask_array, regional_{mean,sum,count,std,var,min,max,quantile}</span>
-                </div>
-                <div class="spec-row">
-                  <span class="spec-row__key">HEALPix &amp; Meshes</span>
+                </a>
+                <a class="spec-row spec-row--link" href="reference/guides/unstructured-and-healpix/">
+                  <span class="spec-row__key">HEALPix &amp; Meshes →</span>
                   <span class="spec-row__val">mask_healpix(nside, nest, cell_ids), healpix_centers, 2D curvilinear lon_b/lat_b, ICON/MPAS/UGRID</span>
-                </div>
-                <div class="spec-row">
-                  <span class="spec-row__key">Packs &amp; Ingestion</span>
+                </a>
+                <a class="spec-row spec-row--link" href="reference/api/defined/">
+                  <span class="spec-row__key">Packs &amp; Ingestion →</span>
                   <span class="spec-row__val">Regions.from_file(.shp/.geojson), from_pack, from_geodataframe, compile_pack, register_provider</span>
-                </div>
-                <div class="spec-row">
-                  <span class="spec-row__key">Cartography &amp; Diff</span>
+                </a>
+                <a class="spec-row spec-row--link" href="reference/api/plot/">
+                  <span class="spec-row__key">Cartography &amp; Diff →</span>
                   <span class="spec-row__val">clip_by_region, add_mini_axes, add_nine_dash_line, gcj02_to_wgs84, wgs84_to_gcj02, compare_regions</span>
-                </div>
+                </a>
               </div>
             </div>
 
@@ -441,9 +446,10 @@ pip install "regionmaskx[all]"        # all optional dependencies</code></pre>
                 Browse source crates, architecture guides, upstream notices, and prebuilt release wheels on GitHub and PyPI.
               </p>
               <div class="get-links">
-                <a href="https://pypi.org/project/regionmaskx/" class="invert-block invert-block--primary hud-label" target="_blank" rel="noopener noreferrer">PYPI ↗</a>
+                <a href="reference/" class="invert-block invert-block--primary hud-label" data-i18n="get.docsBtn">DOCUMENTATION →</a>
+                <a href="reference/guides/architecture/" class="invert-block hud-label">ARCHITECTURE GUIDE →</a>
+                <a href="https://pypi.org/project/regionmaskx/" class="invert-block hud-label" target="_blank" rel="noopener noreferrer">PYPI ↗</a>
                 <a href="https://github.com/skyborn-org/regionmaskx" class="invert-block hud-label" target="_blank" rel="noopener noreferrer" data-i18n="get.repoBtn">GITHUB REPO ↗</a>
-                <a href="https://github.com/skyborn-org/regionmaskx/blob/main/ARCHITECTURE.md" class="invert-block hud-label" target="_blank" rel="noopener noreferrer">ARCHITECTURE.MD ↗</a>
                 <a href="https://github.com/skyborn-org/regionmaskx/blob/main/LICENSE" class="invert-block hud-label" target="_blank" rel="noopener noreferrer">APACHE-2.0 ↗</a>
               </div>
             </div>
@@ -464,7 +470,7 @@ pip install "regionmaskx[all]"        # all optional dependencies</code></pre>
         <span class="hud-label" data-i18n="foot.copy">REGIONMASKX · APACHE-2.0 · SKYBORN-ORG</span>
         <div class="footer-links hud-label">
           <a href="atlas.html" data-i18n="foot.atlas">ATLAS ↗</a>
-          <a href="https://regionmaskx.readthedocs.io/en/latest/" target="_blank" rel="noopener noreferrer" data-i18n="foot.docs">DOCS</a>
+          <a href="reference/" data-i18n="foot.docs">DOCS</a>
           <a href="https://github.com/skyborn-org/regionmaskx" target="_blank" rel="noopener noreferrer">GITHUB</a>
           <a href="https://github.com/skyborn-org/regionmaskx/issues" target="_blank" rel="noopener noreferrer" data-i18n="foot.issues">ISSUES</a>
         </div>
