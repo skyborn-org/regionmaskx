@@ -417,5 +417,43 @@ class _DefinedRegions:
             f"natural_earth_v5_0_0, natural_earth_v4_1_0{extra}>"
         )
 
+    def _repr_html_(self) -> str:
+        from ._repr import render_html_card
+
+        builtin_rows = [
+            (("giorgi", True), ("dataset", False), ("Giorgi reference regions", False)),
+            (("srex", True), ("dataset", False), ("SREX reference regions", False)),
+            (("prudence", True), ("dataset", False), ("PRUDENCE European regions", False)),
+            (("climate_indices", True), ("dataset", False), ("NOAA/WMO Climate Indices", False)),
+            (("continents", True), ("dataset", False), ("World Continents (Natural Earth 110m)", False)),
+            (("htap", True), ("dataset", False), ("HTAP Tier-1 receptor regions", False)),
+            (("ar6", True), ("namespace", False), ("IPCC AR6 reference regions (all, land, ocean)", False)),
+            (("natural_earth", True), ("namespace", False), ("Natural Earth v5.1.2 (alias)", False)),
+            (("natural_earth_v5_1_2", True), ("namespace", False), ("Natural Earth v5.1.2 datasets", False)),
+            (("natural_earth_v5_0_0", True), ("namespace", False), ("Natural Earth v5.0.0 datasets", False)),
+            (("natural_earth_v4_1_0", True), ("namespace", False), ("Natural Earth v4.1.0 datasets", False)),
+        ]
+        providers = list_providers()
+        badges = [f"{len(builtin_rows)} built-in"]
+        sections: list[tuple[str, Sequence[str], Sequence[Sequence[tuple[Any, bool]]], int, str]] = [
+            (
+                "Built-in Datasets & Namespaces",
+                ("name", "kind", "description"),
+                builtin_rows,
+                len(builtin_rows),
+                "entries",
+            )
+        ]
+        if providers:
+            badges.append(f"{len(providers)} providers")
+            max_rows = max(1, int(get_options()["display_max_rows"]))
+            prov_rows = [((p, True), ("provider", False)) for p in providers[:max_rows]]
+            sections.append(("Custom Providers", ("name", "kind"), prov_rows, len(providers), "providers"))
+        return render_html_card(
+            "regionmaskx.defined_regions",
+            badges=badges,
+            sections=sections,
+        )
+
 
 defined_regions = _DefinedRegions()

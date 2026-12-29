@@ -147,13 +147,9 @@ def register_xarray_accessor(*, force: bool = False) -> None:
     ``import regionmaskx.xarray`` invokes this function automatically; bare
     ``import regionmaskx`` never imports ``xarray``.
     """
-    try:
-        import xarray as xr
-    except ImportError as exc:  # pragma: no cover
-        raise ImportError(
-            "xarray is required to register the '.rmx' accessor. "
-            "Install it with `pip install 'regionmaskx[xarray]'`."
-        ) from exc
+    from ._optional import import_optional_dependency
+
+    xr = import_optional_dependency("xarray", feature="registering the '.rmx' accessor")
 
     targets = (
         (xr.DataArray, xr.register_dataarray_accessor),
