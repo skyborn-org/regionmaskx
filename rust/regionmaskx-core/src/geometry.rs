@@ -1264,7 +1264,8 @@ pub fn repair_polygon_ring(lons: &[f64], lats: &[f64]) -> Vec<(Vec<f64>, Vec<f64
         }
         pts.push((x, y));
     }
-    if pts.len() >= 3 && pts_close(pts[0], pts[pts.len() - 1]) {
+    let closed_dup = pts.len() >= 3 && pts_close(pts[0], pts[pts.len() - 1]);
+    if closed_dup {
         pts.pop();
     }
     if pts.len() < 3 {
@@ -1356,10 +1357,35 @@ pub fn repair_polygon_ring(lons: &[f64], lats: &[f64]) -> Vec<(Vec<f64>, Vec<f64
         && !touch_split
         && !any_cross_split
         && all_simple.len() == 1
-        && pts.len() == raw_xs.len()
-        && pts.len() == lons.len()
+        && all_simple[0].0.len() == raw_xs.len()
+        && raw_xs.len() + usize::from(closed_dup) == lons.len()
     {
         return vec![(raw_xs, raw_ys)];
+    }
+
+    // Keep repaired geographic rings within [-360, 360] so unwrapped [0, 360] seam-crossing
+    // polygons (e.g. [350, 370]) are never misclassified as projected coordinates.
+    if had_antimeridian {
+        for (xs, _) in &mut all_simple {
+            let mut min_x = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            for &x in xs.iter() {
+                if x < min_x {
+                    min_x = x;
+                }
+                if x > max_x {
+                    max_x = x;
+                }
+            }
+            if max_x > 360.0 || min_x < -360.0 {
+                let shift = -360.0 * (0.5 * (min_x + max_x) / 360.0).round();
+                if shift != 0.0 {
+                    for x in xs.iter_mut() {
+                        *x += shift;
+                    }
+                }
+            }
+        }
     }
 
     all_simple
@@ -1385,6 +1411,34 @@ pub fn repair_polygon_part(
 
     if ext_rings.len() == 1 {
         if let Some(exterior) = ext_rings.pop() {
+            // Keep non-polar hole rings in the same 360° longitude branch as a repaired exterior.
+            if !repaired_holes.is_empty() {
+                if let Some(ext_bbox) = compute_bbox(&exterior.0, &exterior.1) {
+                    let ext_is_geo = ext_bbox.min_lon >= -360.001
+                        && ext_bbox.max_lon <= 360.001
+                        && ext_bbox.min_lat >= -90.001
+                        && ext_bbox.max_lat <= 90.001;
+                    if ext_is_geo
+                        && infer_pole_mode(&exterior.0, &exterior.1) == PoleMode::None
+                        && !ring_crosses_antimeridian(&exterior.0)
+                    {
+                        let ext_mid = 0.5 * (ext_bbox.min_lon + ext_bbox.max_lon);
+                        for (hxs, hys) in &mut repaired_holes {
+                            if let Some(h_bbox) = compute_bbox(hxs, hys) {
+                                let h_mid = 0.5 * (h_bbox.min_lon + h_bbox.max_lon);
+                                if (h_mid - ext_mid).abs() > 180.0 {
+                                    let shift = -360.0 * ((h_mid - ext_mid) / 360.0).round();
+                                    if shift != 0.0 {
+                                        for x in hxs.iter_mut() {
+                                            *x += shift;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             return vec![RepairedPart {
                 exterior,
                 holes: repaired_holes,

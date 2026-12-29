@@ -4400,6 +4400,7 @@ class Regions:
         sub_meta = {
             col: [vals[i] for i in indices] for col, vals in self._metadata.items() if len(vals) == len(self)
         }
+        sub_overlap: bool | None = False if len(indices) <= 1 else (False if self._overlap is False else None)
         return Regions(
             sub_prep,
             numbers=[self._numbers[i] for i in indices],
@@ -4407,7 +4408,7 @@ class Regions:
             abbrevs=[self._abbrevs[i] for i in indices],
             name=self._name,
             source=self._source,
-            overlap=self._overlap,
+            overlap=sub_overlap,
             crs=self._crs,
             iso_a3s=[self._iso_a3s[i] for i in indices],
             metadata=sub_meta,
@@ -5339,6 +5340,7 @@ class Regions:
             else:
                 new_geoms.append({"type": "MultiPolygon", "coordinates": poly_coords})
 
+        reproj_overlap: bool | None = False if len(self) <= 1 else (False if self._overlap is False else None)
         return Regions(
             new_geoms,
             numbers=self._numbers,
@@ -5346,7 +5348,7 @@ class Regions:
             abbrevs=self._abbrevs,
             name=self._name,
             source=self._source,
-            overlap=self._overlap,
+            overlap=reproj_overlap,
             crs=str(target_crs),
             iso_a3s=self._iso_a3s,
             metadata=self._metadata,

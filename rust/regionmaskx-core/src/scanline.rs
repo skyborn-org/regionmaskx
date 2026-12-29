@@ -229,7 +229,7 @@ pub(crate) fn segment_intersects_aabb(
 /// Canonicalizes endpoint ordering by latitude so shared twin edges traversed in opposite directions
 /// compute bit-for-bit identical `x` intersections.
 #[inline]
-fn edge_x_at_y(e: &Edge2D, y: f64) -> f64 {
+pub(crate) fn edge_x_at_y(e: &Edge2D, y: f64) -> f64 {
     if e.x0 == e.x1 {
         return e.x0;
     }

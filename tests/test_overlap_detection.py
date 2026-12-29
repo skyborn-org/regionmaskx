@@ -199,3 +199,120 @@ def test_mask_geopandas_raises_on_overlapping_polygons() -> None:
 
     with pytest.raises(ValueError, match="overlapping regions"):
         rmx.mask_geopandas(gdf, lon, lat, numbers="id", as_numpy=True)
+
+
+def test_subset_and_to_crs_do_not_leak_stale_cached_overlap() -> None:
+    regions = rmx.Regions(
+        [
+            _box(0.0, 0.0, 10.0, 10.0),
+            _box(5.0, 5.0, 15.0, 15.0),
+            _box(30.0, 30.0, 40.0, 40.0),
+        ],
+        numbers=[0, 1, 2],
+        crs="EPSG:4326",
+    )
+    assert regions.overlap is True
+    assert regions._overlap is True
+
+    lon = np.array([2.0, 7.5, 35.0], dtype=np.float64)
+    lat = np.array([2.0, 7.5, 35.0], dtype=np.float64)
+
+    # Single-region subset cannot overlap.
+    single = regions[[0]]
+    assert single._overlap is False
+    assert single.overlap is False
+    assert single.mask(lon, lat, as_numpy=True).shape == (3, 3)
+
+    # _OneRegion.mask() goes through single-region subsetting and must succeed.
+    assert regions[0].mask(lon, lat, as_numpy=True).shape == (3, 3)
+
+    # Disjoint two-region subset resets stale True -> None and lazily recomputes False.
+    disjoint_sub = regions[[0, 2]]
+    assert disjoint_sub._overlap is None
+    assert disjoint_sub.overlap is False
+    assert disjoint_sub._overlap is False
+    m_disjoint = disjoint_sub.mask(lon, lat, as_numpy=True)
+    assert m_disjoint.shape == (3, 3)
+    assert m_disjoint[0, 0] == 0
+    assert m_disjoint[2, 2] == 2
+
+    # Overlapping two-region subset resets stale True -> None and lazily recomputes True.
+    ov_sub = regions[[0, 1]]
+    assert ov_sub._overlap is None
+    assert ov_sub.overlap is True
+
+    # Non-overlapping parent preserves overlap=False on subsets without extra scans.
+    non_ov = rmx.Regions(
+        [
+            _box(0.0, 0.0, 10.0, 10.0),
+            _box(10.0, 0.0, 20.0, 10.0),
+            _box(20.0, 0.0, 30.0, 10.0),
+        ],
+        numbers=[0, 1, 2],
+        crs="EPSG:4326",
+    )
+    assert non_ov.overlap is False
+    assert non_ov[[0, 2]]._overlap is False
+
+    # Reprojection resets cached True -> None so overlap is lazily recomputed in target CRS.
+    pytest.importorskip("pyproj")
+    reproj_ov = regions.to_crs("EPSG:3857")
+    assert reproj_ov._overlap is None
+    assert reproj_ov.overlap is True
+
+    reproj_single = single.to_crs("EPSG:3857")
+    assert reproj_single._overlap is False
+    assert reproj_single.overlap is False
+
+
+def test_identical_notched_polar_caps_detect_overlap() -> None:
+    def _notched_cap(pole_sign: float, base_lat: float, notch_lat: float) -> dict[str, object]:
+        notch_lons = [-157.5, -112.5, -67.5, -22.5, 0.0, 22.5, 67.5, 112.5, 157.5]
+        coords: list[list[float]] = []
+        for m in notch_lons:
+            coords.append([m - 1.5, pole_sign * base_lat])
+            coords.append([m, pole_sign * notch_lat])
+            coords.append([m + 1.5, pole_sign * base_lat])
+        coords.append(coords[0])
+        return {"type": "Polygon", "coordinates": [coords]}
+
+    for pole_sign in (1.0, -1.0):
+        for notch_lat in (89.999_999_5, 90.0):
+            cap = _notched_cap(pole_sign, 70.0, notch_lat)
+            r = rmx.Regions([cap, cap], numbers=[0, 1])
+            assert r.prepared.has_overlap() is True
+            assert r.overlap is True
+
+            open_coords = cap["coordinates"][0][:-1]  # type: ignore[index]
+            closed_coords = [
+                [-180.0, pole_sign * 70.0],
+                *open_coords,
+                [180.0, pole_sign * 70.0],
+                [180.0, pole_sign * 90.0],
+                [-180.0, pole_sign * 90.0],
+                [-180.0, pole_sign * 70.0],
+            ]
+            closed_cap = {"type": "Polygon", "coordinates": [closed_coords]}
+            r_closed = rmx.Regions([closed_cap, closed_cap], numbers=[0, 1])
+            assert r_closed.prepared.has_overlap() is True
+            assert r_closed.overlap is True
+
+
+def test_prime_meridian_360_crossing_polygon_overlap_and_mask() -> None:
+    for ring in (
+        [[350.0, -10.0], [10.0, -10.0], [10.0, 10.0], [350.0, 10.0], [350.0, -10.0]],
+        [[350.0, -10.0], [355.0, -10.0], [10.0, -10.0], [10.0, 10.0], [350.0, 10.0], [350.0, -10.0]],
+    ):
+        pm_poly = {"type": "Polygon", "coordinates": [ring]}
+        r_ov = rmx.Regions([pm_poly, _box(5.0, -5.0, 15.0, 5.0)], numbers=[0, 1])
+        assert r_ov.prepared.has_overlap() is True
+        assert r_ov.overlap is True
+
+        r_disjoint = rmx.Regions([pm_poly, _box(20.0, -5.0, 30.0, 5.0)], numbers=[0, 1])
+        assert r_disjoint.prepared.has_overlap() is False
+        assert r_disjoint.overlap is False
+
+        lon = np.array([355.0, 0.0, 5.0, 25.0], dtype=np.float64)
+        lat = np.array([0.0], dtype=np.float64)
+        m = r_disjoint.mask(lon, lat, as_numpy=True)
+        np.testing.assert_array_equal(m[0], [0, 0, 0, 1])

@@ -7,6 +7,7 @@ pub mod fgb;
 pub mod fractional;
 pub mod geometry;
 pub mod healpix;
+mod overlap;
 pub mod points;
 pub mod polygonize;
 pub mod reduce;

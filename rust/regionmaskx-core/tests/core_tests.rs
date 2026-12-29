@@ -3888,6 +3888,143 @@ fn test_has_overlap_antimeridian_polar_and_projected() {
 }
 
 #[test]
+fn test_has_overlap_notched_polar_caps_vertex_split_and_prime_meridian_360() {
+    fn build_notched_polar_cap(
+        pole_sign: f64,
+        base_lat: f64,
+        notch_lat: f64,
+    ) -> (Vec<f64>, Vec<f64>) {
+        // Notch at lon=0 and every 45° offset meridian (-157.5, -112.5, ..., +157.5).
+        let mut notch_lons = vec![-157.5, -112.5, -67.5, -22.5, 0.0, 22.5, 67.5, 112.5, 157.5];
+        notch_lons.sort_by(f64::total_cmp);
+        let mut xs = Vec::new();
+        let mut ys = Vec::new();
+        for &m in &notch_lons {
+            xs.push(m - 1.5);
+            ys.push(pole_sign * base_lat);
+            xs.push(m);
+            ys.push(pole_sign * notch_lat);
+            xs.push(m + 1.5);
+            ys.push(pole_sign * base_lat);
+        }
+        (xs, ys)
+    }
+
+    // 1. Identical notched North-Pole and South-Pole caps (open coastal and explicitly closed,
+    //    both near-pole and exact-pole notches).
+    for pole_sign in [1.0, -1.0] {
+        for notch_lat in [89.999_999_5, 90.0] {
+            let (xs, ys) = build_notched_polar_cap(pole_sign, 70.0, notch_lat);
+            let mut b = RegionArenaBuilder::new();
+            b.push_region(0, "Cap0", "C0", None, &[(&xs, &ys, vec![])])
+                .unwrap();
+            b.push_region(1, "Cap1", "C1", None, &[(&xs, &ys, vec![])])
+                .unwrap();
+            assert!(
+                PreparedRegions::new(b.build()).unwrap().has_overlap(),
+                "identical notched polar caps must overlap (pole_sign={pole_sign}, notch_lat={notch_lat})"
+            );
+
+            // Explicitly closed variant with ±180 seam edges to ±90 (bypasses fast cap-band check).
+            let mut c_xs = vec![-180.0];
+            let mut c_ys = vec![pole_sign * 70.0];
+            c_xs.extend_from_slice(&xs);
+            c_ys.extend_from_slice(&ys);
+            c_xs.extend_from_slice(&[180.0, 180.0, -180.0]);
+            c_ys.extend_from_slice(&[pole_sign * 70.0, pole_sign * 90.0, pole_sign * 90.0]);
+            let mut cb = RegionArenaBuilder::new();
+            cb.push_region(0, "ClosedCap0", "CC0", None, &[(&c_xs, &c_ys, vec![])])
+                .unwrap();
+            cb.push_region(1, "ClosedCap1", "CC1", None, &[(&c_xs, &c_ys, vec![])])
+                .unwrap();
+            assert!(
+                PreparedRegions::new(cb.build()).unwrap().has_overlap(),
+                "identical closed notched polar caps must overlap (pole_sign={pole_sign}, notch_lat={notch_lat})"
+            );
+        }
+    }
+
+    // 2. Complementary zigzag North and South polar caps sharing a serrated boundary -> false.
+    let zz_x = [-180.0, -120.0, -60.0, 0.0, 60.0, 120.0, 180.0];
+    let zz_y = [65.0, 75.0, 65.0, 75.0, 65.0, 75.0, 65.0];
+    let mut n_xs = zz_x.to_vec();
+    let mut n_ys = zz_y.to_vec();
+    n_xs.extend_from_slice(&[180.0, -180.0]);
+    n_ys.extend_from_slice(&[90.0, 90.0]);
+    let mut s_xs = zz_x.to_vec();
+    let mut s_ys = zz_y.to_vec();
+    s_xs.extend_from_slice(&[180.0, -180.0]);
+    s_ys.extend_from_slice(&[-90.0, -90.0]);
+    let mut comp_b = RegionArenaBuilder::new();
+    comp_b
+        .push_region(0, "NorthCap", "NC", None, &[(&n_xs, &n_ys, vec![])])
+        .unwrap();
+    comp_b
+        .push_region(1, "SouthCap", "SC", None, &[(&s_xs, &s_ys, vec![])])
+        .unwrap();
+    assert!(!PreparedRegions::new(comp_b.build()).unwrap().has_overlap());
+
+    // 3. Polar-cap edge midpoint pinched by touching vertex (requires polar vertex splitting).
+    let cap_x = [-180.0, -90.0, 0.0, 0.0, 10.0, 20.0, 30.0, 40.0, 40.0, 120.0];
+    let cap_y = [80.0, 80.0, 80.0, 75.0, 70.0, 75.0, 70.0, 75.0, 80.0, 80.0];
+    let m_x = [0.0, 10.0, 20.0, 30.0, 40.0];
+    let m_y = [75.0, 70.0, 75.0, 70.0, 75.0];
+    let mut split_b = RegionArenaBuilder::new();
+    split_b
+        .push_region(0, "IndentedCap", "IC", None, &[(&cap_x, &cap_y, vec![])])
+        .unwrap();
+    split_b
+        .push_region(1, "PinchedM", "PM", None, &[(&m_x, &m_y, vec![])])
+        .unwrap();
+    assert!(PreparedRegions::new(split_b.build()).unwrap().has_overlap());
+
+    // 4. [0, 360] Prime-Meridian-crossing polygon (closed 5-pt and edited with collinear point)
+    //    must remain geographic (not misclassified as projected) and detect wrap overlap.
+    for (pm_x, pm_y) in [
+        (
+            vec![350.0, 10.0, 10.0, 350.0, 350.0],
+            vec![-10.0, -10.0, 10.0, 10.0, -10.0],
+        ),
+        (
+            vec![350.0, 355.0, 10.0, 10.0, 350.0, 350.0],
+            vec![-10.0, -10.0, -10.0, 10.0, 10.0, -10.0],
+        ),
+    ] {
+        let mut pm_ov = RegionArenaBuilder::new();
+        pm_ov
+            .push_region(0, "PrimeCross", "PM", None, &[(&pm_x, &pm_y, vec![])])
+            .unwrap();
+        pm_ov
+            .push_region(
+                1,
+                "EastBox",
+                "EB",
+                None,
+                &[(&[5.0, 15.0, 15.0, 5.0], &[-5.0, -5.0, 5.0, 5.0], vec![])],
+            )
+            .unwrap();
+        assert!(PreparedRegions::new(pm_ov.build()).unwrap().has_overlap());
+
+        let mut pm_disjoint = RegionArenaBuilder::new();
+        pm_disjoint
+            .push_region(0, "PrimeCross", "PM", None, &[(&pm_x, &pm_y, vec![])])
+            .unwrap();
+        pm_disjoint
+            .push_region(
+                1,
+                "FarEast",
+                "FE",
+                None,
+                &[(&[20.0, 30.0, 30.0, 20.0], &[-5.0, -5.0, 5.0, 5.0], vec![])],
+            )
+            .unwrap();
+        assert!(!PreparedRegions::new(pm_disjoint.build())
+            .unwrap()
+            .has_overlap());
+    }
+}
+
+#[test]
 fn test_curvilinear_tile_preclip_exact_parity_across_modes_and_edges() {
     let mut b = RegionArenaBuilder::new();
 
