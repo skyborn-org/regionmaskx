@@ -7,13 +7,97 @@ kept strictly separate from scientific WGS-84 masking.
 
 from __future__ import annotations
 
+import math
+import warnings
 from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
 
+_VALID_LABELS: tuple[str, ...] = ("number", "abbrev", "name")
+_VALID_RESOLUTIONS: tuple[str, ...] = ("110m", "50m", "10m")
+_VALID_LABEL_MULTIPOLYGON: tuple[str, ...] = ("largest", "all")
 
-def _build_closed_segments(regions: Any) -> tuple[list[np.ndarray], list[int]]:
+
+def _validate_label(label: str) -> None:
+    if label not in _VALID_LABELS:
+        raise ValueError(f"label must be 'number', 'abbrev', or 'name'; got {label!r}")
+
+
+def _validate_label_multipolygon(label_multipolygon: str) -> None:
+    if label_multipolygon not in _VALID_LABEL_MULTIPOLYGON:
+        raise ValueError(
+            f"label_multipolygon must be 'largest' or 'all'; got {label_multipolygon!r}"
+        )
+
+
+def _validate_resolution(resolution: str) -> None:
+    if resolution not in _VALID_RESOLUTIONS:
+        raise ValueError(
+            f"resolution must be one of {_VALID_RESOLUTIONS}; got {resolution!r}"
+        )
+
+
+def _resolve_tolerance(
+    tolerance: str | float | None,
+    ax_proj: Any,
+    data_crs: Any,
+) -> float | None:
+    if tolerance is None:
+        return None
+    if isinstance(tolerance, str):
+        if tolerance != "auto":
+            raise ValueError(
+                f"tolerance must be 'auto', a positive float, or None; got {tolerance!r}"
+            )
+        if ax_proj is None or ax_proj == data_crs:
+            return None
+        return 1.0
+    if isinstance(tolerance, bool) or not isinstance(tolerance, (int, float)):
+        raise ValueError(
+            f"tolerance must be 'auto', a positive float, or None; got {tolerance!r}"
+        )
+    tol_f = float(tolerance)
+    if not math.isfinite(tol_f) or tol_f <= 0.0:
+        raise ValueError(
+            f"tolerance must be 'auto', a positive float, or None; got {tolerance!r}"
+        )
+    return tol_f
+
+
+def _densify_closed_ring(arr: np.ndarray, max_deg: float) -> np.ndarray:
+    """Subdivide long segments of a closed ``(N, 2)`` ring so edges curve cleanly when projected."""
+    if len(arr) < 2:
+        return arr
+    diffs = np.diff(arr, axis=0)
+    dists = np.hypot(diffs[:, 0], diffs[:, 1])
+    if not np.any(dists > max_deg):
+        return arr
+
+    out_x: list[float] = [float(arr[0, 0])]
+    out_y: list[float] = [float(arr[0, 1])]
+    for i in range(len(arr) - 1):
+        x0, y0 = float(arr[i, 0]), float(arr[i, 1])
+        x1, y1 = float(arr[i + 1, 0]), float(arr[i + 1, 1])
+        dist = float(dists[i])
+        if dist > max_deg:
+            n_seg = min(int(math.ceil(dist / max_deg)), 512)
+            dx = x1 - x0
+            dy = y1 - y0
+            for s in range(1, n_seg):
+                t = s / n_seg
+                out_x.append(x0 + t * dx)
+                out_y.append(y0 + t * dy)
+        out_x.append(x1)
+        out_y.append(y1)
+    return np.column_stack((out_x, out_y))
+
+
+def _build_closed_segments(
+    regions: Any,
+    *,
+    max_deg: float | None = None,
+) -> tuple[list[np.ndarray], list[int]]:
     """Return closed ``(N, 2)`` ring arrays (fixing ``regionmask#317``) and owning region indices."""
     segments: list[np.ndarray] = []
     owners: list[int] = []
@@ -23,12 +107,114 @@ def _build_closed_segments(regions: Any) -> tuple[list[np.ndarray], list[int]]:
             for lons, lats in part:
                 if len(lons) < 2:
                     continue
-                arr = np.column_stack((lons, lats))
+                arr = np.column_stack((lons, lats)).astype(np.float64, copy=False)
                 if not np.allclose(arr[0], arr[-1]):
                     arr = np.vstack((arr, arr[0:1]))
+                if max_deg is not None:
+                    arr = _densify_closed_ring(arr, max_deg)
                 segments.append(arr)
                 owners.append(idx)
     return segments, owners
+
+
+def _ring_area_and_centroid_2d(verts: np.ndarray) -> tuple[float, float, float]:
+    """Return ``(unsigned_area, cx, cy)`` for a closed 2D ring using pure NumPy."""
+    signed_area = _ring_signed_area_2d(verts)
+    abs_area = abs(signed_area)
+    if abs_area > 1e-15:
+        x = verts[:, 0]
+        y = verts[:, 1]
+        cross = x[:-1] * y[1:] - x[1:] * y[:-1]
+        factor = 1.0 / (6.0 * signed_area)
+        cx = float(np.sum((x[:-1] + x[1:]) * cross) * factor)
+        cy = float(np.sum((y[:-1] + y[1:]) * cross) * factor)
+        return abs_area, cx, cy
+    pts = verts[:-1] if len(verts) > 1 and np.allclose(verts[0], verts[-1]) else verts
+    return 0.0, float(np.mean(pts[:, 0])), float(np.mean(pts[:, 1]))
+
+
+def _part_area_and_centroid(
+    part: Sequence[tuple[Sequence[float], Sequence[float]]],
+) -> tuple[float, float, float] | None:
+    """Compute net area and centroid of a polygon part (exterior minus interior holes)."""
+    if not part:
+        return None
+    ext_lons, ext_lats = part[0]
+    if len(ext_lons) < 2:
+        return None
+    ext = np.column_stack((ext_lons, ext_lats)).astype(np.float64, copy=False)
+    if not np.allclose(ext[0], ext[-1]):
+        ext = np.vstack((ext, ext[0:1]))
+    ext_area, ext_cx, ext_cy = _ring_area_and_centroid_2d(ext)
+
+    net_area = ext_area
+    wx = ext_area * ext_cx
+    wy = ext_area * ext_cy
+    for hole_lons, hole_lats in part[1:]:
+        if len(hole_lons) < 2:
+            continue
+        hole = np.column_stack((hole_lons, hole_lats)).astype(np.float64, copy=False)
+        if not np.allclose(hole[0], hole[-1]):
+            hole = np.vstack((hole, hole[0:1]))
+        h_area, h_cx, h_cy = _ring_area_and_centroid_2d(hole)
+        net_area -= h_area
+        wx -= h_area * h_cx
+        wy -= h_area * h_cy
+
+    if net_area > 1e-15:
+        return net_area, wx / net_area, wy / net_area
+    return max(net_area, 0.0), ext_cx, ext_cy
+
+
+def _region_label_points(
+    regions: Any,
+    idx: int,
+    label_multipolygon: str,
+) -> list[tuple[float, float]]:
+    """Return ``(lon, lat)`` label anchor points for region *idx* without requiring Shapely."""
+    parts = regions.prepared.ring_coords(idx)
+    computed: list[tuple[float, float, float]] = []
+    for part in parts:
+        info = _part_area_and_centroid(part)
+        if info is not None:
+            computed.append(info)
+    if not computed:
+        cx, cy = regions.centroids[idx]
+        return [(float(cx), float(cy))]
+    if label_multipolygon == "all":
+        return [(cx, cy) for _, cx, cy in computed]
+    _, best_cx, best_cy = max(computed, key=lambda item: item[0])
+    return [(best_cx, best_cy)]
+
+
+def _normalize_line_kws(
+    defaults: dict[str, Any],
+    line_kws: dict[str, Any] | None,
+) -> dict[str, Any]:
+    lk = dict(defaults)
+    if line_kws:
+        kws_copy = dict(line_kws)
+        if "color" in kws_copy:
+            kws_copy["edgecolors"] = kws_copy.pop("color")
+        if "linewidth" in kws_copy:
+            kws_copy["linewidths"] = kws_copy.pop("linewidth")
+        if "lw" in kws_copy:
+            kws_copy["linewidths"] = kws_copy.pop("lw")
+        lk.update(kws_copy)
+    return lk
+
+
+def _merge_feature_kws(
+    defaults: dict[str, Any],
+    user_kws: dict[str, Any] | None,
+) -> dict[str, Any]:
+    merged = dict(defaults)
+    if user_kws:
+        if "color" in user_kws:
+            merged.pop("facecolor", None)
+            merged.pop("edgecolor", None)
+        merged.update(user_kws)
+    return merged
 
 
 def _resolve_label_offsets(
@@ -79,15 +265,17 @@ def _draw_labels(
     text_kws: dict[str, Any] | None = None,
     transform: Any = None,
     label_offset: tuple[float, float] | Sequence[float] | dict[Any, tuple[float, float]] | None = None,
+    label_multipolygon: str = "largest",
 ) -> None:
+    _validate_label(label)
+    _validate_label_multipolygon(label_multipolygon)
+
     if label == "number":
         texts = [str(n) for n in regions.numbers]
     elif label == "abbrev":
         texts = list(regions.abbrevs)
-    elif label == "name":
-        texts = list(regions.names)
     else:
-        raise ValueError(f"label must be 'number', 'abbrev', or 'name'; got {label!r}")
+        texts = list(regions.names)
 
     offsets = _resolve_label_offsets(regions, label, label_offset)
     kws = {"ha": "center", "va": "center", "fontsize": 8}
@@ -96,8 +284,9 @@ def _draw_labels(
     if transform is not None:
         kws.setdefault("transform", transform)
 
-    for (cx, cy), (dx, dy), txt in zip(regions.centroids, offsets, texts):
-        ax.text(cx + dx, cy + dy, txt, **kws)
+    for idx, ((dx, dy), txt) in enumerate(zip(offsets, texts)):
+        for cx, cy in _region_label_points(regions, idx, label_multipolygon):
+            ax.text(cx + dx, cy + dy, txt, **kws)
 
 
 def plot_regions_axes(
@@ -108,10 +297,14 @@ def plot_regions_axes(
     label: str = "number",
     line_kws: dict[str, Any] | None = None,
     text_kws: dict[str, Any] | None = None,
+    label_multipolygon: str = "largest",
     transform: Any = None,
     label_offset: tuple[float, float] | Sequence[float] | dict[Any, tuple[float, float]] | None = None,
 ) -> Any:
     """Plot closed region polygons on a standard Matplotlib Axes."""
+    _validate_label(label)
+    _validate_label_multipolygon(label_multipolygon)
+
     import matplotlib.pyplot as plt
     from matplotlib.collections import PolyCollection
 
@@ -119,16 +312,10 @@ def plot_regions_axes(
         _, ax = plt.subplots()
 
     segments, _ = _build_closed_segments(regions)
-    lk: dict[str, Any] = {"edgecolors": "0.2", "facecolors": "none", "linewidths": 0.9}
-    if line_kws:
-        kws_copy = dict(line_kws)
-        if "color" in kws_copy:
-            kws_copy["edgecolors"] = kws_copy.pop("color")
-        if "linewidth" in kws_copy:
-            kws_copy["linewidths"] = kws_copy.pop("linewidth")
-        if "lw" in kws_copy:
-            kws_copy["linewidths"] = kws_copy.pop("lw")
-        lk.update(kws_copy)
+    lk = _normalize_line_kws(
+        {"edgecolors": "0.2", "facecolors": "none", "linewidths": 0.9},
+        line_kws,
+    )
     if transform is not None:
         lk.setdefault("transform", transform)
 
@@ -144,53 +331,98 @@ def plot_regions_axes(
             text_kws=text_kws,
             transform=transform,
             label_offset=label_offset,
+            label_multipolygon=label_multipolygon,
         )
     return ax
 
 
 def plot_regions_cartopy(
     regions: Any,
+    projection: Any = None,
     *,
     ax: Any = None,
-    proj: Any = None,
     add_label: bool = True,
     label: str = "number",
-    add_coastlines: bool = False,
-    coastline_kws: dict[str, Any] | None = None,
+    add_coastlines: bool = True,
+    add_ocean: bool = False,
     line_kws: dict[str, Any] | None = None,
     text_kws: dict[str, Any] | None = None,
+    resolution: str = "110m",
+    add_land: bool = False,
+    coastline_kws: dict[str, Any] | None = None,
+    ocean_kws: dict[str, Any] | None = None,
+    land_kws: dict[str, Any] | None = None,
+    label_multipolygon: str = "largest",
+    tolerance: str | float | None = "auto",
     transform: Any = None,
     label_offset: tuple[float, float] | Sequence[float] | dict[Any, tuple[float, float]] | None = None,
+    proj: Any = None,
 ) -> Any:
-    """Plot closed region polygons on a Cartopy GeoAxes (supporting ``transform``, PR ``#530``)."""
+    """Plot closed region polygons on a Cartopy GeoAxes with ``regionmask`` API parity."""
+    if projection is not None and proj is not None:
+        raise ValueError("Cannot pass both 'projection' and deprecated 'proj' arguments.")
+    if proj is not None:
+        warnings.warn(
+            "'proj' is deprecated and will be removed in a future version; use 'projection' instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        projection = proj
+    if ax is not None and projection is not None:
+        raise ValueError("Cannot pass both 'ax' and 'projection'.")
+
+    _validate_resolution(resolution)
+    _validate_label(label)
+    _validate_label_multipolygon(label_multipolygon)
+    _resolve_tolerance(tolerance, None, None)
+
     import cartopy.crs as ccrs
     import matplotlib.pyplot as plt
     from matplotlib.collections import PolyCollection
 
-    if ax is None:
-        projection = proj if proj is not None else ccrs.PlateCarree()
-        _, ax = plt.subplots(subplot_kw={"projection": projection})
-
     data_crs = transform if transform is not None else ccrs.PlateCarree()
-    if add_coastlines and hasattr(ax, "coastlines"):
-        ax.coastlines(**(coastline_kws or {"linewidth": 0.6, "color": "0.5"}))
+    created_ax = ax is None
+    if created_ax:
+        proj_crs = projection if projection is not None else ccrs.PlateCarree()
+        _, ax = plt.subplots(subplot_kw={"projection": proj_crs})
+        if hasattr(ax, "set_global"):
+            ax.set_global()
 
-    segments, _ = _build_closed_segments(regions)
-    lk: dict[str, Any] = {
-        "edgecolors": "0.15",
-        "facecolors": "none",
-        "linewidths": 0.9,
-        "transform": data_crs,
-    }
-    if line_kws:
-        kws_copy = dict(line_kws)
-        if "color" in kws_copy:
-            kws_copy["edgecolors"] = kws_copy.pop("color")
-        if "linewidth" in kws_copy:
-            kws_copy["linewidths"] = kws_copy.pop("linewidth")
-        if "lw" in kws_copy:
-            kws_copy["linewidths"] = kws_copy.pop("lw")
-        lk.update(kws_copy)
+    max_deg = _resolve_tolerance(tolerance, getattr(ax, "projection", None), data_crs)
+
+    if (add_ocean or add_land) and hasattr(ax, "add_feature"):
+        import cartopy.feature as cfeature
+
+        if add_ocean:
+            okws = _merge_feature_kws(
+                {"edgecolor": "none", "facecolor": cfeature.COLORS["water"], "zorder": -1},
+                ocean_kws,
+            )
+            ax.add_feature(cfeature.NaturalEarthFeature("physical", "ocean", resolution, **okws))
+        if add_land:
+            lkws = _merge_feature_kws(
+                {"edgecolor": "none", "facecolor": cfeature.COLORS["land"], "zorder": -1},
+                land_kws,
+            )
+            ax.add_feature(cfeature.NaturalEarthFeature("physical", "land", resolution, **lkws))
+
+    if add_coastlines and hasattr(ax, "coastlines"):
+        ckws: dict[str, Any] = {"linewidth": 0.6, "color": "0.5"}
+        if coastline_kws:
+            ckws.update(coastline_kws)
+        ckws.setdefault("resolution", resolution)
+        ax.coastlines(**ckws)
+
+    segments, _ = _build_closed_segments(regions, max_deg=max_deg)
+    lk = _normalize_line_kws(
+        {
+            "edgecolors": "0.15",
+            "facecolors": "none",
+            "linewidths": 0.9,
+            "transform": data_crs,
+        },
+        line_kws,
+    )
     pc = PolyCollection(segments, closed=True, **lk)
     ax.add_collection(pc)
 
@@ -202,6 +434,7 @@ def plot_regions_cartopy(
             text_kws=text_kws,
             transform=data_crs,
             label_offset=label_offset,
+            label_multipolygon=label_multipolygon,
         )
     return ax
 

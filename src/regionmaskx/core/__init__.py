@@ -3161,9 +3161,49 @@ class _OneRegion:
         """Return a fused :class:`RegionGroupBy` view for this single region."""
         return self.to_regions().groupby(data, lon, lat, **kwargs)
 
-    def plot(self, **kwargs: Any) -> Any:
+    def plot(
+        self,
+        projection: Any = None,
+        *,
+        ax: Any = None,
+        add_label: bool = True,
+        label: str = "number",
+        add_coastlines: bool = True,
+        add_ocean: bool = False,
+        line_kws: dict[str, Any] | None = None,
+        text_kws: dict[str, Any] | None = None,
+        resolution: str = "110m",
+        add_land: bool = False,
+        coastline_kws: dict[str, Any] | None = None,
+        ocean_kws: dict[str, Any] | None = None,
+        land_kws: dict[str, Any] | None = None,
+        label_multipolygon: str = "largest",
+        tolerance: str | float | None = "auto",
+        transform: Any = None,
+        label_offset: tuple[float, float] | Sequence[float] | dict[Any, tuple[float, float]] | None = None,
+        proj: Any = None,
+    ) -> Any:
         """Plot this single region on a Cartopy GeoAxes."""
-        return self.to_regions().plot(**kwargs)
+        return self.to_regions().plot(
+            projection=projection,
+            ax=ax,
+            add_label=add_label,
+            label=label,
+            add_coastlines=add_coastlines,
+            add_ocean=add_ocean,
+            line_kws=line_kws,
+            text_kws=text_kws,
+            resolution=resolution,
+            add_land=add_land,
+            coastline_kws=coastline_kws,
+            ocean_kws=ocean_kws,
+            land_kws=land_kws,
+            label_multipolygon=label_multipolygon,
+            tolerance=tolerance,
+            transform=transform,
+            label_offset=label_offset,
+            proj=proj,
+        )
 
     def plot_regions(self, **kwargs: Any) -> Any:
         """Plot this single region on a standard Matplotlib Axes."""
@@ -8986,11 +9026,52 @@ class Regions:
     # Lazy Plotting & Representations
     # ------------------------------------------------------------------
 
-    def plot(self, **kwargs: Any) -> Any:
+    def plot(
+        self,
+        projection: Any = None,
+        *,
+        ax: Any = None,
+        add_label: bool = True,
+        label: str = "number",
+        add_coastlines: bool = True,
+        add_ocean: bool = False,
+        line_kws: dict[str, Any] | None = None,
+        text_kws: dict[str, Any] | None = None,
+        resolution: str = "110m",
+        add_land: bool = False,
+        coastline_kws: dict[str, Any] | None = None,
+        ocean_kws: dict[str, Any] | None = None,
+        land_kws: dict[str, Any] | None = None,
+        label_multipolygon: str = "largest",
+        tolerance: str | float | None = "auto",
+        transform: Any = None,
+        label_offset: tuple[float, float] | Sequence[float] | dict[Any, tuple[float, float]] | None = None,
+        proj: Any = None,
+    ) -> Any:
         """Plot regions on a Cartopy GeoAxes (lazy matplotlib/cartopy import)."""
         from ..plot import plot_regions_cartopy
 
-        return plot_regions_cartopy(self, **kwargs)
+        return plot_regions_cartopy(
+            self,
+            projection=projection,
+            ax=ax,
+            add_label=add_label,
+            label=label,
+            add_coastlines=add_coastlines,
+            add_ocean=add_ocean,
+            line_kws=line_kws,
+            text_kws=text_kws,
+            resolution=resolution,
+            add_land=add_land,
+            coastline_kws=coastline_kws,
+            ocean_kws=ocean_kws,
+            land_kws=land_kws,
+            label_multipolygon=label_multipolygon,
+            tolerance=tolerance,
+            transform=transform,
+            label_offset=label_offset,
+            proj=proj,
+        )
 
     def plot_regions(self, **kwargs: Any) -> Any:
         """Plot regions on a plain Matplotlib Axes (lazy matplotlib import)."""
