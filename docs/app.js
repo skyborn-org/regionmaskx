@@ -204,6 +204,7 @@
 
   var I18N = {
     en: {
+      'skip.main': 'Skip to main content',
       'nav.hero': 'REGIONMASKX',
       'nav.highlights': 'HIGHLIGHTS',
       'nav.arch': 'ARCHITECTURE',
@@ -304,6 +305,7 @@
       'foot.issues': 'ISSUES'
     },
     zh: {
+      'skip.main': '跳至主要内容',
       'nav.hero': 'REGIONMASKX',
       'nav.highlights': '核心特性',
       'nav.arch': '架构与数据集',
