@@ -18,7 +18,7 @@ use crate::healpix::{
 use crate::scanline::{active_rectilinear_regions, mask_rectilinear_3d_bitpacked_subset_into};
 use crate::unstructured::{
     active_curvilinear_bool_regions, active_unstructured_bool_regions,
-    mask_curvilinear_3d_bool_subset_into, mask_unstructured_3d_bool_subset_into,
+    mask_curvilinear_3d_bool_subset_into, mask_unstructured_3d_bitpacked_subset_into,
 };
 use crate::{CoreError, MaskOptions, PreparedRegions};
 
@@ -522,10 +522,7 @@ pub fn mask_unstructured_3d_bitpacked(
         .checked_mul(n)
         .ok_or_else(|| CoreError::InvalidGrid("bitpacked mask size overflow".to_string()))?;
     let mut out = vec![0u8; total];
-    let all_idx: Vec<usize> = (0..n_regions).collect();
-    fill_bitpacked_via_batches(&all_idx, n, &mut out, |sub, buf| {
-        mask_unstructured_3d_bool_subset_into(regions, lon, lat, opts, sub, buf)
-    })?;
+    mask_unstructured_3d_bitpacked_subset_into(regions, lon, lat, opts, None, &mut out)?;
     Ok(out)
 }
 
@@ -553,9 +550,7 @@ pub fn mask_unstructured_3d_bitpacked_active(
         .checked_mul(n)
         .ok_or_else(|| CoreError::InvalidGrid("bitpacked mask size overflow".to_string()))?;
     let mut out = vec![0u8; total];
-    fill_bitpacked_via_batches(&active, n, &mut out, |sub, buf| {
-        mask_unstructured_3d_bool_subset_into(regions, lon, lat, opts, sub, buf)
-    })?;
+    mask_unstructured_3d_bitpacked_subset_into(regions, lon, lat, opts, Some(&active), &mut out)?;
     Ok((active, out))
 }
 
