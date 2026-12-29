@@ -6,6 +6,7 @@ import json
 import math
 import mmap as _mmap
 import os
+import re
 import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
@@ -49,6 +50,51 @@ def _try_import_xarray() -> Any | None:
 
 def _require_xarray() -> Any:
     return import_optional_dependency("xarray", feature="xarray inputs")
+
+
+def _abbrevs_from_names(names: Sequence[str], numbers: Sequence[int]) -> list[str]:
+    """Generate clean, case-insensitively unique abbreviations from region names."""
+    abbrevs: list[str] = []
+    seen_lower: set[str] = set()
+
+    for name, num in zip(names, numbers):
+        cleaned = str(name).strip()
+        tokens = [t for t in re.split(r"[\s_\-/,.]+", cleaned) if t]
+        if not tokens:
+            base = f"r{num}"
+        elif len(tokens) == 1:
+            base = tokens[0][:3]
+        elif len(tokens) == 2:
+            base = tokens[0][:1] + tokens[1][:2]
+        else:
+            base = "".join(t[0] for t in tokens)
+
+        cand = base
+        suffix = 2
+        while cand.lower() in seen_lower:
+            cand = f"{base}{suffix}"
+            suffix += 1
+        seen_lower.add(cand.lower())
+        abbrevs.append(cand)
+
+    return abbrevs
+
+
+def _resolve_default_numbers(geodataframe: Any, n_rows: int) -> list[int]:
+    """Resolve default region numbers from ``geodataframe.index`` with integer validation."""
+    if not hasattr(geodataframe, "index"):
+        return list(range(n_rows))
+
+    num_list: list[int] = []
+    for label in geodataframe.index:
+        if isinstance(label, (int, np.integer)) and not isinstance(label, (bool, np.bool_)):
+            num_list.append(int(label))
+        else:
+            raise ValueError(
+                f"Default numbers from index require integer index labels; got {label!r} "
+                f"({type(label).__name__}). Pass explicit 'numbers' or set an integer index."
+            )
+    return num_list
 
 
 def _build_key_indices(
@@ -4663,12 +4709,19 @@ class Regions:
         auto_reproject: bool = False,
         target_crs: str | None = None,
     ) -> Regions:
-        """Create :class:`Regions` from a ``geopandas.GeoDataFrame`` preserving metadata columns."""
+        """Create :class:`Regions` from a ``geopandas.GeoDataFrame`` or ``GeoSeries``.
+
+        When ``numbers`` is ``None``, region numbers default to ``geodataframe.index``
+        (which must contain unique integer labels). Pass ``abbrevs="_from_name"`` to
+        auto-generate unique abbreviations from region names. For ``GeoDataFrame``
+        inputs, non-geometry columns are preserved in :attr:`metadata`.
+        """
         n_rows = len(geodataframe)
         if n_rows == 0:
-            raise ValueError("GeoDataFrame is empty")
+            raise ValueError("GeoDataFrame or GeoSeries is empty")
 
         gdf = geodataframe
+        has_columns = hasattr(gdf, "columns")
         gdf_crs = getattr(gdf, "crs", None)
         if gdf_crs is not None:
             if auto_reproject or target_crs is not None:
@@ -4685,36 +4738,65 @@ class Regions:
                     stacklevel=2,
                 )
 
-        def _resolve_col(arg: Any, default_vals: list[Any], transform: Any) -> list[Any]:
+        def _resolve_col(arg: Any, default_vals: list[Any], transform: Any, *, param_name: str) -> list[Any]:
             if arg is None:
                 return default_vals
             if isinstance(arg, str):
+                if not has_columns:
+                    raise ValueError(
+                        f"Cannot resolve column {arg!r} for '{param_name}' because input of type "
+                        f"{type(gdf).__name__} has no columns; pass a sequence or None instead."
+                    )
                 return [transform(v) for v in gdf[arg].tolist()]
             return [transform(v) for v in arg]
 
-        num_list = _resolve_col(numbers, list(range(n_rows)), int)
-        name_list = _resolve_col(names, [f"Region{n}" for n in num_list], str)
-        if abbrevs == "from_names":
-            abbrev_list = [s[:6] for s in name_list]
+        if numbers is None:
+            num_list = _resolve_default_numbers(gdf, n_rows)
         else:
-            abbrev_list = _resolve_col(abbrevs, [f"r{n}" for n in num_list], str)
+            num_list = _resolve_col(numbers, [], int, param_name="numbers")
+
+        if len(num_list) != n_rows:
+            raise ValueError("numbers must have the same length as geodataframe")
+        if len(set(num_list)) != n_rows:
+            raise ValueError("region numbers must be unique; duplicate values found in 'numbers' or index")
+
+        name_list = _resolve_col(names, [f"Region{n}" for n in num_list], str, param_name="names")
+        if len(name_list) != n_rows:
+            raise ValueError("names must have the same length as geodataframe")
+
+        if abbrevs == "_from_name":
+            abbrev_list = _abbrevs_from_names(name_list, num_list)
+        elif abbrevs == "from_names" and not (has_columns and "from_names" in gdf.columns):
+            warnings.warn(
+                "Passing abbrevs='from_names' is deprecated; use abbrevs='_from_name' instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            abbrev_list = _abbrevs_from_names(name_list, num_list)
+        else:
+            abbrev_list = _resolve_col(abbrevs, [f"r{n}" for n in num_list], str, param_name="abbrevs")
+            if len(abbrev_list) != n_rows:
+                raise ValueError("abbrevs must have the same length as geodataframe")
 
         iso_list: list[str | None]
-        if "iso_a3" in gdf.columns:
-            iso_list = [None if v is None else str(v) for v in gdf["iso_a3"].tolist()]
-        elif "ISO_A3" in gdf.columns:
-            iso_list = [None if v is None else str(v) for v in gdf["ISO_A3"].tolist()]
+        metadata: dict[str, list[Any]] = {}
+        if has_columns:
+            if "iso_a3" in gdf.columns:
+                iso_list = [None if v is None else str(v) for v in gdf["iso_a3"].tolist()]
+            elif "ISO_A3" in gdf.columns:
+                iso_list = [None if v is None else str(v) for v in gdf["ISO_A3"].tolist()]
+            else:
+                iso_list = [None] * n_rows
+
+            geom_col = gdf.geometry.name
+            for col in gdf.columns:
+                if col != geom_col:
+                    metadata[str(col)] = gdf[col].tolist()
         else:
             iso_list = [None] * n_rows
 
-        geom_col = gdf.geometry.name
-        metadata: dict[str, list[Any]] = {}
-        for col in gdf.columns:
-            if col != geom_col:
-                metadata[str(col)] = gdf[col].tolist()
-
         crs_str = str(gdf_crs) if gdf_crs is not None else "EPSG:4326"
-        geoms = gdf.geometry.tolist()
+        geoms = gdf.geometry.tolist() if hasattr(gdf, "geometry") else list(gdf)
 
         # Use vectorized Shapely 2 WKB export when available for maximum ingestion speed.
         try:
@@ -9293,7 +9375,11 @@ def from_geopandas(
     auto_reproject: bool = False,
     target_crs: str | None = None,
 ) -> Regions:
-    """Create a :class:`Regions` object from a GeoPandas GeoDataFrame."""
+    """Create a :class:`Regions` object from a GeoPandas ``GeoDataFrame`` or ``GeoSeries``.
+
+    Supports ``abbrevs="_from_name"`` to auto-generate unique abbreviations from region names
+    and defaults ``numbers=None`` to ``geodataframe.index``.
+    """
     return Regions.from_geodataframe(
         geodataframe,
         numbers=numbers,
@@ -9321,7 +9407,10 @@ def mask_geopandas(
     use_cf: bool | None = None,
     **mask_kwargs: Any,
 ) -> Any:
-    """Create a 2D region mask directly from a GeoDataFrame."""
+    """Create a 2D region mask directly from a GeoPandas ``GeoDataFrame`` or ``GeoSeries``.
+
+    Supports ``abbrevs="_from_name"`` and defaults ``numbers=None`` to ``geodataframe.index``.
+    """
     return from_geopandas(geodataframe, numbers=numbers, names=names, abbrevs=abbrevs).mask(
         lon_or_obj,
         lat,
@@ -9347,7 +9436,10 @@ def mask_3D_geopandas(
     use_cf: bool | None = None,
     **mask_kwargs: Any,
 ) -> Any:
-    """Create a 3D boolean region mask directly from a GeoDataFrame."""
+    """Create a 3D boolean region mask directly from a GeoPandas ``GeoDataFrame`` or ``GeoSeries``.
+
+    Supports ``abbrevs="_from_name"`` and defaults ``numbers=None`` to ``geodataframe.index``.
+    """
     return from_geopandas(geodataframe, numbers=numbers, names=names, abbrevs=abbrevs).mask_3D(
         lon_or_obj,
         lat,

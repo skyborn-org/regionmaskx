@@ -170,6 +170,7 @@ def test_full_ci_triggers_on_label_push_and_schedule() -> None:
         pr_has_full_ci_label=True,
     )
     assert labeled.full_ci
+    assert labeled.use_full_matrix
     assert labeled.tier == "L2"
     assert labeled.rust_quality
     assert labeled.rust_test
@@ -184,6 +185,7 @@ def test_full_ci_triggers_on_label_push_and_schedule() -> None:
         input_full_matrix=True,
     )
     assert pushed.full_ci
+    assert pushed.use_full_matrix
     assert pushed.rust_crates == expected_crates
     assert pushed.rust_test_args == "--workspace --exclude regionmaskx-py"
     assert pushed.rust_os_matrix == fast_verify.FULL_RUST_OS_MATRIX
@@ -195,11 +197,34 @@ def test_full_ci_triggers_on_label_push_and_schedule() -> None:
         input_full_matrix=False,
     )
     assert scheduled.full_ci
+    assert scheduled.use_full_matrix
     assert scheduled.tier == "L2"
     assert scheduled.rust_quality
     assert scheduled.rust_test
     assert scheduled.rust_crates == expected_crates
     assert scheduled.rust_os_matrix == fast_verify.FULL_RUST_OS_MATRIX
+
+    private_push = fast_verify.build_verification_plan(
+        ["rust/regionmaskx-py/src/lib.rs"],
+        event_name="push",
+        repo_private=True,
+        input_full_matrix=False,
+    )
+    assert private_push.full_ci
+    assert not private_push.use_full_matrix
+    assert private_push.rust_os_matrix == fast_verify.FAST_RUST_OS_MATRIX
+    assert private_push.python_matrix == fast_verify.FAST_PYTHON_MATRIX
+
+    private_dispatch = fast_verify.build_verification_plan(
+        [],
+        event_name="workflow_dispatch",
+        repo_private=True,
+        input_full_matrix=True,
+    )
+    assert private_dispatch.full_ci
+    assert private_dispatch.use_full_matrix
+    assert private_dispatch.rust_os_matrix == fast_verify.FULL_RUST_OS_MATRIX
+    assert private_dispatch.python_matrix == fast_verify.FULL_PYTHON_MATRIX
 
 
 def test_ci_plan_writes_expected_github_outputs(
@@ -228,6 +253,8 @@ def test_ci_plan_writes_expected_github_outputs(
     assert py_raw["rust_test"] == "false"
     assert py_raw["type_check"] == "true"
     assert py_raw["python_test"] == "true"
+    assert py_raw["full_ci"] == "false"
+    assert py_raw["use_full_matrix"] == "false"
     assert json.loads(py_raw["rust_os_matrix"]) == ["ubuntu-24.04"]
     assert json.loads(py_raw["python_matrix"]) == [
         {"os": "ubuntu-24.04", "python-version": "3.12", "full-optional": "true"}
