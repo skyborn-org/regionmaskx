@@ -31,3 +31,18 @@ When submitting a report, please include:
 1. Maintainers acknowledge receipt and assess severity and affected versions.
 2. A fix is developed and verified in private alongside a regression test.
 3. A patched release is published under Apache-2.0 and an advisory is disclosed with reporter credit if requested.
+
+## Verifying Release Artifacts
+
+Official release wheels and `SHA256SUMS.txt` published by [`.github/workflows/build-wheels.yml`](.github/workflows/build-wheels.yml) include SLSA build provenance attestations. You can verify any downloaded wheel or checksum file using the [GitHub CLI](https://cli.github.com/):
+
+```bash
+gh attestation verify <wheel-file>.whl --repo skyborn-org/regionmaskx
+gh attestation verify SHA256SUMS.txt --repo skyborn-org/regionmaskx
+```
+
+To also verify local checksums against the attested `SHA256SUMS.txt`:
+
+```bash
+sha256sum -c SHA256SUMS.txt --ignore-missing
+```

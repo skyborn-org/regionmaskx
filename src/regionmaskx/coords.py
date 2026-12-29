@@ -82,6 +82,7 @@ class GridCoords:
     healpix_nside: int | None = None
     healpix_nest: bool = True
     healpix_cell_ids: NDArray[np.uint64] | None = None
+    lon_eval: NDArray[np.float64] | None = None
 
 
 def _as_f64_contiguous(
@@ -749,6 +750,7 @@ def dask_mask_rectilinear(
     lon_da: Any,
     lat_da: Any,
     *,
+    lon_values: NDArray[np.float64] | None = None,
     mode: str,
     map_numbers: bool = True,
     fill_value: int = -1,
@@ -778,7 +780,11 @@ def dask_mask_rectilinear(
         lon_c = lon_chunks[0]
 
     lat_vals = np.ascontiguousarray(lat_da.values, dtype=np.float64)
-    lon_vals = np.ascontiguousarray(lon_da.values, dtype=np.float64)
+    lon_vals = (
+        np.ascontiguousarray(lon_da.values, dtype=np.float64)
+        if lon_values is None
+        else np.ascontiguousarray(lon_values, dtype=np.float64)
+    )
 
     lat_dask = da.from_array(lat_vals, chunks=(lat_c,))
     lon_dask = da.from_array(lon_vals, chunks=(lon_c,))
@@ -1646,10 +1652,15 @@ def _prepare_eager_dask_plan(
             w_np = _coerce_weights_np(w_raw)
             if grid.kind == "nd" and w_np.ndim > 1:
                 w_np = np.ascontiguousarray(w_np.ravel())
+        rect_lon = (
+            grid.lon_eval
+            if (grid.kind == "rectilinear" and grid.lon_eval is not None)
+            else grid.lon
+        )
         rs_plan = _compile_dask_plan(
             prepared,
             grid,
-            grid.lon,
+            rect_lon,
             grid.lat,
             w_np,
             grid.healpix_cell_ids,
@@ -1740,6 +1751,8 @@ def dask_reduce(
             parallel=parallel,
         )
 
+    rect_lon = grid.lon_eval if (grid.kind == "rectilinear" and grid.lon_eval is not None) else grid.lon
+
     if single_spatial_chunk:
         w_raw, w_is_dask, rs_plan = _prepare_eager_dask_plan(
             prepared,
@@ -1799,7 +1812,7 @@ def dask_reduce(
                     compiled = _compile_dask_plan(
                         prepared,
                         grid,
-                        grid.lon,
+                        rect_lon,
                         grid.lat,
                         w_arr,
                         grid.healpix_cell_ids,
@@ -1880,7 +1893,7 @@ def dask_reduce(
                     base_plan = _compile_dask_plan(
                         prepared,
                         grid,
-                        grid.lon,
+                        rect_lon,
                         grid.lat,
                         w_full,
                         cos_lat=cos_lat,
@@ -2045,7 +2058,7 @@ def dask_reduce(
             hp_ids: NDArray[np.uint64] | None = None
             if grid.kind == "rectilinear":
                 r0, r1, c0, c1 = key
-                lon_c = np.ascontiguousarray(grid.lon[c0:c1], dtype=np.float64)
+                lon_c = np.ascontiguousarray(rect_lon[c0:c1], dtype=np.float64)
                 lat_c = np.ascontiguousarray(grid.lat[r0:r1], dtype=np.float64)
             elif grid.kind == "curvilinear":
                 r0, r1, c0, c1 = key
@@ -2348,10 +2361,15 @@ def dask_reduce_multi(
                 w_arr = np.asarray(w_blk)
                 if grid.kind == "nd" and w_arr.ndim > 1:
                     w_arr = np.ascontiguousarray(w_arr.ravel())
+                rect_lon = (
+                    grid.lon_eval
+                    if (grid.kind == "rectilinear" and grid.lon_eval is not None)
+                    else grid.lon
+                )
                 compiled = _compile_dask_plan(
                     prepared,
                     grid,
-                    grid.lon,
+                    rect_lon,
                     grid.lat,
                     w_arr,
                     grid.healpix_cell_ids,
