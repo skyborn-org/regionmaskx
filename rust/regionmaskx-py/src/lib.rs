@@ -2851,20 +2851,10 @@ impl PyPreparedRegions {
             use_overlap_resolution,
             parallel,
         )?;
-        let lon_owned;
-        let lon_slice = if let Ok(s) = lon.as_slice() {
-            s
-        } else {
-            lon_owned = lon.as_array().to_vec();
-            lon_owned.as_slice()
-        };
-        let lat_owned;
-        let lat_slice = if let Ok(s) = lat.as_slice() {
-            s
-        } else {
-            lat_owned = lat.as_array().to_vec();
-            lat_owned.as_slice()
-        };
+        let lon_cow = extract_1d_f64_cow(&lon);
+        let lat_cow = extract_1d_f64_cow(&lat);
+        let lon_slice = lon_cow.as_ref();
+        let lat_slice = lat_cow.as_ref();
         let work = self.inner.len().max(1) * lat_slice.len() * lon_slice.len();
         let prep = Arc::clone(&self.inner);
         maybe_detach(py, work, || match min_frac {
@@ -2890,33 +2880,24 @@ impl PyPreparedRegions {
         lat_b: Option<&Bound<'py, PyAny>>,
         f64: bool,
     ) -> PyResult<Vec<usize>> {
-        let opts = build_mask_options(
+        let prepared = prepare_rectilinear_frac_input(
+            &lon,
+            &lat,
             area_mode,
             edge_rule,
             wrap_lon,
             use_overlap_resolution,
             parallel,
+            lon_b,
+            lat_b,
         )?;
-        let lon_owned;
-        let lon_slice = if let Ok(s) = lon.as_slice() {
-            s
-        } else {
-            lon_owned = lon.as_array().to_vec();
-            lon_owned.as_slice()
-        };
-        let lat_owned;
-        let lat_slice = if let Ok(s) = lat.as_slice() {
-            s
-        } else {
-            lat_owned = lat.as_array().to_vec();
-            lat_owned.as_slice()
-        };
-        let lb_vec = extract_optional_bounds_1d(lon_b, lon_slice.len(), "lon_b")?;
-        let pb_vec = extract_optional_bounds_1d(lat_b, lat_slice.len(), "lat_b")?;
-        let has_bounds = lb_vec.is_some() || pb_vec.is_some();
-        let lb_ref = lb_vec.as_deref();
-        let pb_ref = pb_vec.as_deref();
-        let work = self.inner.len().max(1) * lat_slice.len() * lon_slice.len();
+        let opts = prepared.opts;
+        let lon_slice = prepared.lon.as_ref();
+        let lat_slice = prepared.lat.as_ref();
+        let has_bounds = prepared.lon_b.is_some() || prepared.lat_b.is_some();
+        let lb_ref = prepared.lon_b.as_deref();
+        let pb_ref = prepared.lat_b.as_deref();
+        let work = self.inner.len().max(1) * prepared.n_lat * prepared.n_lon;
         let prep = Arc::clone(&self.inner);
         maybe_detach(py, work, || match (has_bounds, f64) {
             (true, true) => prep.active_rectilinear_frac_f64_regions_with_bounds(
@@ -2945,36 +2926,19 @@ impl PyPreparedRegions {
         parallel: bool,
         min_frac: Option<f64>,
     ) -> PyResult<Vec<usize>> {
-        let shape = lon.shape();
-        if shape != lat.shape() {
-            return Err(PyValueError::new_err(format!(
-                "curvilinear lon shape {:?} != lat shape {:?}",
-                shape,
-                lat.shape()
-            )));
-        }
-        let (n_lat, n_lon) = (shape[0], shape[1]);
-        let opts = build_mask_options(
+        let prepared = prepare_curvilinear_input(
+            &lon,
+            &lat,
             area_mode,
             edge_rule,
             wrap_lon,
             use_overlap_resolution,
             parallel,
         )?;
-        let lon_owned;
-        let lon_slice = if let Some(s) = c_contiguous_slice_2d(&lon) {
-            s
-        } else {
-            lon_owned = lon.as_array().iter().copied().collect::<Vec<f64>>();
-            lon_owned.as_slice()
-        };
-        let lat_owned;
-        let lat_slice = if let Some(s) = c_contiguous_slice_2d(&lat) {
-            s
-        } else {
-            lat_owned = lat.as_array().iter().copied().collect::<Vec<f64>>();
-            lat_owned.as_slice()
-        };
+        let (n_lat, n_lon) = prepared.shape;
+        let opts = prepared.opts;
+        let lon_slice = prepared.lon.as_ref();
+        let lat_slice = prepared.lat.as_ref();
         let work = self.inner.len().max(1) * n_lat * n_lon;
         let prep = Arc::clone(&self.inner);
         maybe_detach(py, work, || match min_frac {
@@ -3038,34 +3002,19 @@ impl PyPreparedRegions {
         use_overlap_resolution: bool,
         parallel: bool,
     ) -> PyResult<Vec<usize>> {
-        let n_cells = lon.len();
-        if n_cells != lat.len() {
-            return Err(PyValueError::new_err(
-                "unstructured lon and lat lengths differ",
-            ));
-        }
-        let opts = build_mask_options(
+        let prepared = prepare_unstructured_input(
+            &lon,
+            &lat,
             area_mode,
             edge_rule,
             wrap_lon,
             use_overlap_resolution,
             parallel,
         )?;
-        let lon_owned;
-        let lon_slice = if let Ok(s) = lon.as_slice() {
-            s
-        } else {
-            lon_owned = lon.as_array().to_vec();
-            lon_owned.as_slice()
-        };
-        let lat_owned;
-        let lat_slice = if let Ok(s) = lat.as_slice() {
-            s
-        } else {
-            lat_owned = lat.as_array().to_vec();
-            lat_owned.as_slice()
-        };
-        let work = self.inner.len().max(1) * n_cells;
+        let opts = prepared.opts;
+        let lon_slice = prepared.lon.as_ref();
+        let lat_slice = prepared.lat.as_ref();
+        let work = self.inner.len().max(1) * prepared.n_cells;
         let prep = Arc::clone(&self.inner);
         maybe_detach(py, work, move || {
             prep.active_unstructured_regions(lon_slice, lat_slice, opts)

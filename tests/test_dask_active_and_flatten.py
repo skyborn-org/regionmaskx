@@ -351,3 +351,139 @@ def test_flatten_3d_mask_lazy_transposed_options_attrs_and_overlap() -> None:
     # Overlapping eager raises immediately
     with pytest.raises(ValueError, match="overlapping 3D mask"):
         rmx.flatten_3D_mask(ov_3d_lazy.compute())
+
+
+def test_dask_antimeridian_lon_eval_nan_coords_datetime_and_true_laziness() -> None:
+    """Verify seam-crossing wrap_lon, NaN coords, DatetimeIndex, and zero eager data compute."""
+    xr = pytest.importorskip("xarray")
+    dask = pytest.importorskip("dask")
+    da = pytest.importorskip("dask.array")
+
+    regs = rmx.Regions(
+        [
+            _box(-170.0, -10.0, -150.0, 10.0),
+            _box(150.0, -10.0, 170.0, 10.0),
+            _box(10.0, 40.0, 20.0, 50.0),  # inactive on [-15, 15] lat band
+        ],
+        numbers=[1, 2, 3],
+        names=["West Pacific", "East Pacific", "Europe"],
+        abbrevs=["WP", "EP", "EU"],
+    )
+
+    # 1. Seam-crossing [0, 360) rectilinear grid with wrap_lon=180 and DatetimeIndex + trap Dask data
+    lon_360 = np.linspace(0.0, 350.0, 36)
+    lat = np.linspace(-15.0, 15.0, 8)
+    times = np.array(["2024-01-01", "2024-01-02"], dtype="datetime64[D]")
+
+    def _boom(_block: np.ndarray) -> np.ndarray:
+        raise AssertionError("Lazy masking must not eagerly compute Dataset data variables")
+
+    trap_data = da.map_blocks(
+        _boom,
+        da.zeros((2, 8, 36), chunks=(1, 4, 18), dtype=np.float32),
+        dtype=np.float32,
+    )
+    ds_trap = xr.Dataset(
+        {"temp": (("time", "lat", "lon"), trap_data)},
+        coords={"time": times, "lat": lat, "lon": lon_360, "source_id": "model-a"},
+    )
+    ds_eager = xr.Dataset(
+        {"temp": (("time", "lat", "lon"), np.zeros((2, 8, 36), dtype=np.float32))},
+        coords={"time": times, "lat": lat, "lon": lon_360, "source_id": "model-a"},
+    )
+
+    for wrap_arg in (180, True):
+        lazy_2d = regs.mask(ds_trap, wrap_lon=wrap_arg)
+        eager_2d = regs.mask(ds_eager, wrap_lon=wrap_arg)
+        assert dask.is_dask_collection(lazy_2d)
+        assert lazy_2d.chunksizes == {"lat": (4, 4), "lon": (18, 18)}
+        np.testing.assert_array_equal(lazy_2d.compute().values, eager_2d.values)
+
+        lazy_3d = regs.mask_3D(ds_trap, drop=True, wrap_lon=wrap_arg)
+        eager_3d = regs.mask_3D(ds_eager, drop=True, wrap_lon=wrap_arg)
+        _assert_3d_parity(lazy_3d, eager_3d)
+
+        lazy_mf = regs.mask_3D(ds_trap, drop=True, min_frac=0.25, wrap_lon=wrap_arg)
+        eager_mf = regs.mask_3D(ds_eager, drop=True, min_frac=0.25, wrap_lon=wrap_arg)
+        _assert_3d_parity(lazy_mf, eager_mf)
+
+        lazy_frac = regs.mask_3D_frac(ds_trap, drop=True, wrap_lon=wrap_arg)
+        eager_frac = regs.mask_3D_frac(ds_eager, drop=True, wrap_lon=wrap_arg)
+        _assert_3d_parity(lazy_frac, eager_frac, rtol=1e-5)
+
+    # 2. NaN coordinates on rectilinear and curvilinear Dask grids with drop=True
+    lon_nan = np.array([155.0, np.nan, 165.0, 200.0, 205.0, np.nan])
+    lat_nan = np.array([-5.0, np.nan, 5.0, 8.0])
+    ds_nan = xr.Dataset(
+        {"v": (("lat", "lon"), da.zeros((4, 6), chunks=(2, 3), dtype=np.float32))},
+        coords={"lat": lat_nan, "lon": lon_nan},
+    )
+    _assert_3d_parity(regs.mask_3D(ds_nan, drop=True), regs.mask_3D(ds_nan.compute(), drop=True))
+    _assert_3d_parity(
+        regs.mask_3D_frac(ds_nan, drop=True),
+        regs.mask_3D_frac(ds_nan.compute(), drop=True),
+        rtol=1e-5,
+    )
+
+    lon_all_nan = np.full(6, np.nan)
+    ds_all_nan = xr.Dataset(
+        {"v": (("lat", "lon"), da.zeros((4, 6), chunks=(2, 3), dtype=np.float32))},
+        coords={"lat": lat_nan, "lon": lon_all_nan},
+    )
+    empty_nan_3d = regs.mask_3D(ds_all_nan, drop=True)
+    assert dask.is_dask_collection(empty_nan_3d)
+    assert empty_nan_3d.shape == (0, 4, 6)
+    assert empty_nan_3d.compute().shape == (0, 4, 6)
+
+    lon2d, lat2d = np.meshgrid(np.linspace(145.0, 175.0, 6), np.linspace(-12.0, 12.0, 4))
+    lon2d[1, 2] = np.nan
+    lat2d[2, 3] = np.nan
+    curv_nan = xr.DataArray(
+        da.zeros((4, 6), chunks=(2, 3), dtype=np.float32),
+        dims=("y", "x"),
+        coords={"lon": (("y", "x"), lon2d), "lat": (("y", "x"), lat2d)},
+    )
+    _assert_3d_parity(
+        regs.mask_3D(curv_nan, drop=True),
+        regs.mask_3D(curv_nan.compute(), drop=True),
+    )
+
+    # 3. flatten_3D_mask edge cases: 1D rejection, 0-region lazy, 2D unstructured lazy, str dtype
+    with pytest.raises(ValueError, match=">= 2 dimensions"):
+        rmx.flatten_3D_mask(np.zeros(4, dtype=bool))
+
+    flat_empty_int = rmx.flatten_3D_mask(empty_nan_3d, dtype="int16")
+    assert dask.is_dask_collection(flat_empty_int)
+    assert flat_empty_int.shape == (4, 6)
+    assert flat_empty_int.chunksizes == {"lat": (2, 2), "lon": (3, 3)}
+    np.testing.assert_array_equal(flat_empty_int.compute().values, np.full((4, 6), -1, dtype=np.int16))
+
+    flat_empty_str = rmx.flatten_3D_mask(empty_nan_3d, dtype="str")
+    assert dask.is_dask_collection(flat_empty_str)
+    np.testing.assert_array_equal(flat_empty_str.compute().values, np.full((4, 6), "", dtype="<U1"))
+
+    flat_str = rmx.flatten_3D_mask(regs.mask_3D(ds_trap, drop=True, wrap_lon=180), dtype="str", flag="abbrevs")
+    assert dask.is_dask_collection(flat_str)
+    np.testing.assert_array_equal(
+        flat_str.compute().values,
+        regs.mask(ds_eager, wrap_lon=180, dtype="str", flag="abbrevs").values,
+    )
+
+    unstr_da = xr.DataArray(
+        da.zeros(12, chunks=6, dtype=np.float32),
+        dims=("cell",),
+        coords={
+            "lon": ("cell", np.linspace(145.0, 205.0, 12)),
+            "lat": ("cell", np.zeros(12)),
+            "station": ("cell", [f"s{i}" for i in range(12)]),
+        },
+    )
+    unstr_3d = regs.mask_3D(unstr_da, drop=True, unstructured=True)
+    unstr_flat = rmx.flatten_3D_mask(unstr_3d, dtype="int16")
+    assert dask.is_dask_collection(unstr_flat)
+    assert unstr_flat.dims == ("cell",)
+    assert unstr_flat.chunksizes == {"cell": (6, 6)}
+    np.testing.assert_array_equal(
+        unstr_flat.compute().values,
+        regs.mask(unstr_da.compute(), unstructured=True, dtype="int16").values,
+    )
