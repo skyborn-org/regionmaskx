@@ -29,8 +29,11 @@ Optional extras:
 
 ```bash
 pip install "regionmaskx[xarray]"      # xarray integration
-pip install "regionmaskx[plot]"        # matplotlib & cartopy plotting / clip_by_region
-pip install "regionmaskx[geopandas]"   # GeoDataFrame interop
+pip install "regionmaskx[dask]"        # xarray + Dask lazy chunked workflows
+pip install "regionmaskx[plot]"        # matplotlib, cartopy & shapely plotting / clip_by_region
+pip install "regionmaskx[geopandas]"   # GeoDataFrame & shapely interop
+pip install "regionmaskx[crs]"         # pyproj CRS reprojection (to_crs / grid_crs)
+pip install "regionmaskx[all]"         # all optional dependencies
 ```
 
 ## Quick Start

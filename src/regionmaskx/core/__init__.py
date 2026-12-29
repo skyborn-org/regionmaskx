@@ -39,23 +39,16 @@ from ..coords import (
     normalize_1d_bounds,
     validate_bounds_and_crs,
 )
+from .._optional import import_optional_dependency, try_import_optional
 from ..options import get_options
 
 
 def _try_import_xarray() -> Any | None:
-    try:
-        import xarray as xr
-
-        return xr
-    except ImportError:
-        return None
+    return try_import_optional("xarray")
 
 
 def _require_xarray() -> Any:
-    xr = _try_import_xarray()
-    if xr is None:  # pragma: no cover
-        raise ImportError("xarray is required for xarray inputs")
-    return xr
+    return import_optional_dependency("xarray", feature="xarray inputs")
 
 
 def _build_key_indices(
@@ -4368,7 +4361,11 @@ class Regions:
     def polygons(self) -> list[Any]:
         """Lazily construct Shapely Polygon/MultiPolygon objects for all regions."""
         if self._polygons_cache is None:
-            from shapely.geometry import MultiPolygon, Polygon
+            shapely_geom = import_optional_dependency(
+                "shapely.geometry", feature="Regions.polygons"
+            )
+            MultiPolygon = shapely_geom.MultiPolygon
+            Polygon = shapely_geom.Polygon
 
             polys: list[Any] = []
             for idx in range(len(self)):
@@ -5041,21 +5038,18 @@ class Regions:
         name_val = name or p.stem
         src_val = source or str(p)
         table_obj: Any = None
-        try:
-            import pyarrow.parquet as pq
-
+        pq = try_import_optional("pyarrow.parquet")
+        if pq is not None:
             table_obj = pq.read_table(str(p), columns=list(columns) if columns is not None else None)
-        except ImportError:
+        else:
             try:
-                import polars as pl
-
-                df = pl.read_parquet(str(p), columns=list(columns) if columns is not None else None)
-                table_obj = df
+                pl = import_optional_dependency("polars", feature="Regions.from_parquet()")
             except ImportError as exc:
                 raise ImportError(
                     "Reading GeoParquet files requires 'pyarrow' or 'polars' "
                     "(install with `pip install pyarrow` or `pip install polars`)."
                 ) from exc
+            table_obj = pl.read_parquet(str(p), columns=list(columns) if columns is not None else None)
 
         regs = cls.from_geoarrow(
             table_obj,
@@ -5266,7 +5260,7 @@ class Regions:
 
     def to_dataframe(self) -> Any:
         """Return region metadata as a ``pandas.DataFrame`` (lazy pandas import)."""
-        import pandas as pd
+        pd = import_optional_dependency("pandas", feature="Regions.to_dataframe()")
 
         data: dict[str, Any] = {
             "numbers": self._numbers,
@@ -5282,13 +5276,13 @@ class Regions:
 
     def to_geoseries(self) -> Any:
         """Return region geometries as a ``geopandas.GeoSeries`` (lazy geopandas import)."""
-        import geopandas as gpd
+        gpd = import_optional_dependency("geopandas", feature="Regions.to_geoseries()")
 
         return gpd.GeoSeries(self.polygons, crs=self._crs or "EPSG:4326")
 
     def to_geodataframe(self) -> Any:
         """Return regions and preserved metadata as a ``geopandas.GeoDataFrame``."""
-        import geopandas as gpd
+        gpd = import_optional_dependency("geopandas", feature="Regions.to_geodataframe()")
 
         df = self.to_dataframe()
         return gpd.GeoDataFrame(df, geometry=self.polygons, crs=self._crs or "EPSG:4326")
@@ -5330,12 +5324,7 @@ class Regions:
         fix_antimeridian: bool = True,
     ) -> Regions:
         """Reproject all region polygon rings to *target_crs* (lazy ``pyproj`` import)."""
-        try:
-            import pyproj
-        except ImportError as exc:
-            raise ImportError(
-                "pyproj is required for Regions.to_crs(); install it with `pip install pyproj`."
-            ) from exc
+        pyproj = import_optional_dependency("pyproj", feature="Regions.to_crs()")
 
         if self._crs is None:
             raise ValueError("Cannot reproject Regions with crs=None")
@@ -5428,12 +5417,7 @@ class Regions:
             grid, lon_b = _apply_wrap_lon_to_grid(grid, wrap_target, lon_b)
             return grid, wrap, lon_b, lat_b
 
-        try:
-            import pyproj
-        except ImportError as exc:
-            raise ImportError(
-                "pyproj is required when grid_crs is specified; install it with `pip install pyproj`."
-            ) from exc
+        pyproj = import_optional_dependency("pyproj", feature="grid_crs reprojection")
 
         if self._crs is None:
             raise ValueError("Cannot reproject grid coordinates when Regions.crs is None")
@@ -5593,7 +5577,6 @@ class Regions:
         is_dask_input = (
             lat is None
             and is_xarray_object(lon_or_obj)
-            and not hasattr(lon_or_obj, "data_vars")
             and is_dask_collection(lon_or_obj)
             and as_numpy is not True
         )
@@ -5987,12 +5970,7 @@ class Regions:
         wrap_target = _wrap_lon_domain(wrap_lon)
 
         if grid_crs is not None:
-            try:
-                import pyproj
-            except ImportError as exc:
-                raise ImportError(
-                    "pyproj is required when grid_crs is specified; install it with `pip install pyproj`."
-                ) from exc
+            pyproj = import_optional_dependency("pyproj", feature="grid_crs reprojection")
             if self._crs is None:
                 raise ValueError("Cannot reproject point coordinates when Regions.crs is None")
             src_crs = pyproj.CRS.from_user_input(grid_crs)
@@ -6152,7 +6130,9 @@ class Regions:
             return out_map
 
         if hasattr(table, "schema") and hasattr(table, "column_names") and hasattr(table, "append_column"):
-            import pyarrow as pa
+            pa = import_optional_dependency(
+                "pyarrow", feature="Regions.assign_regions() with pyarrow.Table"
+            )
 
             out_tbl = table
             if col in out_tbl.column_names:
@@ -6173,7 +6153,9 @@ class Regions:
             return out_tbl
 
         if hasattr(table, "with_columns"):
-            import polars as pl
+            pl = import_optional_dependency(
+                "polars", feature="Regions.assign_regions() with polars.DataFrame"
+            )
 
             cols_to_add = [pl.Series(col, regions_out)]
             if distance_col is not None:
@@ -6191,6 +6173,27 @@ class Regions:
             "assign_regions supports pandas.DataFrame, polars.DataFrame, pyarrow.Table, and dict/Mapping; "
             f"got {type(table).__name__}"
         )
+
+    def _resolve_active_subset(
+        self, active_indices: list[int] | None
+    ) -> tuple[Any, dict[str, Any]]:
+        if active_indices is None:
+            return self._prepared, {
+                "region": ("region", np.asarray(self._numbers, dtype=np.int64)),
+                "abbrevs": ("region", np.asarray(self._abbrevs)),
+                "names": ("region", np.asarray(self._names)),
+            }
+        if not active_indices:
+            prep_use: Any = None
+        elif len(active_indices) == len(self):
+            prep_use = self._prepared
+        else:
+            prep_use = self._prepared.subset(active_indices)
+        return prep_use, {
+            "region": ("region", np.asarray([self._numbers[i] for i in active_indices], dtype=np.int64)),
+            "abbrevs": ("region", np.asarray([self._abbrevs[i] for i in active_indices])),
+            "names": ("region", np.asarray([self._names[i] for i in active_indices])),
+        }
 
     def mask_3D(
         self,
@@ -6223,21 +6226,14 @@ class Regions:
         parallel = bool(opts["parallel"])
         use_ov_res = self._effective_overlap_resolution(overlap)
 
-        is_dask_candidate = (
+        is_dask_input = (
             lat is None
             and not sparse
             and not bitpacked
             and is_xarray_object(lon_or_obj)
-            and not hasattr(lon_or_obj, "data_vars")
             and is_dask_collection(lon_or_obj)
             and as_numpy is not True
         )
-        if is_dask_candidate and drop:
-            raise ValueError(
-                "drop=True is not supported for lazy Dask mask_3D because active regions "
-                "cannot be determined without eager evaluation; pass drop=False or call .compute() first."
-            )
-        is_dask_input = is_dask_candidate
         grid = extract_grid_coords(lon_or_obj, lat, use_cf=use_cf, unstructured=unstructured)
         grid, wrap, _, _ = self._prepare_grid_for_regions(
             grid, grid_crs=grid_crs, wrap_lon=wrap_lon
@@ -6253,6 +6249,38 @@ class Regions:
 
         if is_dask_input:
             if grid.kind == "rectilinear":
+                active_idx: list[int] | None = None
+                if drop:
+                    rect_lon = _rectilinear_eval_lon(grid)
+                    lon_fin = np.isfinite(rect_lon)
+                    lat_fin = np.isfinite(grid.lat)
+                    all_fin = bool(np.all(lon_fin)) and bool(np.all(lat_fin))
+                    lo_use = (
+                        rect_lon
+                        if all_fin
+                        else np.ascontiguousarray(rect_lon[lon_fin], dtype=np.float64)
+                    )
+                    la_use = (
+                        grid.lat
+                        if all_fin
+                        else np.ascontiguousarray(grid.lat[lat_fin], dtype=np.float64)
+                    )
+                    if lo_use.size == 0 or la_use.size == 0:
+                        active_idx = []
+                    else:
+                        if mf is not None:
+                            lo_use, _, _ = _sort_rectilinear_lon(lo_use)
+                        active_idx = self._prepared.active_rectilinear_regions(
+                            lo_use,
+                            la_use,
+                            area_mode=area_mode_eff,
+                            edge_rule=eff_edge_rule,
+                            wrap_lon=wrap,
+                            use_overlap_resolution=use_ov_res,
+                            parallel=parallel,
+                            min_frac=mf,
+                        )
+                prep_use, region_coords = self._resolve_active_subset(active_idx)
                 lat_dim, lon_dim = grid.dims
                 chunksizes = getattr(lon_or_obj, "chunksizes", {})
                 spatial_chunks = (
@@ -6260,7 +6288,7 @@ class Regions:
                     tuple(chunksizes.get(lon_dim, (grid.lon.size,))),
                 )
                 da_out = dask_mask_rectilinear(
-                    self._prepared,
+                    prep_use,
                     grid.lon_source,
                     grid.lat_source,
                     lon_values=_rectilinear_eval_lon(grid),
@@ -6271,15 +6299,26 @@ class Regions:
                     use_overlap_resolution=use_ov_res,
                     parallel=parallel,
                     min_frac=mf,
-                    region_coords={
-                        "region": ("region", np.asarray(self._numbers, dtype=np.int64)),
-                        "abbrevs": ("region", np.asarray(self._abbrevs)),
-                        "names": ("region", np.asarray(self._names)),
-                    },
+                    region_coords=region_coords,
                     spatial_chunks=spatial_chunks,
                 )
                 return set_region_indexes(da_out) if index_coords else da_out
             if grid.kind == "curvilinear":
+                active_idx = (
+                    self._prepared.active_curvilinear_regions(
+                        grid.lon,
+                        grid.lat,
+                        area_mode=area_mode_eff,
+                        edge_rule=eff_edge_rule,
+                        wrap_lon=wrap,
+                        use_overlap_resolution=use_ov_res,
+                        parallel=parallel,
+                        min_frac=mf,
+                    )
+                    if drop
+                    else None
+                )
+                prep_use, region_coords = self._resolve_active_subset(active_idx)
                 lat_dim, lon_dim = grid.dims
                 chunksizes = getattr(lon_or_obj, "chunksizes", {})
                 spatial_chunks = (
@@ -6287,7 +6326,7 @@ class Regions:
                     tuple(chunksizes.get(lon_dim, (grid.lon.shape[1],))),
                 )
                 da_out = dask_mask_curvilinear(
-                    self._prepared,
+                    prep_use,
                     grid,
                     mode="3d_bool",
                     area_mode=area_mode_eff,
@@ -6296,36 +6335,57 @@ class Regions:
                     use_overlap_resolution=use_ov_res,
                     parallel=parallel,
                     min_frac=mf,
-                    region_coords={
-                        "region": ("region", np.asarray(self._numbers, dtype=np.int64)),
-                        "abbrevs": ("region", np.asarray(self._abbrevs)),
-                        "names": ("region", np.asarray(self._names)),
-                    },
+                    region_coords=region_coords,
                     spatial_chunks=spatial_chunks,
                 )
                 return set_region_indexes(da_out) if index_coords else da_out
             if grid.kind == "unstructured":
+                active_idx = (
+                    self._prepared.active_unstructured_regions(
+                        grid.lon,
+                        grid.lat,
+                        area_mode=area_mode_eff,
+                        edge_rule=eff_edge_rule,
+                        wrap_lon=wrap,
+                        use_overlap_resolution=use_ov_res,
+                        parallel=parallel,
+                    )
+                    if drop
+                    else None
+                )
+                prep_use, region_coords = self._resolve_active_subset(active_idx)
                 cell_dim = grid.dims[0]
                 chunksizes = getattr(lon_or_obj, "chunksizes", {})
                 c_chunks = tuple(chunksizes.get(cell_dim, (grid.lon.size,)))
                 da_out = dask_mask_unstructured(
-                    self._prepared,
+                    prep_use,
                     grid,
                     mode="3d_bool",
                     edge_rule=eff_edge_rule,
                     wrap_lon=wrap,
                     use_overlap_resolution=use_ov_res,
                     parallel=parallel,
-                    region_coords={
-                        "region": ("region", np.asarray(self._numbers, dtype=np.int64)),
-                        "abbrevs": ("region", np.asarray(self._abbrevs)),
-                        "names": ("region", np.asarray(self._names)),
-                    },
+                    region_coords=region_coords,
                     cell_chunks=c_chunks,
                 )
                 return set_region_indexes(da_out) if index_coords else da_out
             if grid.kind == "healpix":
                 assert grid.healpix_nside is not None
+                active_idx = (
+                    self._prepared.active_healpix_regions(
+                        grid.healpix_nside,
+                        nest=grid.healpix_nest,
+                        cell_ids=grid.healpix_cell_ids,
+                        area_mode=area_mode_eff,
+                        edge_rule=eff_edge_rule,
+                        wrap_lon=wrap,
+                        use_overlap_resolution=use_ov_res,
+                        parallel=parallel,
+                    )
+                    if drop
+                    else None
+                )
+                prep_use, region_coords = self._resolve_active_subset(active_idx)
                 cell_dim = grid.dims[0]
                 chunksizes = getattr(lon_or_obj, "chunksizes", {})
                 n_cells = (
@@ -6335,7 +6395,7 @@ class Regions:
                 )
                 c_chunks = tuple(chunksizes.get(cell_dim, (n_cells,)))
                 da_out = dask_mask_healpix(
-                    self._prepared,
+                    prep_use,
                     grid.healpix_nside,
                     nest=grid.healpix_nest,
                     cell_ids=grid.healpix_cell_ids,
@@ -6345,11 +6405,7 @@ class Regions:
                     edge_rule=eff_edge_rule,
                     use_overlap_resolution=use_ov_res,
                     parallel=parallel,
-                    region_coords={
-                        "region": ("region", np.asarray(self._numbers, dtype=np.int64)),
-                        "abbrevs": ("region", np.asarray(self._abbrevs)),
-                        "names": ("region", np.asarray(self._names)),
-                    },
+                    region_coords=region_coords,
                     cell_chunks=c_chunks,
                 )
                 return set_region_indexes(da_out) if index_coords else da_out
@@ -6817,22 +6873,15 @@ class Regions:
         if not is_f64 and dtype not in ("float32", np.float32, None):
             raise ValueError(f"Unsupported fractional mask dtype {dtype!r}")
 
-        is_dask_candidate = (
+        is_dask_input = (
             lat is None
             and lon_b is None
             and lat_b is None
             and not sparse
             and is_xarray_object(lon_or_obj)
-            and not hasattr(lon_or_obj, "data_vars")
             and is_dask_collection(lon_or_obj)
             and as_numpy is not True
         )
-        if is_dask_candidate and drop:
-            raise ValueError(
-                "drop=True is not supported for lazy Dask mask_3D_frac because active regions "
-                "cannot be determined without eager evaluation; pass drop=False or call .compute() first."
-            )
-        is_dask_input = is_dask_candidate
 
         if lon_or_obj is None and lat is None and lon_b is not None and lat_b is not None:
             lb_raw = np.ascontiguousarray(
@@ -6896,6 +6945,37 @@ class Regions:
 
         if is_dask_input and lb_arr is None and pb_arr is None:
             if grid.kind == "rectilinear":
+                active_idx: list[int] | None = None
+                if drop:
+                    rect_lon = _rectilinear_eval_lon(grid)
+                    lon_fin = np.isfinite(rect_lon)
+                    lat_fin = np.isfinite(grid.lat)
+                    all_fin = bool(np.all(lon_fin)) and bool(np.all(lat_fin))
+                    lo_use = (
+                        rect_lon
+                        if all_fin
+                        else np.ascontiguousarray(rect_lon[lon_fin], dtype=np.float64)
+                    )
+                    la_use = (
+                        grid.lat
+                        if all_fin
+                        else np.ascontiguousarray(grid.lat[lat_fin], dtype=np.float64)
+                    )
+                    if lo_use.size == 0 or la_use.size == 0:
+                        active_idx = []
+                    else:
+                        lo_use, _, _ = _sort_rectilinear_lon(lo_use)
+                        active_idx = self._prepared.active_rectilinear_frac_regions(
+                            lo_use,
+                            la_use,
+                            area_mode=area_mode,
+                            edge_rule=edge_rule,
+                            wrap_lon=wrap,
+                            use_overlap_resolution=use_ov_res,
+                            parallel=parallel,
+                            f64=is_f64,
+                        )
+                prep_use, region_coords = self._resolve_active_subset(active_idx)
                 lat_dim, lon_dim = grid.dims
                 chunksizes = getattr(lon_or_obj, "chunksizes", {})
                 spatial_chunks = (
@@ -6903,7 +6983,7 @@ class Regions:
                     tuple(chunksizes.get(lon_dim, (grid.lon.size,))),
                 )
                 da_out = dask_mask_rectilinear(
-                    self._prepared,
+                    prep_use,
                     grid.lon_source,
                     grid.lat_source,
                     lon_values=_rectilinear_eval_lon(grid),
@@ -6914,15 +6994,26 @@ class Regions:
                     wrap_lon=wrap,
                     use_overlap_resolution=use_ov_res,
                     parallel=parallel,
-                    region_coords={
-                        "region": ("region", np.asarray(self._numbers, dtype=np.int64)),
-                        "abbrevs": ("region", np.asarray(self._abbrevs)),
-                        "names": ("region", np.asarray(self._names)),
-                    },
+                    region_coords=region_coords,
                     spatial_chunks=spatial_chunks,
                 )
                 return set_region_indexes(da_out) if index_coords else da_out
             if grid.kind == "curvilinear":
+                active_idx = (
+                    self._prepared.active_curvilinear_frac_regions(
+                        lon=grid.lon,
+                        lat=grid.lat,
+                        area_mode=area_mode,
+                        edge_rule=edge_rule,
+                        wrap_lon=wrap,
+                        use_overlap_resolution=use_ov_res,
+                        parallel=parallel,
+                        f64=is_f64,
+                    )
+                    if drop
+                    else None
+                )
+                prep_use, region_coords = self._resolve_active_subset(active_idx)
                 lat_dim, lon_dim = grid.dims
                 chunksizes = getattr(lon_or_obj, "chunksizes", {})
                 spatial_chunks = (
@@ -6930,7 +7021,7 @@ class Regions:
                     tuple(chunksizes.get(lon_dim, (grid.lon.shape[1],))),
                 )
                 da_out = dask_mask_curvilinear(
-                    self._prepared,
+                    prep_use,
                     grid,
                     mode="3d_frac",
                     dtype="float64" if is_f64 else "float32",
@@ -6939,11 +7030,7 @@ class Regions:
                     wrap_lon=wrap,
                     use_overlap_resolution=use_ov_res,
                     parallel=parallel,
-                    region_coords={
-                        "region": ("region", np.asarray(self._numbers, dtype=np.int64)),
-                        "abbrevs": ("region", np.asarray(self._abbrevs)),
-                        "names": ("region", np.asarray(self._names)),
-                    },
+                    region_coords=region_coords,
                     spatial_chunks=spatial_chunks,
                 )
                 return set_region_indexes(da_out) if index_coords else da_out
@@ -9483,48 +9570,157 @@ def mask_3D_geopandas(
     )
 
 
+def _flatten_3d_block(
+    blk: np.ndarray,
+    *,
+    region_axis: int,
+    reg_vals: NDArray[Any],
+    out_dtype: Any,
+    fill_val: Any,
+) -> NDArray[Any]:
+    """Flatten one ``(..., region, ...)`` boolean block and validate non-overlapping regions."""
+    blk_bool = np.asarray(blk, dtype=bool)
+    if region_axis != 0:
+        blk_bool = np.moveaxis(blk_bool, region_axis, 0)
+    if blk_bool.shape[0] > 1 and bool(np.any(np.count_nonzero(blk_bool, axis=0) > 1)):
+        raise ValueError("Cannot flatten overlapping 3D mask where cells belong to multiple regions")
+    out = np.full(blk_bool.shape[1:], fill_val, dtype=out_dtype)
+    for i, val in enumerate(reg_vals):
+        out[blk_bool[i]] = val
+    return out
+
+
 def flatten_3D_mask(
     mask_3D: Any,
     *,
-    dtype: Any = "int16",
+    dtype: Any = None,
     fill_value: int = -1,
+    flag: str | None = "abbrevs",
     name: str | None = None,
 ) -> Any:
-    """Flatten a 3D ``(region, ...)`` boolean mask into a 2D integer/float mask."""
+    """Flatten a 3D ``(..., region, ...)`` boolean mask into a 2D integer/float/str mask."""
     is_xr = is_xarray_object(mask_3D)
-    arr = np.asarray(mask_3D.values if is_xr else mask_3D, dtype=bool)
-    if arr.ndim < 2:
-        raise ValueError(f"Expected mask_3D with >= 2 dimensions, got shape {arr.shape}")
+    is_lazy = is_dask_collection(mask_3D)
+    raw_data = mask_3D.data if is_xr else mask_3D
+
+    if is_xr:
+        ndim = int(mask_3D.ndim)
+        shape = tuple(int(s) for s in mask_3D.shape)
+        region_axis = mask_3D.dims.index("region") if "region" in mask_3D.dims else 0
+    elif is_lazy:
+        ndim = int(raw_data.ndim)
+        shape = tuple(int(s) for s in raw_data.shape)
+        region_axis = 0
+    else:
+        raw_data = np.asarray(raw_data, dtype=bool)
+        ndim = int(raw_data.ndim)
+        shape = tuple(int(s) for s in raw_data.shape)
+        region_axis = 0
+
+    if ndim < 2:
+        raise ValueError(f"Expected mask_3D with >= 2 dimensions, got shape {shape}")
 
     if is_xr and "region" in mask_3D.coords:
-        reg_nums = np.asarray(mask_3D.coords["region"].values)
+        reg_nums_arr = np.asarray(mask_3D.coords["region"].values)
     else:
-        reg_nums = np.arange(arr.shape[0], dtype=np.int64)
+        reg_nums_arr = np.arange(shape[region_axis], dtype=np.int64)
+    reg_numbers = [int(n) for n in reg_nums_arr]
 
-    overlap_counts = np.sum(arr, axis=0)
-    if np.any(overlap_counts > 1):
-        raise ValueError("Cannot flatten overlapping 3D mask where cells belong to multiple regions")
+    req_dtype, eff_fill = _normalize_mask_dtype(dtype, reg_numbers, fill_value)
+    is_str_dtype = req_dtype == "str"
 
-    if dtype in ("float64", np.float64, float):
-        out = np.full(arr.shape[1:], np.nan, dtype=np.float64)
-        for i, num in enumerate(reg_nums):
-            out[arr[i]] = float(num)
+    abbrevs: list[str] | None = (
+        [str(x) for x in np.asarray(mask_3D.coords["abbrevs"].values)]
+        if (is_xr and "abbrevs" in mask_3D.coords)
+        else None
+    )
+    names: list[str] | None = (
+        [str(x) for x in np.asarray(mask_3D.coords["names"].values)]
+        if (is_xr and "names" in mask_3D.coords)
+        else None
+    )
+
+    if flag is not None and flag not in ("abbrevs", "names"):
+        raise ValueError(f"flag must be 'abbrevs', 'names', or None; got {flag!r}")
+
+    if is_str_dtype:
+        if flag == "names" and names is not None:
+            str_labels = names
+        elif flag in ("abbrevs", None) and abbrevs is not None:
+            str_labels = abbrevs
+        elif names is not None:
+            str_labels = names
+        else:
+            str_labels = [str(n) for n in reg_numbers]
+        reg_vals: NDArray[Any] = np.asarray(str_labels, dtype=np.str_)
+        out_dtype: Any = reg_vals.dtype if reg_vals.size > 0 else np.dtype("<U1")
+        fill_val: Any = ""
+    elif req_dtype == "float64":
+        reg_vals = np.asarray(reg_numbers, dtype=np.float64)
+        out_dtype = np.float64
+        fill_val = np.nan
     else:
-        np_dt = np.int32 if dtype in ("int32", np.int32) else np.int16
-        out = np.full(arr.shape[1:], fill_value, dtype=np_dt)
-        for i, num in enumerate(reg_nums):
-            out[arr[i]] = int(num)
+        out_dtype = np.int32 if req_dtype == "int32" else np.int16
+        reg_vals = np.asarray(reg_numbers, dtype=out_dtype)
+        fill_val = out_dtype(eff_fill)
+
+    if is_lazy:
+        da = import_optional_dependency("dask.array", feature="lazy Dask flatten_3D_mask")
+
+        lazy_arr = raw_data
+        if len(lazy_arr.chunks[region_axis]) > 1:
+            lazy_arr = lazy_arr.rechunk({region_axis: -1})
+        out: Any = da.map_blocks(
+            _flatten_3d_block,
+            lazy_arr,
+            region_axis=region_axis,
+            reg_vals=reg_vals,
+            out_dtype=out_dtype,
+            fill_val=fill_val,
+            drop_axis=region_axis,
+            dtype=out_dtype,
+            meta=np.empty((0,) * (ndim - 1), dtype=out_dtype),
+        )
+    else:
+        out = _flatten_3d_block(
+            raw_data,
+            region_axis=region_axis,
+            reg_vals=reg_vals,
+            out_dtype=out_dtype,
+            fill_val=fill_val,
+        )
 
     if is_xr:
         xr = _require_xarray()
-        spatial_dims = tuple(d for d in mask_3D.dims if d != "region")
+        region_dim = mask_3D.dims[region_axis]
+        spatial_dims = tuple(d for i, d in enumerate(mask_3D.dims) if i != region_axis)
         spatial_coords = {
             k: v
             for k, v in mask_3D.coords.items()
-            if "region" not in v.dims
+            if region_dim not in v.dims
         }
+        eff_flag: str | None = None
+        if flag == "abbrevs" and abbrevs is not None:
+            eff_flag = "abbrevs"
+        elif flag == "names" and names is not None:
+            eff_flag = "names"
+        mask_attrs = _build_2d_mask_attrs(
+            numbers=reg_numbers,
+            abbrevs=abbrevs or [],
+            names=names or [],
+            flag=eff_flag,
+            is_str=is_str_dtype,
+            is_integer=(not is_str_dtype and req_dtype in ("int16", "int32")),
+            fill_value=None if req_dtype in ("float64", "str") else eff_fill,
+        )
         eff_name = get_options()["mask_2d_name"] if name is None else name
-        return xr.DataArray(out, dims=spatial_dims, coords=spatial_coords, name=eff_name)
+        return xr.DataArray(
+            out,
+            dims=spatial_dims,
+            coords=spatial_coords,
+            name=eff_name,
+            attrs=mask_attrs,
+        )
     return out
 
 
@@ -9920,9 +10116,7 @@ class BitpackedMask3D:
 
     def to_xarray(self, name: str = "mask_bitpacked") -> Any:
         """Wrap raw ``uint8`` bitplanes as a NetCDF/Zarr-friendly ``xarray.DataArray``."""
-        xr = _try_import_xarray()
-        if xr is None:
-            raise ImportError("to_xarray() requires xarray to be installed")
+        xr = import_optional_dependency("xarray", feature="BitpackedMask3D.to_xarray()")
         if self._grid is not None:
             coords, sdims = _resolve_2d_coords_for_xarray(None, self._grid)
             dims = ("bit_plane", *sdims)
