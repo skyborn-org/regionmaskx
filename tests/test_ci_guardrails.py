@@ -24,7 +24,21 @@ def test_fast_verify_docs_only_pr():
     assert not plan.rust_test
     assert not plan.type_check
     assert not plan.python_test
+    assert plan.docs_build
     assert not plan.full_ci
+
+    meta_plan = fast_verify.build_verification_plan(
+        ["LICENSE", "NOTICE", ".github/release.yml"],
+        event_name="pull_request",
+    )
+    assert meta_plan.tier == "docs"
+    assert not meta_plan.docs_build
+
+    build_docs_plan = fast_verify.build_verification_plan(
+        ["tools/build_docs.py"],
+        event_name="pull_request",
+    )
+    assert build_docs_plan.docs_build
 
 
 def test_fast_verify_single_crate_core_and_defc():
@@ -39,6 +53,7 @@ def test_fast_verify_single_crate_core_and_defc():
     assert plan_core.rust_test_args == "-p regionmaskx-core"
     assert plan_core.python_test
     assert not plan_core.type_check
+    assert not plan_core.docs_build
 
     plan_defc = fast_verify.build_verification_plan(
         ["rust/regionmaskx-defc/src/lib.rs"],
@@ -62,6 +77,7 @@ def test_fast_verify_python_only_and_full_ci_escalation():
     assert not plan_py.rust_test
     assert plan_py.type_check
     assert plan_py.python_test
+    assert plan_py.docs_build
     assert plan_py.rust_os_matrix == ("ubuntu-24.04",)
     assert len(plan_py.python_matrix) == 1
 
@@ -73,6 +89,7 @@ def test_fast_verify_python_only_and_full_ci_escalation():
     assert plan_label.full_ci
     assert plan_label.rust_quality
     assert plan_label.rust_test
+    assert plan_label.docs_build
     assert plan_label.rust_os_matrix == ("ubuntu-24.04", "windows-latest")
     assert len(plan_label.python_matrix) == 4
     assert all(entry["os"] in {"ubuntu-24.04", "windows-latest"} for entry in plan_label.python_matrix)
@@ -82,7 +99,21 @@ def test_fast_verify_python_only_and_full_ci_escalation():
         event_name="push",
     )
     assert plan_main.full_ci
+    assert plan_main.docs_build
     assert plan_main.rust_os_matrix == ("ubuntu-24.04", "windows-latest")
+
+    plan_push_rust = fast_verify.build_verification_plan(
+        ["rust/regionmaskx-core/src/reduce.rs"],
+        event_name="push",
+    )
+    assert plan_push_rust.docs_build
+
+    plan_dispatch = fast_verify.build_verification_plan(
+        ["rust/regionmaskx-core/src/reduce.rs"],
+        event_name="workflow_dispatch",
+        input_full_matrix=False,
+    )
+    assert plan_dispatch.docs_build
 
 
 def test_guardrails_repo_clean_and_rules_enforced():
