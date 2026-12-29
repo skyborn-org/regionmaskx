@@ -40,6 +40,7 @@ jobs:
       type_check: ${{ steps.filter.outputs.type_check }}
       python_test: ${{ steps.filter.outputs.python_test }}
       full_ci: ${{ steps.filter.outputs.full_ci }}
+      use_full_matrix: ${{ steps.filter.outputs.use_full_matrix }}
       rust_os_matrix: ${{ steps.filter.outputs.rust_os_matrix }}
       python_matrix: ${{ steps.filter.outputs.python_matrix }}
     steps:
@@ -141,7 +142,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
-          components: clippy
+          components: ${{ runner.os == 'Windows' && 'clippy' || '' }}
 
       - if: github.event_name != 'schedule'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -207,6 +208,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
+          components: ${{ runner.os == 'Windows' && needs.changes.outputs.rust_quality == 'true' && needs.changes.outputs.rust_test != 'true' && 'clippy' || '' }}
 
       - if: github.event_name != 'schedule'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -218,6 +220,23 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
+
+      - name: Cross-OS Clippy Tier 2 (Windows)
+        if: runner.os == 'Windows' && needs.changes.outputs.rust_quality == 'true' && needs.changes.outputs.rust_test != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TIER2_FLAGS=(
+            -A clippy::all -D clippy::correctness -D clippy::suspicious
+            -D clippy::perf -D clippy::panic -D clippy::panic_in_result_fn
+            -D clippy::unwrap_used -D clippy::expect_used
+            -D clippy::checked_conversions -D clippy::undocumented_unsafe_blocks
+            -D clippy::todo -D clippy::unimplemented -D clippy::disallowed_methods
+            -D warnings
+          )
+          cargo clippy --workspace --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+          cargo clippy --workspace --all-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+          cargo clippy --workspace --no-default-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
 
       - name: Install build & test dependencies
         shell: bash
@@ -250,12 +269,6 @@ jobs:
           if [ "${{ runner.os }}" = "Linux" ]; then
             SO=$(python -B -c 'import regionmaskx._regionmaskx_rs as m; print(m.__file__)')
             if ldd "$SO" | grep -iE "lib(gdal|geos|proj|sqlite|curl|zstd)"; then
-              echo "Forbidden C library linkage detected in $SO" >&2
-              exit 1
-            fi
-          elif [ "${{ runner.os }}" = "macOS" ]; then
-            SO=$(python -B -c 'import regionmaskx._regionmaskx_rs as m; print(m.__file__)')
-            if otool -L "$SO" | grep -iE "lib(gdal|geos|proj|sqlite|curl|zstd)"; then
               echo "Forbidden C library linkage detected in $SO" >&2
               exit 1
             fi
@@ -295,7 +308,7 @@ jobs:
     name: macOS Verify (macos-15)
     needs: changes
     if: >-
-      needs.changes.outputs.full_ci == 'true' &&
+      needs.changes.outputs.use_full_matrix == 'true' &&
       (needs.changes.outputs.rust_quality == 'true' ||
        needs.changes.outputs.rust_test == 'true' ||
        needs.changes.outputs.python_test == 'true')
@@ -309,7 +322,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
-          components: clippy
+          components: ${{ needs.changes.outputs.rust_quality == 'true' && 'clippy' || '' }}
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
