@@ -45,6 +45,14 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B -m pytest -p no:cacheprovider -v tests/  # 
 
 # 5. Strict lazy-import check & zero-cache verification (offload import test if running alongside compiled wheel)
 find src tests tools -name "__pycache__" -o -name "*.pyc" -o -name ".pytest_cache" -o -name ".ruff_cache" -o -name ".mypy_cache"
+
+# 6. Documentation build (mirrors CI docs-build & .readthedocs.yaml without compiling Rust;
+#    run in Linux CI / an isolated venv on remote compute, or on macOS strictly via RAM disk)
+./tools/with_ramdisk.sh sh -c '
+  python3 -B -m venv "$TMPDIR/docs-venv" &&
+  "$TMPDIR/docs-venv/bin/python" -B -m pip install --no-cache-dir -r docs/requirements.txt &&
+  PYTHONDONTWRITEBYTECODE=1 "$TMPDIR/docs-venv/bin/python" -B tools/build_docs.py --output "$TMPDIR/regionmaskx-docs-html"
+'
 ```
 
 On macOS, always pass `--ramdisk` to `tools/fast_verify.py` or wrap `cargo`/`maturin` commands with `./tools/with_ramdisk.sh` (building wheels into `$TMPDIR/wheels`, never `/tmp/wheels`; see `CONTRIBUTING.md`), then run `./tools/with_ramdisk.sh --clean` / `--eject`; offload full `pytest` and numerical workloads to Linux CI or a remote compute node.
