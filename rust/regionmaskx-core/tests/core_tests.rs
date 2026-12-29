@@ -4184,3 +4184,186 @@ fn test_spherical_antipodal_edge_endpoint_distance() {
     assert_eq!(idx[3], bf_idx);
     assert_eq!((dist[3] - bf_d).abs(), 0.0);
 }
+
+#[test]
+fn test_spherical_cancellation_near_equatorial_micro_and_near_antipodal_edges() {
+    // (a) Near-equatorial arc (0, 0) -> (170, 1e-9 rad) whose normal has |n_hat_z| rounding to 1.0
+    //     in naive sqrt(1 - n_z^2), with a competing decoy region 1e-6 km north of the exact arc point
+    //     at lon = 90 deg.
+    let end_lat_deg = 1e-9_f64.to_degrees();
+    let mid_lat_deg = (1e-9_f64.tan() / 170.0_f64.to_radians().sin())
+        .atan()
+        .to_degrees();
+    assert!(
+        regionmaskx_core::spherical_point_to_segment_km(
+            90.0,
+            mid_lat_deg,
+            0.0,
+            0.0,
+            170.0,
+            end_lat_deg,
+        ) < 1e-12
+    );
+
+    let mut eq_builder = RegionArenaBuilder::new();
+    let r0_x = [0.0, 170.0, 170.0, 0.0];
+    let r0_y = [-1.0, -1.0, end_lat_deg, 0.0];
+    eq_builder
+        .push_region(0, "NearEquatorial", "NE", None, &[(&r0_x, &r0_y, vec![])])
+        .unwrap();
+    let offset_deg = (1e-6_f64 / EARTH_RADIUS_KM).to_degrees();
+    let r1_x = [89.99, 90.01, 90.01, 89.99];
+    let r1_y = [
+        mid_lat_deg + offset_deg,
+        mid_lat_deg + offset_deg,
+        mid_lat_deg + 0.01,
+        mid_lat_deg + 0.01,
+    ];
+    eq_builder
+        .push_region(1, "CloseDecoy", "CD", None, &[(&r1_x, &r1_y, vec![])])
+        .unwrap();
+    let eq_regions = PreparedRegions::new(eq_builder.build()).unwrap();
+
+    let opts = MaskOptions {
+        wrap_lon: true,
+        parallel: false,
+        ..Default::default()
+    };
+    let (strict_eq, _) = eq_regions
+        .mask_points_i32_with_distance(&[90.0], &[mid_lat_deg], false, None, false, opts)
+        .unwrap();
+    assert_eq!(strict_eq[0], -1);
+
+    for max_dist in [None, Some(1e-5)] {
+        let (idx_eq, dist_eq) = eq_regions
+            .mask_points_i32_with_distance(&[90.0], &[mid_lat_deg], true, max_dist, false, opts)
+            .unwrap();
+        assert_eq!(idx_eq[0], 0, "must not falsely prune near-equatorial arc");
+        assert!(
+            dist_eq[0] < 1e-11,
+            "expected ~0 km boundary match, got {}",
+            dist_eq[0]
+        );
+    }
+
+    // (b) Micro-segment (1e-7 deg) and near-antipodal (180 - 1e-7 deg) spherical edges:
+    //     assert exact brute-force parity across midpoints, endpoints, and nearby off-boundary points.
+    let mut extreme_builder = RegionArenaBuilder::new();
+    let eps_deg = 1e-7_f64;
+    // Region 0: tiny micro-triangle at (10, 45) with edge length ~1e-7 deg.
+    let m_x = [10.0, 10.0 + eps_deg, 10.0 + 0.5 * eps_deg];
+    let m_y = [45.0, 45.0, 45.0 + eps_deg];
+    extreme_builder
+        .push_region(0, "MicroTri", "MT", None, &[(&m_x, &m_y, vec![])])
+        .unwrap();
+
+    // Region 1: near-antipodal base edge (0, 0) -> (180 - 1e-7, 0) -> (90, 20).
+    let na0_x = [0.0, 180.0 - eps_deg, 90.0];
+    let na0_y = [0.0, 0.0, 20.0];
+    extreme_builder
+        .push_region(
+            1,
+            "NearAntipodalEq",
+            "NAE",
+            None,
+            &[(&na0_x, &na0_y, vec![])],
+        )
+        .unwrap();
+
+    // Region 2: inclined near-antipodal edge (0, 30) -> (180 - 1e-7, -30) -> (90, 5).
+    let na1_x = [0.0, 180.0 - eps_deg, 90.0];
+    let na1_y = [30.0, -30.0, 5.0];
+    extreme_builder
+        .push_region(
+            2,
+            "NearAntipodalInclined",
+            "NAI",
+            None,
+            &[(&na1_x, &na1_y, vec![])],
+        )
+        .unwrap();
+
+    let extreme_regions = PreparedRegions::new(extreme_builder.build()).unwrap();
+    let (na_mid_lon, na_mid_lat) = great_circle_midpoint_deg(0.0, 30.0, 180.0 - eps_deg, -30.0);
+    let q_lons = [
+        10.0 + 0.5 * eps_deg,
+        10.0 + 2.0 * eps_deg,
+        10.0 - 1e-5,
+        90.0,
+        180.0 - eps_deg,
+        180.0,
+        na_mid_lon,
+        na_mid_lon + 0.05,
+        0.0,
+    ];
+    let q_lats = [
+        45.0 - 0.5 * eps_deg,
+        45.0 + 0.5 * eps_deg,
+        45.0,
+        0.0,
+        0.0,
+        0.0,
+        na_mid_lat,
+        (na_mid_lat + 0.05).min(89.9),
+        30.0,
+    ];
+
+    let (strict_ex, _) = extreme_regions
+        .mask_points_i32_with_distance(&q_lons, &q_lats, false, None, false, opts)
+        .unwrap();
+    for max_dist in [None, Some(1.0)] {
+        let (idx_ex, dist_ex) = extreme_regions
+            .mask_points_i32_with_distance(&q_lons, &q_lats, true, max_dist, false, opts)
+            .unwrap();
+        for i in 0..q_lons.len() {
+            if strict_ex[i] >= 0 {
+                assert_eq!(idx_ex[i], strict_ex[i]);
+                assert_eq!(dist_ex[i], 0.0);
+                continue;
+            }
+            let (bf_idx, bf_d) = brute_force_nearest_boundary(
+                &extreme_regions,
+                q_lons[i],
+                q_lats[i],
+                max_dist,
+                false,
+            );
+            assert_eq!(
+                idx_ex[i], bf_idx,
+                "idx mismatch at probe {i} ({}, {}) max_dist={max_dist:?}",
+                q_lons[i], q_lats[i]
+            );
+            if bf_idx >= 0 {
+                assert_eq!(
+                    (dist_ex[i] - bf_d).abs(),
+                    0.0,
+                    "dist mismatch at probe {i}: {} vs {bf_d}",
+                    dist_ex[i]
+                );
+            } else {
+                assert!(dist_ex[i].is_nan());
+            }
+        }
+    }
+
+    // (c) Large-magnitude Web Mercator (~2e7 m) planar query exercises scale-invariant prune slack.
+    let mut merc_b = RegionArenaBuilder::new();
+    let mx0 = [1.9e7, 2.0e7, 2.0e7, 1.9e7];
+    let my0 = [0.0, 0.0, 1.0e6, 1.0e6];
+    let mx1 = [-2.0e7, -1.9e7, -1.9e7, -2.0e7];
+    let my1 = [0.0, 0.0, 1.0e6, 1.0e6];
+    merc_b
+        .push_region(0, "MercEast", "ME", None, &[(&mx0, &my0, vec![])])
+        .unwrap();
+    merc_b
+        .push_region(1, "MercWest", "MW", None, &[(&mx1, &my1, vec![])])
+        .unwrap();
+    let merc_regions = PreparedRegions::new(merc_b.build()).unwrap();
+    let (m_idx, m_dist) = merc_regions
+        .mask_points_i32_with_distance(&[0.0], &[5.0e5], true, None, true, opts)
+        .unwrap();
+    let (bf_m_idx, bf_m_d) = brute_force_nearest_boundary(&merc_regions, 0.0, 5.0e5, None, true);
+    assert_eq!(m_idx[0], bf_m_idx);
+    assert_eq!(m_idx[0], 0);
+    assert_eq!((m_dist[0] - bf_m_d).abs(), 0.0);
+}

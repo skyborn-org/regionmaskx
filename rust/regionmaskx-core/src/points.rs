@@ -10,7 +10,7 @@ use rstar::{ParentNode, RTreeNode};
 
 use crate::geometry::{
     chord_angle_rad, chord_dist2, chord_dist2_to_angle_rad, cross3, dot3, lon_lat_to_unit,
-    DEGENERATE_CROSS_NORM2_EPS,
+    unit_arc_cross, DEGENERATE_CROSS_NORM2_EPS,
 };
 use crate::scanline::{compute_region_ranks, point_in_part};
 use crate::spatial::{
@@ -29,8 +29,9 @@ const DIST_TIE_EPS: f64 = 1e-12;
 /// Additive pruning slack (coordinate units for planar, km for spherical),
 /// kept strictly above `DIST_TIE_EPS` so tied regions are never pruned prematurely.
 const PRUNE_DIST_EPS: f64 = 1e-9;
-/// Relative safety margin applied to squared chord-distance pruning thresholds.
-const PRUNE_CHORD2_REL_EPS: f64 = 1e-12;
+/// Relative safety margin applied to distance and squared-chord pruning thresholds
+/// so large-magnitude coordinates (e.g. Web Mercator meters) preserve ULP slack.
+const PRUNE_REL_EPS: f64 = 1e-12;
 /// Absolute safety margin applied to squared chord-distance pruning thresholds
 /// to absorb unit-sphere floating-point rounding near zero distance.
 const PRUNE_CHORD2_ABS_EPS: f64 = 1e-26;
@@ -63,7 +64,7 @@ pub fn spherical_point_to_segment_km(
     let p = lon_lat_to_unit(lon, lat);
     let a = lon_lat_to_unit(x0, y0);
     let b = lon_lat_to_unit(x1, y1);
-    let n = cross3(a, b);
+    let n = unit_arc_cross(a, b);
     let n_norm2 = dot3(n, n);
     if n_norm2 < DEGENERATE_CROSS_NORM2_EPS {
         return chord_angle_rad(p, a).min(chord_angle_rad(p, b)) * EARTH_RADIUS_KM;
@@ -224,6 +225,15 @@ fn finalize_nearest_result(
 }
 
 #[inline]
+fn planar_prune_thresh(best_dist: f64, max_distance: Option<f64>) -> f64 {
+    let limit = prune_limit_for(best_dist, max_distance);
+    if !limit.is_finite() {
+        return f64::INFINITY;
+    }
+    limit * (1.0 + PRUNE_REL_EPS) + PRUNE_DIST_EPS
+}
+
+#[inline]
 fn chord_dist2_thresh_for_km(thresh_km: f64) -> f64 {
     if !thresh_km.is_finite() {
         return f64::INFINITY;
@@ -233,7 +243,7 @@ fn chord_dist2_thresh_for_km(thresh_km: f64) -> f64 {
         return f64::INFINITY;
     }
     let c = 2.0 * (0.5 * angle).sin();
-    c * c * (1.0 + PRUNE_CHORD2_REL_EPS) + PRUNE_CHORD2_ABS_EPS
+    c * c * (1.0 + PRUNE_REL_EPS) + PRUNE_CHORD2_ABS_EPS
 }
 
 #[inline]
@@ -264,7 +274,7 @@ struct PlanarSearchState {
 impl PlanarSearchState {
     #[inline]
     fn new(px: f64, py: f64, max_distance: Option<f64>) -> Self {
-        let thresh = prune_limit_for(f64::INFINITY, max_distance) + PRUNE_DIST_EPS;
+        let thresh = planar_prune_thresh(f64::INFINITY, max_distance);
         Self {
             px,
             py,
@@ -282,7 +292,7 @@ impl PlanarSearchState {
         }
         let d = planar_point_to_segment_dist(self.px, self.py, e.x0, e.y0, e.x1, e.y1);
         if update_best(d, reg_idx, &mut self.best_dist, &mut self.best_region) {
-            self.thresh = prune_limit_for(self.best_dist, self.max_distance) + PRUNE_DIST_EPS;
+            self.thresh = planar_prune_thresh(self.best_dist, self.max_distance);
         }
     }
 

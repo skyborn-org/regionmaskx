@@ -8,7 +8,7 @@ use rstar::{ParentNode, RTree, RTreeNode, RTreeObject, AABB};
 
 use crate::geometry::{
     compute_bbox, cross3, dot3, infer_pole_mode, lon_lat_to_unit, lon_wrap_shift_range,
-    ring_crosses_antimeridian, ring_signed_area, ring_unwrapped_dlon_sum,
+    ring_crosses_antimeridian, ring_signed_area, ring_unwrapped_dlon_sum, unit_arc_cross,
     unwrap_ring_lons_with_pole, wrap_delta_lon_180, SphericalAabb3, DEGENERATE_CROSS_NORM2_EPS,
 };
 use crate::scanline::segment_intersects_aabb;
@@ -130,7 +130,7 @@ impl SphericalEdgeArc {
     pub fn from_edge(e: &Edge2D) -> Self {
         let a = lon_lat_to_unit(e.x0, e.y0);
         let b = lon_lat_to_unit(e.x1, e.y1);
-        let n = cross3(a, b);
+        let n = unit_arc_cross(a, b);
         let n_norm2 = dot3(n, n);
         if n_norm2 < DEGENERATE_CROSS_NORM2_EPS {
             let aabb = if dot3(a, b) < 0.0 {
@@ -157,7 +157,7 @@ impl SphericalEdgeArc {
         let mut max = [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])];
 
         for k in 0..3 {
-            let s_k = (1.0 - n_hat[k] * n_hat[k]).max(0.0).sqrt();
+            let s_k = n_hat[(k + 1) % 3].hypot(n_hat[(k + 2) % 3]);
             if s_k > ARC_EXTREMUM_SIN_EPS {
                 let inv_s = 1.0 / s_k;
                 let mut v_pos = [

@@ -40,6 +40,18 @@ pub(crate) fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     ]
 }
 
+/// Cancellation-resistant 3D cross product `a x b` for unit vectors on `S^2`,
+/// preserving full precision on both micro-segments (`b ~= a`) and near-antipodal arcs (`b ~= -a`).
+#[inline]
+pub(crate) fn unit_arc_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    let d = if dot3(a, b) >= 0.0 {
+        [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+    } else {
+        [b[0] + a[0], b[1] + a[1], b[2] + a[2]]
+    };
+    cross3(a, d)
+}
+
 /// Squared 3D chord distance between two points on `S^2`.
 #[inline]
 pub(crate) fn chord_dist2(a: [f64; 3], b: [f64; 3]) -> f64 {
