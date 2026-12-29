@@ -39,23 +39,16 @@ from ..coords import (
     normalize_1d_bounds,
     validate_bounds_and_crs,
 )
+from .._optional import import_optional_dependency, try_import_optional
 from ..options import get_options
 
 
 def _try_import_xarray() -> Any | None:
-    try:
-        import xarray as xr
-
-        return xr
-    except ImportError:
-        return None
+    return try_import_optional("xarray")
 
 
 def _require_xarray() -> Any:
-    xr = _try_import_xarray()
-    if xr is None:  # pragma: no cover
-        raise ImportError("xarray is required for xarray inputs")
-    return xr
+    return import_optional_dependency("xarray", feature="xarray inputs")
 
 
 def _build_key_indices(
@@ -4320,7 +4313,11 @@ class Regions:
     def polygons(self) -> list[Any]:
         """Lazily construct Shapely Polygon/MultiPolygon objects for all regions."""
         if self._polygons_cache is None:
-            from shapely.geometry import MultiPolygon, Polygon
+            shapely_geom = import_optional_dependency(
+                "shapely.geometry", feature="Regions.polygons"
+            )
+            MultiPolygon = shapely_geom.MultiPolygon
+            Polygon = shapely_geom.Polygon
 
             polys: list[Any] = []
             for idx in range(len(self)):
@@ -4993,21 +4990,18 @@ class Regions:
         name_val = name or p.stem
         src_val = source or str(p)
         table_obj: Any = None
-        try:
-            import pyarrow.parquet as pq
-
+        pq = try_import_optional("pyarrow.parquet")
+        if pq is not None:
             table_obj = pq.read_table(str(p), columns=list(columns) if columns is not None else None)
-        except ImportError:
+        else:
             try:
-                import polars as pl
-
-                df = pl.read_parquet(str(p), columns=list(columns) if columns is not None else None)
-                table_obj = df
+                pl = import_optional_dependency("polars", feature="Regions.from_parquet()")
             except ImportError as exc:
                 raise ImportError(
                     "Reading GeoParquet files requires 'pyarrow' or 'polars' "
                     "(install with `pip install pyarrow` or `pip install polars`)."
                 ) from exc
+            table_obj = pl.read_parquet(str(p), columns=list(columns) if columns is not None else None)
 
         regs = cls.from_geoarrow(
             table_obj,
@@ -5218,7 +5212,7 @@ class Regions:
 
     def to_dataframe(self) -> Any:
         """Return region metadata as a ``pandas.DataFrame`` (lazy pandas import)."""
-        import pandas as pd
+        pd = import_optional_dependency("pandas", feature="Regions.to_dataframe()")
 
         data: dict[str, Any] = {
             "numbers": self._numbers,
@@ -5234,13 +5228,13 @@ class Regions:
 
     def to_geoseries(self) -> Any:
         """Return region geometries as a ``geopandas.GeoSeries`` (lazy geopandas import)."""
-        import geopandas as gpd
+        gpd = import_optional_dependency("geopandas", feature="Regions.to_geoseries()")
 
         return gpd.GeoSeries(self.polygons, crs=self._crs or "EPSG:4326")
 
     def to_geodataframe(self) -> Any:
         """Return regions and preserved metadata as a ``geopandas.GeoDataFrame``."""
-        import geopandas as gpd
+        gpd = import_optional_dependency("geopandas", feature="Regions.to_geodataframe()")
 
         df = self.to_dataframe()
         return gpd.GeoDataFrame(df, geometry=self.polygons, crs=self._crs or "EPSG:4326")
@@ -5282,12 +5276,7 @@ class Regions:
         fix_antimeridian: bool = True,
     ) -> Regions:
         """Reproject all region polygon rings to *target_crs* (lazy ``pyproj`` import)."""
-        try:
-            import pyproj
-        except ImportError as exc:
-            raise ImportError(
-                "pyproj is required for Regions.to_crs(); install it with `pip install pyproj`."
-            ) from exc
+        pyproj = import_optional_dependency("pyproj", feature="Regions.to_crs()")
 
         if self._crs is None:
             raise ValueError("Cannot reproject Regions with crs=None")
@@ -5380,12 +5369,7 @@ class Regions:
             grid, lon_b = _apply_wrap_lon_to_grid(grid, wrap_target, lon_b)
             return grid, wrap, lon_b, lat_b
 
-        try:
-            import pyproj
-        except ImportError as exc:
-            raise ImportError(
-                "pyproj is required when grid_crs is specified; install it with `pip install pyproj`."
-            ) from exc
+        pyproj = import_optional_dependency("pyproj", feature="grid_crs reprojection")
 
         if self._crs is None:
             raise ValueError("Cannot reproject grid coordinates when Regions.crs is None")
@@ -5938,12 +5922,7 @@ class Regions:
         wrap_target = _wrap_lon_domain(wrap_lon)
 
         if grid_crs is not None:
-            try:
-                import pyproj
-            except ImportError as exc:
-                raise ImportError(
-                    "pyproj is required when grid_crs is specified; install it with `pip install pyproj`."
-                ) from exc
+            pyproj = import_optional_dependency("pyproj", feature="grid_crs reprojection")
             if self._crs is None:
                 raise ValueError("Cannot reproject point coordinates when Regions.crs is None")
             src_crs = pyproj.CRS.from_user_input(grid_crs)
@@ -6103,7 +6082,9 @@ class Regions:
             return out_map
 
         if hasattr(table, "schema") and hasattr(table, "column_names") and hasattr(table, "append_column"):
-            import pyarrow as pa
+            pa = import_optional_dependency(
+                "pyarrow", feature="Regions.assign_regions() with pyarrow.Table"
+            )
 
             out_tbl = table
             if col in out_tbl.column_names:
@@ -6124,7 +6105,9 @@ class Regions:
             return out_tbl
 
         if hasattr(table, "with_columns"):
-            import polars as pl
+            pl = import_optional_dependency(
+                "polars", feature="Regions.assign_regions() with polars.DataFrame"
+            )
 
             cols_to_add = [pl.Series(col, regions_out)]
             if distance_col is not None:
@@ -9618,7 +9601,7 @@ def flatten_3D_mask(
         fill_val = out_dtype(eff_fill)
 
     if is_lazy:
-        import dask.array as da
+        da = import_optional_dependency("dask.array", feature="lazy Dask flatten_3D_mask")
 
         lazy_arr = raw_data
         if len(lazy_arr.chunks[region_axis]) > 1:
@@ -10069,9 +10052,7 @@ class BitpackedMask3D:
 
     def to_xarray(self, name: str = "mask_bitpacked") -> Any:
         """Wrap raw ``uint8`` bitplanes as a NetCDF/Zarr-friendly ``xarray.DataArray``."""
-        xr = _try_import_xarray()
-        if xr is None:
-            raise ImportError("to_xarray() requires xarray to be installed")
+        xr = import_optional_dependency("xarray", feature="BitpackedMask3D.to_xarray()")
         if self._grid is not None:
             coords, sdims = _resolve_2d_coords_for_xarray(None, self._grid)
             dims = ("bit_plane", *sdims)

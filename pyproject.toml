@@ -49,17 +49,35 @@ dependencies = [
 xarray = [
     "xarray>=2023.1.0",
 ]
+dask = [
+    "xarray>=2023.1.0",
+    "dask[array]>=2023.1.0",
+]
 plot = [
     "matplotlib>=3.6",
     "cartopy>=0.21",
+    "shapely>=2.0",
 ]
 geopandas = [
     "geopandas>=0.13",
     "shapely>=2.0",
 ]
+crs = [
+    "pyproj>=3.5",
+]
+all = [
+    "xarray>=2023.1.0",
+    "dask[array]>=2023.1.0",
+    "matplotlib>=3.6",
+    "cartopy>=0.21",
+    "geopandas>=0.13",
+    "shapely>=2.0",
+    "pyproj>=3.5",
+]
 dev = [
     "pytest>=7.0",
     "xarray>=2023.1.0",
+    "dask[array]>=2023.1.0",
     "ruff",
 ]
 

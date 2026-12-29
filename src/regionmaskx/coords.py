@@ -10,6 +10,8 @@ from typing import Any, NamedTuple
 import numpy as np
 from numpy.typing import NDArray
 
+from ._optional import import_optional_dependency
+
 _LON_CANDIDATES = (
     "lon",
     "longitude",
@@ -810,8 +812,8 @@ def dask_mask_rectilinear(
     name: str = "mask",
 ) -> Any:
     """Lazily compute a 2D or 3D mask across Dask spatial chunks via ``dask.array.blockwise``."""
-    import dask.array as da
-    import xarray as xr
+    da = import_optional_dependency("dask.array", feature="lazy Dask masking")
+    xr = import_optional_dependency("xarray", feature="lazy Dask masking")
 
     if spatial_chunks is not None:
         lat_c, lon_c = spatial_chunks
@@ -1062,8 +1064,8 @@ def dask_mask_curvilinear(
     name: str = "mask",
 ) -> Any:
     """Lazily compute a 2D or 3D mask across Dask curvilinear ``(y, x)`` chunks."""
-    import dask.array as da
-    import xarray as xr
+    da = import_optional_dependency("dask.array", feature="lazy Dask curvilinear masking")
+    xr = import_optional_dependency("xarray", feature="lazy Dask curvilinear masking")
 
     n_lat, n_lon = grid.lon.shape
     if spatial_chunks is not None:
@@ -1267,8 +1269,8 @@ def dask_mask_unstructured(
     name: str = "mask",
 ) -> Any:
     """Lazily compute a 1D or 2D ``(region, cell)`` mask across Dask unstructured cell chunks."""
-    import dask.array as da
-    import xarray as xr
+    da = import_optional_dependency("dask.array", feature="lazy Dask unstructured masking")
+    xr = import_optional_dependency("xarray", feature="lazy Dask unstructured masking")
 
     cell_dim = grid.dims[0]
     if cell_chunks is None:
@@ -1419,8 +1421,8 @@ def dask_mask_healpix(
     name: str = "mask",
 ) -> Any:
     """Lazily compute a 1D or 2D ``(region, cell)`` HEALPix mask across Dask cell chunks."""
-    import dask.array as da
-    import xarray as xr
+    da = import_optional_dependency("dask.array", feature="lazy Dask HEALPix masking")
+    xr = import_optional_dependency("xarray", feature="lazy Dask HEALPix masking")
 
     if cell_ids is None:
         n_total = 12 * nside * nside
@@ -1806,8 +1808,8 @@ def dask_reduce(
     Supports leading chunks (``time``, ``member``, ``level``, etc.) and spatial chunks
     (``lat``, ``lon`` / ``y``, ``x`` / ``cell`` / ``healpix`` / N-D swath) without calling ``.compute()``.
     """
-    import dask.array as da
-    import xarray as xr
+    da = import_optional_dependency("dask.array", feature="lazy Dask regional reductions")
+    xr = import_optional_dependency("xarray", feature="lazy Dask regional reductions")
 
     (
         mvf,
@@ -2364,8 +2366,8 @@ def dask_reduce_multi(
     lat_b: NDArray[np.float64] | None = None,
 ) -> Any:
     """Single-pass lazy multi-statistic regional reduction over Dask-backed DataArrays."""
-    import dask.array as da
-    import xarray as xr
+    da = import_optional_dependency("dask.array", feature="lazy Dask regional_stats")
+    xr = import_optional_dependency("xarray", feature="lazy Dask regional_stats")
 
     kind_list = [str(k) for k in kinds]
     if not kind_list:
