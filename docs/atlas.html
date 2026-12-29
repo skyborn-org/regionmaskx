@@ -32,7 +32,7 @@
       --ink: #101014;
       --ink-strong: #000000;
       --muted: rgba(16, 16, 20, 0.62);
-      --faint: rgba(16, 16, 20, 0.42);
+      --faint: rgba(16, 16, 20, 0.60);
       --line: rgba(16, 16, 20, 0.16);
       --line-strong: rgba(16, 16, 20, 0.40);
       --accent: #036ba0;
@@ -40,9 +40,10 @@
       --app: #0d4f8b;
       --app-ink: #0d4f8b;
       --teal: #036ba0;
-      --emerald: #059669;
+      --emerald: #046c4e;
       --invert-bg: #101014;
       --invert-fg: #f2f1ee;
+      --invert-accent: #5eead4;
       --specular: rgba(255, 255, 255, 0.65);
       --grid-dot: rgba(16, 16, 20, 0.13);
       --wing-bg: rgba(250, 249, 247, 0.84);
@@ -50,17 +51,17 @@
       --card-shadow-hover: 0 8px 24px rgba(16, 16, 20, 0.12);
       --drawer-backdrop: rgba(16, 16, 20, 0.28);
 
-      --st-implemented: #059669;
+      --st-implemented: #046c4e;
       --st-implemented-bg: rgba(5, 150, 105, 0.10);
-      --st-companion: #036ba0;
+      --st-companion: #035c8a;
       --st-companion-bg: rgba(3, 107, 160, 0.10);
       --st-candidate: #7c3aed;
       --st-candidate-bg: rgba(124, 58, 237, 0.10);
 
       --syn-kw: #0d4f8b;
       --syn-fn: #1659c4;
-      --syn-str: #b45309;
-      --syn-cmt: rgba(16, 16, 20, 0.45);
+      --syn-str: #a64b08;
+      --syn-cmt: rgba(16, 16, 20, 0.64);
       color-scheme: light;
     }
 
@@ -71,7 +72,7 @@
       --ink: #f2f1ee;
       --ink-strong: #ffffff;
       --muted: rgba(242, 241, 238, 0.62);
-      --faint: rgba(242, 241, 238, 0.40);
+      --faint: rgba(242, 241, 238, 0.58);
       --line: rgba(242, 241, 238, 0.15);
       --line-strong: rgba(242, 241, 238, 0.40);
       --accent: #38bdf8;
@@ -82,6 +83,7 @@
       --emerald: #34d399;
       --invert-bg: #ffffff;
       --invert-fg: #0b0b0c;
+      --invert-accent: #0f766e;
       --specular: rgba(255, 255, 255, 0.08);
       --grid-dot: rgba(242, 241, 238, 0.11);
       --wing-bg: rgba(16, 16, 20, 0.86);
@@ -99,7 +101,7 @@
       --syn-kw: #38bdf8;
       --syn-fn: #74aaff;
       --syn-str: #f4a82c;
-      --syn-cmt: rgba(242, 241, 238, 0.44);
+      --syn-cmt: rgba(242, 241, 238, 0.60);
       color-scheme: dark;
     }
 
@@ -428,8 +430,12 @@
 
     .pill-btn .pill-cnt {
       font-size: 10px;
-      opacity: 0.72;
+      color: var(--faint);
       font-variant-numeric: tabular-nums;
+    }
+
+    .pill-btn.is-active .pill-cnt {
+      color: var(--invert-fg);
     }
 
     .ctrl-right {
@@ -584,7 +590,7 @@
       color: var(--app-ink);
     }
 
-    .wing-tab.is-active .wing-tab__code { color: var(--teal); }
+    .wing-tab.is-active .wing-tab__code { color: var(--invert-accent); }
 
     .canvas-controls {
       display: flex;
