@@ -3,13 +3,10 @@
 from __future__ import annotations
 
 import importlib
-import sys
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
 from pkgutil import extend_path
 from typing import Any
-
-sys.dont_write_bytecode = True
 
 # Allow `PYTHONPATH=src` dev runs to discover the compiled `_regionmaskx_rs` extension in site-packages.
 __path__ = extend_path(__path__, __name__)

@@ -4713,6 +4713,12 @@ class Regions:
             if crs_str:
                 eff_crs = crs_str
         elif suffix in (".geojson", ".json"):
+            if eff_bbox is not None:
+                raise NotImplementedError(
+                    f"bbox filtering is not supported for {suffix!r} files in Regions.from_file(); "
+                    "supported formats for bbox filtering are .fgb, .parquet, and .geoparquet. "
+                    "Omit bbox to load all regions or convert the file to FlatGeobuf/GeoParquet."
+                )
             text = p.read_text(encoding="utf-8")
             prep, cols = _rs.PreparedRegions.from_geojson(
                 text,
@@ -4723,6 +4729,12 @@ class Regions:
                 gcj02=gcj02,
             )
         elif suffix == ".shp":
+            if eff_bbox is not None:
+                raise NotImplementedError(
+                    f"bbox filtering is not supported for {suffix!r} files in Regions.from_file(); "
+                    "supported formats for bbox filtering are .fgb, .parquet, and .geoparquet. "
+                    "Omit bbox to load all regions or convert the file to FlatGeobuf/GeoParquet."
+                )
             prep, cols = _rs.PreparedRegions.from_shapefile(
                 str(p),
                 number_col=numbers,
@@ -5980,16 +5992,21 @@ class Regions:
         parallel = bool(opts["parallel"])
         use_ov_res = self._effective_overlap_resolution(overlap)
 
-        is_dask_input = (
+        is_dask_candidate = (
             lat is None
             and not sparse
             and not bitpacked
-            and not drop
             and is_xarray_object(lon_or_obj)
             and not hasattr(lon_or_obj, "data_vars")
             and is_dask_collection(lon_or_obj)
             and as_numpy is not True
         )
+        if is_dask_candidate and drop:
+            raise ValueError(
+                "drop=True is not supported for lazy Dask mask_3D because active regions "
+                "cannot be determined without eager evaluation; pass drop=False or call .compute() first."
+            )
+        is_dask_input = is_dask_candidate
         grid = extract_grid_coords(lon_or_obj, lat, use_cf=use_cf, unstructured=unstructured)
         grid, wrap, _, _ = self._prepare_grid_for_regions(
             grid, grid_crs=grid_crs, wrap_lon=wrap_lon
@@ -6566,17 +6583,22 @@ class Regions:
         if not is_f64 and dtype not in ("float32", np.float32, None):
             raise ValueError(f"Unsupported fractional mask dtype {dtype!r}")
 
-        is_dask_input = (
+        is_dask_candidate = (
             lat is None
             and lon_b is None
             and lat_b is None
             and not sparse
-            and not drop
             and is_xarray_object(lon_or_obj)
             and not hasattr(lon_or_obj, "data_vars")
             and is_dask_collection(lon_or_obj)
             and as_numpy is not True
         )
+        if is_dask_candidate and drop:
+            raise ValueError(
+                "drop=True is not supported for lazy Dask mask_3D_frac because active regions "
+                "cannot be determined without eager evaluation; pass drop=False or call .compute() first."
+            )
+        is_dask_input = is_dask_candidate
 
         if lon_or_obj is None and lat is None and lon_b is not None and lat_b is not None:
             lb_raw = np.ascontiguousarray(
