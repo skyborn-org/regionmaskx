@@ -2056,38 +2056,15 @@ fn clip_buf_half_plane(
     }
 }
 
-#[inline]
-fn clip_ring_against_triangle<'a>(
-    r_lons: &[f64],
-    r_lats: &[f64],
-    tri: [(f64, f64); 3],
-    delta_x: f64,
-    buf_a: &'a mut Vec<(f64, f64)>,
-    buf_b: &'a mut Vec<(f64, f64)>,
-) -> &'a [(f64, f64)] {
-    let t0 = (tri[0].0 - delta_x, tri[0].1);
-    let t1 = (tri[1].0 - delta_x, tri[1].1);
-    let t2 = (tri[2].0 - delta_x, tri[2].1);
-
-    clip_ring_half_plane_raw(r_lons, r_lats, t0, t1, buf_a);
-    if buf_a.len() < 3 {
-        return &[];
-    }
-    clip_buf_half_plane(buf_a, t1, t2, buf_b);
-    if buf_b.len() < 3 {
-        return &[];
-    }
-    clip_buf_half_plane(buf_b, t2, t0, buf_a);
-    if buf_a.len() < 3 {
-        &[]
-    } else {
-        buf_a.as_slice()
-    }
+#[derive(Clone, Copy)]
+enum ClipRingSource<'a> {
+    Raw(&'a [f64], &'a [f64]),
+    Slice(&'a [(f64, f64)]),
 }
 
 #[inline]
-fn clip_slice_against_triangle<'a>(
-    ring_pts: &[(f64, f64)],
+fn clip_against_triangle<'a>(
+    source: ClipRingSource<'_>,
     tri: [(f64, f64); 3],
     delta_x: f64,
     buf_a: &'a mut Vec<(f64, f64)>,
@@ -2097,7 +2074,14 @@ fn clip_slice_against_triangle<'a>(
     let t1 = (tri[1].0 - delta_x, tri[1].1);
     let t2 = (tri[2].0 - delta_x, tri[2].1);
 
-    clip_buf_half_plane(ring_pts, t0, t1, buf_a);
+    match source {
+        ClipRingSource::Raw(r_lons, r_lats) => {
+            clip_ring_half_plane_raw(r_lons, r_lats, t0, t1, buf_a);
+        }
+        ClipRingSource::Slice(ring_pts) => {
+            clip_buf_half_plane(ring_pts, t0, t1, buf_a);
+        }
+    }
     if buf_a.len() < 3 {
         return &[];
     }
@@ -2117,41 +2101,50 @@ fn clip_slice_against_triangle<'a>(
 /// pre-clipping candidate rings so edges collinear with tile boundaries are never dropped.
 const TILE_CLIP_PAD: f64 = 1e-9;
 
+#[derive(Clone, Copy)]
+struct RingClipMeta {
+    is_hole: bool,
+    pole_mode: PoleMode,
+    orient_sign: f64,
+    delta: f64,
+    /// Ring bounding box already shifted by `delta` into tile/quad longitude space.
+    shifted_bbox: BBox,
+}
+
 /// Metadata for a single polygon ring pre-clipped to a padded `8x8` curvilinear tile bounding box
 /// for a specific longitude wrap shift `delta` (`k * 360.0`).
 #[derive(Clone, Copy)]
-pub(crate) struct ClippedTileRing {
-    pub v_start: usize,
-    pub v_len: usize,
-    pub is_hole: bool,
-    pub pole_mode: PoleMode,
-    pub orient_sign: f64,
-    pub delta: f64,
-    /// Clipped ring bounding box already shifted by `delta` into tile/quad longitude space.
-    pub shifted_bbox: BBox,
+struct ClippedTileRing {
+    v_start: usize,
+    v_len: usize,
+    meta: RingClipMeta,
 }
 
 /// Metadata for a single `PreparedPart` whose rings have been pre-clipped to a tile bounding box.
 #[derive(Clone, Copy)]
-pub(crate) struct ClippedTilePart {
-    pub part_idx: u32,
-    pub ring_start: usize,
-    pub ring_len: usize,
+struct ClippedTilePart {
+    part_idx: u32,
+    ring_start: usize,
+    ring_len: usize,
 }
 
 /// Reusable per-thread scratch buffers for tile-level ring pre-clipping and per-cell triangle
 /// clipping across `8x8` curvilinear fractional kernels.
 #[derive(Default)]
 pub(crate) struct CurvilinearTileClipScratch {
-    pub(crate) buf_a: Vec<(f64, f64)>,
-    pub(crate) buf_b: Vec<(f64, f64)>,
+    buf_a: Vec<(f64, f64)>,
+    buf_b: Vec<(f64, f64)>,
     row_buf: Vec<(f64, f64)>,
-    pub(crate) verts: Vec<(f64, f64)>,
-    pub(crate) rings: Vec<ClippedTileRing>,
-    pub(crate) parts: Vec<ClippedTilePart>,
+    verts: Vec<(f64, f64)>,
+    rings: Vec<ClippedTileRing>,
+    parts: Vec<ClippedTilePart>,
 }
 
 impl CurvilinearTileClipScratch {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.parts.is_empty()
+    }
     /// Pre-clips candidate `part_indices` against `tile_bbox` padded by `TILE_CLIP_PAD`.
     /// Must only be called on non-straddling tiles (`!tile.straddles_antimeridian`).
     pub(crate) fn clip_parts_to_tile(
@@ -2270,11 +2263,18 @@ impl CurvilinearTileClipScratch {
                     self.rings.push(ClippedTileRing {
                         v_start,
                         v_len: clipped.len(),
-                        is_hole: ring.is_hole,
-                        pole_mode: ring.pole_mode,
-                        orient_sign: ring.orient_sign,
-                        delta,
-                        shifted_bbox: BBox::new(c_min_x + delta, c_min_y, c_max_x + delta, c_max_y),
+                        meta: RingClipMeta {
+                            is_hole: ring.is_hole,
+                            pole_mode: ring.pole_mode,
+                            orient_sign: ring.orient_sign,
+                            delta,
+                            shifted_bbox: BBox::new(
+                                c_min_x + delta,
+                                c_min_y,
+                                c_max_x + delta,
+                                c_max_y,
+                            ),
+                        },
                     });
                 }
             }
@@ -2289,61 +2289,125 @@ impl CurvilinearTileClipScratch {
         }
     }
 
-    /// Evaluates clamped total fractional overlap (`0.0..=1.0`) between `quad` and all
-    /// pre-clipped parts currently stored in `self`.
+    /// Computes exact fractional overlap (`0.0..=1.0`) between a single pre-clipped tile part
+    /// and a `PreparedQuad` while preserving the interior/exterior fast-paths.
     #[inline]
-    pub(crate) fn eval_quad_clipped_parts(
+    fn eval_quad_clipped_part_frac(
         &mut self,
         regions: &PreparedRegions,
+        cp: ClippedTilePart,
         quad: &PreparedQuad,
         opts: MaskOptions,
     ) -> f64 {
-        let parts = regions.spatial_index().parts();
-        let mut reg_f = 0.0_f64;
-        for idx in 0..self.parts.len() {
-            let cp = self.parts[idx];
-            let part = &parts[cp.part_idx as usize];
-            let clipped_rings = &self.rings[cp.ring_start..cp.ring_start + cp.ring_len];
-            let pf = eval_quad_clipped_part_frac(
-                regions,
-                part,
-                clipped_rings,
-                &self.verts,
+        let spatial = regions.spatial_index();
+        let part = &spatial.parts()[cp.part_idx as usize];
+        let clipped_rings = &self.rings[cp.ring_start..cp.ring_start + cp.ring_len];
+        if clipped_rings.is_empty() {
+            return 0.0;
+        }
+        if let QuadPartPrecheck::Resolved(frac) =
+            quad_part_interior_fast_path(spatial, part, quad, opts)
+        {
+            return frac;
+        }
+
+        let mut area_acc = 0.0_f64;
+        for ring in clipped_rings {
+            let ring_pts = &self.verts[ring.v_start..ring.v_start + ring.v_len];
+            accumulate_ring_quad_area(
+                ClipRingSource::Slice(ring_pts),
+                ring.meta,
                 quad,
-                opts,
+                opts.area_mode,
                 &mut self.buf_a,
                 &mut self.buf_b,
+                &mut area_acc,
             );
-            if pf > 0.0 {
-                reg_f = (reg_f + pf).clamp(0.0, 1.0);
-                if reg_f >= 1.0 {
-                    break;
+        }
+        (area_acc / quad.total_area).clamp(0.0, 1.0)
+    }
+
+    /// Evaluates clamped total fractional overlap (`0.0..=1.0`) between `quad` and either the
+    /// pre-clipped tile parts (`use_clipped == true`) or `part_indices` directly against original
+    /// polygon rings (`use_clipped == false`), stopping early once `reg_f >= 1.0` or `stop(reg_f)`
+    /// holds.
+    #[inline]
+    pub(crate) fn eval_quad_tile_parts_until(
+        &mut self,
+        regions: &PreparedRegions,
+        use_clipped: bool,
+        part_indices: impl IntoIterator<Item = u32>,
+        quad: &PreparedQuad,
+        opts: MaskOptions,
+        stop: impl Fn(f64) -> bool,
+    ) -> f64 {
+        let mut reg_f = 0.0_f64;
+        if use_clipped {
+            for idx in 0..self.parts.len() {
+                let cp = self.parts[idx];
+                let pf = self.eval_quad_clipped_part_frac(regions, cp, quad, opts);
+                if pf > 0.0 {
+                    reg_f = (reg_f + pf).clamp(0.0, 1.0);
+                    if reg_f >= 1.0 || stop(reg_f) {
+                        break;
+                    }
+                }
+            }
+        } else {
+            let parts = regions.spatial_index().parts();
+            for p_idx in part_indices {
+                let pf = eval_quad_part_frac(
+                    regions,
+                    &parts[p_idx as usize],
+                    quad,
+                    opts,
+                    &mut self.buf_a,
+                    &mut self.buf_b,
+                );
+                if pf > 0.0 {
+                    reg_f = (reg_f + pf).clamp(0.0, 1.0);
+                    if reg_f >= 1.0 || stop(reg_f) {
+                        break;
+                    }
                 }
             }
         }
         reg_f
     }
+
+    /// Evaluates clamped total fractional overlap (`0.0..=1.0`) between `quad` and either the
+    /// pre-clipped tile parts (`use_clipped == true`) or `part_indices` directly against original
+    /// polygon rings (`use_clipped == false`).
+    #[inline]
+    pub(crate) fn eval_quad_tile_parts(
+        &mut self,
+        regions: &PreparedRegions,
+        use_clipped: bool,
+        part_indices: impl IntoIterator<Item = u32>,
+        quad: &PreparedQuad,
+        opts: MaskOptions,
+    ) -> f64 {
+        self.eval_quad_tile_parts_until(regions, use_clipped, part_indices, quad, opts, |_| false)
+    }
 }
 
-/// Computes exact fractional overlap (`0.0..=1.0`) between a single `PreparedPart` and a
-/// `PreparedQuad` using pre-clipped tile rings while preserving the interior/exterior fast-paths.
+enum QuadPartPrecheck {
+    Resolved(f64),
+    NeedsClipping(std::ops::RangeInclusive<i32>),
+}
+
+/// Fast-path check for a single `PreparedPart` vs `PreparedQuad`: rejects disjoint latitude/longitude
+/// bands and resolves interior/exterior cells when no polygon edge intersects the quad bounding box
+/// across valid wrap shifts.
 #[inline]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn eval_quad_clipped_part_frac(
-    regions: &PreparedRegions,
+fn quad_part_interior_fast_path(
+    spatial: &RegionSpatialIndex,
     part: &PreparedPart,
-    clipped_rings: &[ClippedTileRing],
-    verts: &[(f64, f64)],
     quad: &PreparedQuad,
     opts: MaskOptions,
-    buf_a: &mut Vec<(f64, f64)>,
-    buf_b: &mut Vec<(f64, f64)>,
-) -> f64 {
-    if clipped_rings.is_empty()
-        || quad.bbox.max_lat <= part.bbox.min_lat
-        || quad.bbox.min_lat >= part.bbox.max_lat
-    {
-        return 0.0;
+) -> QuadPartPrecheck {
+    if quad.bbox.max_lat <= part.bbox.min_lat || quad.bbox.min_lat >= part.bbox.max_lat {
+        return QuadPartPrecheck::Resolved(0.0);
     }
     let wrap = opts.wrap_lon || part.pole_mode != PoleMode::None;
     let shifts = lon_wrap_shift_range(
@@ -2354,10 +2418,8 @@ pub(crate) fn eval_quad_clipped_part_frac(
         wrap,
     );
     if shifts.is_empty() {
-        return 0.0;
+        return QuadPartPrecheck::Resolved(0.0);
     }
-
-    let spatial = regions.spatial_index();
 
     // Fast interior/exterior check when no polygon edge intersects quad bbox across shifts.
     let mut any_edge_hits_any_shift = false;
@@ -2394,69 +2456,69 @@ pub(crate) fn eval_quad_clipped_part_frac(
                         EdgeRule::Regionmask,
                     )
                 {
-                    return 1.0;
+                    return QuadPartPrecheck::Resolved(1.0);
                 }
             }
-            return 0.0;
+            return QuadPartPrecheck::Resolved(0.0);
         }
         let interior_opts = MaskOptions {
             edge_rule: EdgeRule::Regionmask,
             ..opts
         };
-        return if point_in_part(
-            spatial,
-            part,
-            quad.interior_pt.0,
-            quad.interior_pt.1,
-            interior_opts,
-        ) {
-            1.0
-        } else {
-            0.0
-        };
+        return QuadPartPrecheck::Resolved(
+            if point_in_part(
+                spatial,
+                part,
+                quad.interior_pt.0,
+                quad.interior_pt.1,
+                interior_opts,
+            ) {
+                1.0
+            } else {
+                0.0
+            },
+        );
     }
 
-    let mut area_acc = 0.0_f64;
-    for ring in clipped_rings {
-        if !ring.shifted_bbox.intersects(&quad.bbox) {
-            continue;
-        }
-        let ring_pts = &verts[ring.v_start..ring.v_start + ring.v_len];
-        let sign = if ring.is_hole { -1.0 } else { 1.0 };
+    QuadPartPrecheck::NeedsClipping(shifts)
+}
 
-        if quad.area_a > 0.0 && ring.shifted_bbox.intersects(&quad.tri_a_bbox) {
-            let clipped =
-                clip_slice_against_triangle(ring_pts, quad.tri_a, ring.delta, buf_a, buf_b);
+#[inline]
+fn accumulate_ring_quad_area(
+    source: ClipRingSource<'_>,
+    meta: RingClipMeta,
+    quad: &PreparedQuad,
+    area_mode: AreaMode,
+    buf_a: &mut Vec<(f64, f64)>,
+    buf_b: &mut Vec<(f64, f64)>,
+    area_acc: &mut f64,
+) {
+    if !meta.shifted_bbox.intersects(&quad.bbox) {
+        return;
+    }
+    let sign = if meta.is_hole { -1.0 } else { 1.0 };
+    for (tri_area, tri_bbox, tri) in [
+        (quad.area_a, &quad.tri_a_bbox, quad.tri_a),
+        (quad.area_b, &quad.tri_b_bbox, quad.tri_b),
+    ] {
+        if tri_area > 0.0 && meta.shifted_bbox.intersects(tri_bbox) {
+            let clipped = clip_against_triangle(source, tri, meta.delta, buf_a, buf_b);
             if clipped.len() >= 3 {
-                let a = if ring.pole_mode != PoleMode::None {
-                    ring.orient_sign * clipped_poly_signed_area(clipped, opts.area_mode)
+                let a = if meta.pole_mode != PoleMode::None {
+                    meta.orient_sign * clipped_poly_signed_area(clipped, area_mode)
                 } else {
-                    clipped_poly_area(clipped, opts.area_mode)
+                    clipped_poly_area(clipped, area_mode)
                 };
-                area_acc += sign * a;
-            }
-        }
-        if quad.area_b > 0.0 && ring.shifted_bbox.intersects(&quad.tri_b_bbox) {
-            let clipped =
-                clip_slice_against_triangle(ring_pts, quad.tri_b, ring.delta, buf_a, buf_b);
-            if clipped.len() >= 3 {
-                let a = if ring.pole_mode != PoleMode::None {
-                    ring.orient_sign * clipped_poly_signed_area(clipped, opts.area_mode)
-                } else {
-                    clipped_poly_area(clipped, opts.area_mode)
-                };
-                area_acc += sign * a;
+                *area_acc += sign * a;
             }
         }
     }
-
-    (area_acc / quad.total_area).clamp(0.0, 1.0)
 }
 
 /// Computes exact fractional overlap (`0.0..=1.0`) between a single `PreparedPart` and a
 /// `PreparedQuad` via interior fast-path and 2-triangle Sutherland–Hodgman clipping.
 #[inline]
-pub(crate) fn eval_quad_part_frac(
+fn eval_quad_part_frac(
     regions: &PreparedRegions,
     part: &PreparedPart,
     quad: &PreparedQuad,
@@ -2464,79 +2526,11 @@ pub(crate) fn eval_quad_part_frac(
     buf_a: &mut Vec<(f64, f64)>,
     buf_b: &mut Vec<(f64, f64)>,
 ) -> f64 {
-    if quad.bbox.max_lat <= part.bbox.min_lat || quad.bbox.min_lat >= part.bbox.max_lat {
-        return 0.0;
-    }
-    let wrap = opts.wrap_lon || part.pole_mode != PoleMode::None;
-    let shifts = lon_wrap_shift_range(
-        part.bbox.min_lon,
-        part.bbox.max_lon,
-        quad.bbox.min_lon,
-        quad.bbox.max_lon,
-        wrap,
-    );
-    if shifts.is_empty() {
-        return 0.0;
-    }
-
     let spatial = regions.spatial_index();
-
-    // Fast interior/exterior check when no polygon edge intersects quad bbox across shifts.
-    let mut any_edge_hits_any_shift = false;
-    for k in shifts.clone() {
-        let delta = (k as f64) * 360.0;
-        let rx0 = quad.bbox.min_lon - delta;
-        let rx1 = quad.bbox.max_lon - delta;
-        if rx1 <= part.bbox.min_lon || rx0 >= part.bbox.max_lon {
-            continue;
-        }
-        if spatial.part_any_edge_intersects_aabb(
-            part,
-            rx0,
-            quad.bbox.min_lat,
-            rx1,
-            quad.bbox.max_lat,
-        ) {
-            any_edge_hits_any_shift = true;
-            break;
-        }
-    }
-    if !any_edge_hits_any_shift {
-        if part.pole_mode == PoleMode::None {
-            for k in shifts {
-                let delta = (k as f64) * 360.0;
-                let qx = quad.interior_pt.0 - delta;
-                if qx >= part.bbox.min_lon
-                    && qx <= part.bbox.max_lon
-                    && point_in_nonpolar_part_unwrapped(
-                        spatial,
-                        part,
-                        qx,
-                        quad.interior_pt.1,
-                        EdgeRule::Regionmask,
-                    )
-                {
-                    return 1.0;
-                }
-            }
-            return 0.0;
-        }
-        let interior_opts = MaskOptions {
-            edge_rule: EdgeRule::Regionmask,
-            ..opts
-        };
-        return if point_in_part(
-            spatial,
-            part,
-            quad.interior_pt.0,
-            quad.interior_pt.1,
-            interior_opts,
-        ) {
-            1.0
-        } else {
-            0.0
-        };
-    }
+    let shifts = match quad_part_interior_fast_path(spatial, part, quad, opts) {
+        QuadPartPrecheck::Resolved(frac) => return frac,
+        QuadPartPrecheck::NeedsClipping(shifts) => shifts,
+    };
 
     let mut area_acc = 0.0_f64;
     for ring in spatial.part_rings(part) {
@@ -2547,38 +2541,24 @@ pub(crate) fn eval_quad_part_frac(
         if r_lons.len() < 3 {
             continue;
         }
-        let sign = if ring.is_hole { -1.0 } else { 1.0 };
-
         for k in shifts.clone() {
             let delta = (k as f64) * 360.0;
-            let shifted_ring_bbox = ring.bbox.shifted_lon(delta);
-            if !shifted_ring_bbox.intersects(&quad.bbox) {
-                continue;
-            }
-            if quad.area_a > 0.0 && shifted_ring_bbox.intersects(&quad.tri_a_bbox) {
-                let clipped =
-                    clip_ring_against_triangle(r_lons, r_lats, quad.tri_a, delta, buf_a, buf_b);
-                if clipped.len() >= 3 {
-                    let a = if ring.pole_mode != PoleMode::None {
-                        ring.orient_sign * clipped_poly_signed_area(clipped, opts.area_mode)
-                    } else {
-                        clipped_poly_area(clipped, opts.area_mode)
-                    };
-                    area_acc += sign * a;
-                }
-            }
-            if quad.area_b > 0.0 && shifted_ring_bbox.intersects(&quad.tri_b_bbox) {
-                let clipped =
-                    clip_ring_against_triangle(r_lons, r_lats, quad.tri_b, delta, buf_a, buf_b);
-                if clipped.len() >= 3 {
-                    let a = if ring.pole_mode != PoleMode::None {
-                        ring.orient_sign * clipped_poly_signed_area(clipped, opts.area_mode)
-                    } else {
-                        clipped_poly_area(clipped, opts.area_mode)
-                    };
-                    area_acc += sign * a;
-                }
-            }
+            let meta = RingClipMeta {
+                is_hole: ring.is_hole,
+                pole_mode: ring.pole_mode,
+                orient_sign: ring.orient_sign,
+                delta,
+                shifted_bbox: ring.bbox.shifted_lon(delta),
+            };
+            accumulate_ring_quad_area(
+                ClipRingSource::Raw(r_lons, r_lats),
+                meta,
+                quad,
+                opts.area_mode,
+                buf_a,
+                buf_b,
+                &mut area_acc,
+            );
         }
     }
 
@@ -2678,7 +2658,8 @@ fn eval_curvilinear_frac_tile_for_parts_target<Out, Target>(
         }
     }
 
-    if !tile.straddles_antimeridian {
+    let use_clipped = !tile.straddles_antimeridian;
+    if use_clipped {
         boundary_parts.clear();
         for &p_idx in tile_parts {
             let part = &parts[p_idx as usize];
@@ -2698,50 +2679,25 @@ fn eval_curvilinear_frac_tile_for_parts_target<Out, Target>(
         if clip_scratch.parts.is_empty() {
             return;
         }
-        for lr in 0..rows_in_strip {
-            let r = r0 + lr;
-            let out_base = lr * n_lon;
-            for c in c0..c1 {
-                let verts = curvi_quad_vertices(lon_b, lat_b, b_cols, r, c);
-                let Some(quad) = prepare_quad(verts, opts.area_mode) else {
-                    continue;
-                };
-                let reg_f = clip_scratch.eval_quad_clipped_parts(regions, &quad, opts);
-                if target.passes(reg_f) {
-                    strip_out[out_base + c] = target.convert(reg_f);
-                }
-            }
-        }
-    } else {
-        for lr in 0..rows_in_strip {
-            let r = r0 + lr;
-            let out_base = lr * n_lon;
-            for c in c0..c1 {
-                let verts = curvi_quad_vertices(lon_b, lat_b, b_cols, r, c);
-                let Some(quad) = prepare_quad(verts, opts.area_mode) else {
-                    continue;
-                };
-                let mut reg_f = 0.0_f64;
-                for &p_idx in tile_parts {
-                    let part = &parts[p_idx as usize];
-                    let pf = eval_quad_part_frac(
-                        regions,
-                        part,
-                        &quad,
-                        opts,
-                        &mut clip_scratch.buf_a,
-                        &mut clip_scratch.buf_b,
-                    );
-                    if pf > 0.0 {
-                        reg_f = (reg_f + pf).clamp(0.0, 1.0);
-                        if reg_f >= 1.0 {
-                            break;
-                        }
-                    }
-                }
-                if target.passes(reg_f) {
-                    strip_out[out_base + c] = target.convert(reg_f);
-                }
+    }
+
+    for lr in 0..rows_in_strip {
+        let r = r0 + lr;
+        let out_base = lr * n_lon;
+        for c in c0..c1 {
+            let verts = curvi_quad_vertices(lon_b, lat_b, b_cols, r, c);
+            let Some(quad) = prepare_quad(verts, opts.area_mode) else {
+                continue;
+            };
+            let reg_f = clip_scratch.eval_quad_tile_parts(
+                regions,
+                use_clipped,
+                tile_parts.iter().copied(),
+                &quad,
+                opts,
+            );
+            if target.passes(reg_f) {
+                strip_out[out_base + c] = target.convert(reg_f);
             }
         }
     }
@@ -2775,6 +2731,18 @@ where
     let spatial = regions.spatial_index();
     let parts = spatial.parts();
 
+    let tile_has_valid_quad = || {
+        for r in r0..r1 {
+            for c in c0..c1 {
+                let verts = curvi_quad_vertices(lon_b, lat_b, b_cols, r, c);
+                if prepare_quad(verts, opts.area_mode).is_some() {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+
     if target.passes(1.0) {
         for &p_idx in tile_parts {
             let part = &parts[p_idx as usize];
@@ -2782,33 +2750,18 @@ where
                 && ((part.pole_mode == PoleMode::North && tile.bbox.min_lat > part.edge_max_lat)
                     || (part.pole_mode == PoleMode::South && tile.bbox.max_lat < part.edge_min_lat))
             {
-                for r in r0..r1 {
-                    for c in c0..c1 {
-                        let verts = curvi_quad_vertices(lon_b, lat_b, b_cols, r, c);
-                        if prepare_quad(verts, opts.area_mode).is_some() {
-                            return true;
-                        }
-                    }
-                }
-                return false;
+                return tile_has_valid_quad();
             }
         }
     }
 
-    if !tile.straddles_antimeridian {
+    let use_clipped = !tile.straddles_antimeridian;
+    if use_clipped {
         boundary_parts.clear();
         for &p_idx in tile_parts {
             match classify_tile_vs_part(spatial, &parts[p_idx as usize], tile.bbox, opts) {
                 TileContainment::StrictlyInside if target.passes(1.0) => {
-                    for r in r0..r1 {
-                        for c in c0..c1 {
-                            let verts = curvi_quad_vertices(lon_b, lat_b, b_cols, r, c);
-                            if prepare_quad(verts, opts.area_mode).is_some() {
-                                return true;
-                            }
-                        }
-                    }
-                    return false;
+                    return tile_has_valid_quad();
                 }
                 TileContainment::StrictlyInside | TileContainment::StrictlyOutside => {}
                 TileContainment::Boundary => boundary_parts.push(p_idx),
@@ -2821,61 +2774,24 @@ where
         if clip_scratch.parts.is_empty() {
             return false;
         }
-        for r in r0..r1 {
-            for c in c0..c1 {
-                let verts = curvi_quad_vertices(lon_b, lat_b, b_cols, r, c);
-                let Some(quad) = prepare_quad(verts, opts.area_mode) else {
-                    continue;
-                };
-                let mut reg_f = 0.0_f64;
-                for idx in 0..clip_scratch.parts.len() {
-                    let cp = clip_scratch.parts[idx];
-                    let part = &parts[cp.part_idx as usize];
-                    let clipped_rings =
-                        &clip_scratch.rings[cp.ring_start..cp.ring_start + cp.ring_len];
-                    let pf = eval_quad_clipped_part_frac(
-                        regions,
-                        part,
-                        clipped_rings,
-                        &clip_scratch.verts,
-                        &quad,
-                        opts,
-                        &mut clip_scratch.buf_a,
-                        &mut clip_scratch.buf_b,
-                    );
-                    if pf > 0.0 {
-                        reg_f = (reg_f + pf).clamp(0.0, 1.0);
-                        if target.passes(reg_f) {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-    } else {
-        for r in r0..r1 {
-            for c in c0..c1 {
-                let verts = curvi_quad_vertices(lon_b, lat_b, b_cols, r, c);
-                let Some(quad) = prepare_quad(verts, opts.area_mode) else {
-                    continue;
-                };
-                let mut reg_f = 0.0_f64;
-                for &p_idx in tile_parts {
-                    let pf = eval_quad_part_frac(
-                        regions,
-                        &parts[p_idx as usize],
-                        &quad,
-                        opts,
-                        &mut clip_scratch.buf_a,
-                        &mut clip_scratch.buf_b,
-                    );
-                    if pf > 0.0 {
-                        reg_f = (reg_f + pf).clamp(0.0, 1.0);
-                        if target.passes(reg_f) {
-                            return true;
-                        }
-                    }
-                }
+    }
+
+    for r in r0..r1 {
+        for c in c0..c1 {
+            let verts = curvi_quad_vertices(lon_b, lat_b, b_cols, r, c);
+            let Some(quad) = prepare_quad(verts, opts.area_mode) else {
+                continue;
+            };
+            let reg_f = clip_scratch.eval_quad_tile_parts_until(
+                regions,
+                use_clipped,
+                tile_parts.iter().copied(),
+                &quad,
+                opts,
+                |f| target.passes(f),
+            );
+            if reg_f > 0.0 && target.passes(reg_f) {
+                return true;
             }
         }
     }
@@ -3800,7 +3716,8 @@ pub fn mask_curvilinear_i32_min_frac_into(
                     continue;
                 }
 
-                if !tile.straddles_antimeridian {
+                let use_clipped = !tile.straddles_antimeridian;
+                if use_clipped {
                     clip_scratch.clip_parts_to_tile(
                         spatial,
                         ranked_parts[group_start..i].iter().map(|&(_, _, p)| p),
@@ -3810,54 +3727,27 @@ pub fn mask_curvilinear_i32_min_frac_into(
                     if clip_scratch.parts.is_empty() {
                         continue;
                     }
-                    for idx in 0..n_tile_cells {
-                        if resolved[idx] {
-                            continue;
-                        }
-                        let Some(quad) = quads[idx] else {
-                            continue;
-                        };
-                        let reg_f = clip_scratch.eval_quad_clipped_parts(regions, &quad, opts);
-                        if min_frac_passes(reg_f, min_frac) {
-                            resolved[idx] = true;
-                            resolved_count += 1;
-                            let lr = idx / cols_in_tile;
-                            let lc = idx % cols_in_tile;
-                            strip_out[lr * n_lon + c0 + lc] = reg_i32;
-                        }
+                }
+                for idx in 0..n_tile_cells {
+                    if resolved[idx] {
+                        continue;
                     }
-                } else {
-                    for idx in 0..n_tile_cells {
-                        if resolved[idx] {
-                            continue;
-                        }
-                        let Some(quad) = quads[idx] else {
-                            continue;
-                        };
-                        let mut reg_f = 0.0_f64;
-                        for &(_, _, p_idx) in &ranked_parts[group_start..i] {
-                            let pf = eval_quad_part_frac(
-                                regions,
-                                &parts[p_idx as usize],
-                                &quad,
-                                opts,
-                                &mut clip_scratch.buf_a,
-                                &mut clip_scratch.buf_b,
-                            );
-                            if pf > 0.0 {
-                                reg_f = (reg_f + pf).clamp(0.0, 1.0);
-                                if reg_f >= 1.0 {
-                                    break;
-                                }
-                            }
-                        }
-                        if min_frac_passes(reg_f, min_frac) {
-                            resolved[idx] = true;
-                            resolved_count += 1;
-                            let lr = idx / cols_in_tile;
-                            let lc = idx % cols_in_tile;
-                            strip_out[lr * n_lon + c0 + lc] = reg_i32;
-                        }
+                    let Some(quad) = quads[idx] else {
+                        continue;
+                    };
+                    let reg_f = clip_scratch.eval_quad_tile_parts(
+                        regions,
+                        use_clipped,
+                        ranked_parts[group_start..i].iter().map(|&(_, _, p)| p),
+                        &quad,
+                        opts,
+                    );
+                    if min_frac_passes(reg_f, min_frac) {
+                        resolved[idx] = true;
+                        resolved_count += 1;
+                        let lr = idx / cols_in_tile;
+                        let lc = idx % cols_in_tile;
+                        strip_out[lr * n_lon + c0 + lc] = reg_i32;
                     }
                 }
             }

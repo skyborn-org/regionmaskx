@@ -8,7 +8,7 @@ use std::f64::consts::PI;
 use rayon::prelude::*;
 
 use crate::fractional::{
-    curvi_quad_vertices, eval_quad_part_frac, mask_rectilinear_3d_sparse_frac,
+    curvi_quad_vertices, mask_rectilinear_3d_sparse_frac,
     mask_rectilinear_3d_sparse_frac_with_bounds, precompute_curvilinear_bound_tiles, prepare_quad,
     validate_curvilinear_bounds, CurvilinearTileClipScratch, PreparedQuad,
 };
@@ -1619,7 +1619,7 @@ impl ReductionPlan {
                             tile.bbox,
                             opts,
                         );
-                        if clip_scratch.parts.is_empty() {
+                        if clip_scratch.is_empty() {
                             continue;
                         }
                     }
@@ -1633,27 +1633,14 @@ impl ReductionPlan {
                         };
                         let frac = if fast_fill {
                             1.0
-                        } else if use_clipped {
-                            clip_scratch.eval_quad_clipped_parts(regions, quad, opts)
                         } else {
-                            let mut reg_f = 0.0_f64;
-                            for &(_, p_idx) in &reg_parts[group_start..i] {
-                                let pf = eval_quad_part_frac(
-                                    regions,
-                                    &parts[p_idx as usize],
-                                    quad,
-                                    opts,
-                                    &mut clip_scratch.buf_a,
-                                    &mut clip_scratch.buf_b,
-                                );
-                                if pf > 0.0 {
-                                    reg_f = (reg_f + pf).clamp(0.0, 1.0);
-                                    if reg_f >= 1.0 {
-                                        break;
-                                    }
-                                }
-                            }
-                            reg_f
+                            clip_scratch.eval_quad_tile_parts(
+                                regions,
+                                use_clipped,
+                                reg_parts[group_start..i].iter().map(|&(_, p)| p),
+                                quad,
+                                opts,
+                            )
                         };
                         if frac <= 0.0 {
                             continue;
