@@ -276,6 +276,13 @@
       'tab.oneregion': '_OneRegion & min_frac',
       'btn.copy': 'COPY',
       'btn.copied': 'COPIED',
+      'status.copied': 'Copied to clipboard',
+      'aria.themeToggle': 'Toggle color theme',
+      'aria.langSwitch': 'Language switcher',
+      'aria.codeTabs': 'Code examples',
+      'aria.catalogFilters': 'Dataset category filter',
+      'aria.datasetSearch': 'Filter offline datasets',
+      'aria.benchMode': 'Benchmark metric mode',
       'eye.ref': '06 / API & INSTALL',
       'eye.refMeta': '4-CRATE ARCHITECTURE · PYPI · APACHE-2.0',
       'ref.title': 'API &amp; <span class="accent">installation.</span>',
@@ -365,6 +372,13 @@
       'tab.oneregion': '_OneRegion 与 min_frac',
       'btn.copy': '复制',
       'btn.copied': '已复制',
+      'status.copied': '已复制到剪贴板',
+      'aria.themeToggle': '切换深浅色主题',
+      'aria.langSwitch': '语言切换',
+      'aria.codeTabs': '代码示例',
+      'aria.catalogFilters': '数据集分类筛选',
+      'aria.datasetSearch': '筛选内置离线数据集',
+      'aria.benchMode': '基准指标模式',
       'eye.ref': '06 / 接口与安装',
       'eye.refMeta': '4-CRATE 架构 · PYPI · APACHE-2.0',
       'ref.title': 'API 概览与 <span class="accent">安装。</span>',
@@ -473,6 +487,10 @@
     if (icon) {
       icon.textContent = state.theme === 'dark' ? '☀' : '◐';
     }
+    var themeBtn = document.getElementById('theme-toggle');
+    if (themeBtn) {
+      themeBtn.setAttribute('aria-pressed', state.theme === 'dark' ? 'true' : 'false');
+    }
   }
 
   function renderCatalog() {
@@ -520,7 +538,9 @@
     state.benchMode = mode === 'rss' ? 'rss' : 'speedup';
     var btns = document.querySelectorAll('[data-bench-mode]');
     for (var i = 0; i < btns.length; i++) {
-      btns[i].classList.toggle('is-active', btns[i].getAttribute('data-bench-mode') === state.benchMode);
+      var active = btns[i].getAttribute('data-bench-mode') === state.benchMode;
+      btns[i].classList.toggle('is-active', active);
+      btns[i].setAttribute('aria-pressed', active ? 'true' : 'false');
     }
     var container = document.getElementById('bench-bars');
     if (!container) {
@@ -562,6 +582,29 @@
     if (enBtn && zhBtn) {
       enBtn.classList.toggle('is-active', state.lang === 'en');
       zhBtn.classList.toggle('is-active', state.lang === 'zh');
+      enBtn.setAttribute('aria-pressed', state.lang === 'en' ? 'true' : 'false');
+      zhBtn.setAttribute('aria-pressed', state.lang === 'zh' ? 'true' : 'false');
+    }
+
+    var themeBtn = document.getElementById('theme-toggle');
+    if (themeBtn && dict['aria.themeToggle']) {
+      themeBtn.setAttribute('aria-label', dict['aria.themeToggle']);
+    }
+    var langGroup = enBtn ? enBtn.parentNode : null;
+    if (langGroup && dict['aria.langSwitch']) {
+      langGroup.setAttribute('aria-label', dict['aria.langSwitch']);
+    }
+    var codeTabsEl = document.querySelector('.code-tabs');
+    if (codeTabsEl && dict['aria.codeTabs']) {
+      codeTabsEl.setAttribute('aria-label', dict['aria.codeTabs']);
+    }
+    var catalogFiltersEl = document.querySelector('.catalog-filters');
+    if (catalogFiltersEl && dict['aria.catalogFilters']) {
+      catalogFiltersEl.setAttribute('aria-label', dict['aria.catalogFilters']);
+    }
+    var benchGroup = document.querySelector('#bench-explorer .seg-group');
+    if (benchGroup && dict['aria.benchMode']) {
+      benchGroup.setAttribute('aria-label', dict['aria.benchMode']);
     }
 
     var searchEl = document.getElementById('dataset-search');
@@ -569,6 +612,9 @@
       searchEl.placeholder = state.lang === 'zh'
         ? '搜索数据集（如 ar6、htap、countries）...'
         : 'Filter datasets (e.g. ar6, htap, countries)...';
+      if (dict['aria.datasetSearch']) {
+        searchEl.setAttribute('aria-label', dict['aria.datasetSearch']);
+      }
     }
 
     renderCodeTab(state.tab);
@@ -583,10 +629,20 @@
     state.tab = tabName;
 
     var tabs = document.querySelectorAll('.code-tab');
+    var activeTabId = '';
     for (var i = 0; i < tabs.length; i++) {
       var active = tabs[i].getAttribute('data-tab') === tabName;
       tabs[i].classList.toggle('is-active', active);
       tabs[i].setAttribute('aria-selected', active ? 'true' : 'false');
+      tabs[i].setAttribute('tabindex', active ? '0' : '-1');
+      if (active && tabs[i].id) {
+        activeTabId = tabs[i].id;
+      }
+    }
+
+    var panel = document.getElementById('code-tabpanel');
+    if (panel && activeTabId) {
+      panel.setAttribute('aria-labelledby', activeTabId);
     }
 
     var snippet = CODE_SNIPPETS[tabName];
@@ -600,6 +656,17 @@
     }
   }
 
+  function announceStatus(msg) {
+    var el = document.getElementById('a11y-status');
+    if (!el || !msg) {
+      return;
+    }
+    el.textContent = '';
+    window.setTimeout(function () {
+      el.textContent = msg;
+    }, 20);
+  }
+
   function copyWithFeedback(btn, text) {
     if (!btn || !text) {
       return;
@@ -608,6 +675,7 @@
     var copied = I18N[state.lang]['btn.copied'];
     function flash() {
       btn.textContent = copied;
+      announceStatus((I18N[state.lang] && I18N[state.lang]['status.copied']) || copied);
       window.setTimeout(function () {
         btn.textContent = I18N[state.lang]['btn.copy'] || orig;
       }, 1400);
@@ -1267,21 +1335,45 @@
 
     var codeTabs = document.querySelectorAll('.code-tab');
     for (var i = 0; i < codeTabs.length; i++) {
-      (function (btn) {
+      (function (btn, idx) {
         btn.addEventListener('click', function () {
           renderCodeTab(btn.getAttribute('data-tab'));
         });
-      })(codeTabs[i]);
+        btn.addEventListener('keydown', function (e) {
+          var nextIdx = -1;
+          if (e.key === 'ArrowRight') {
+            nextIdx = (idx + 1) % codeTabs.length;
+          } else if (e.key === 'ArrowLeft') {
+            nextIdx = (idx - 1 + codeTabs.length) % codeTabs.length;
+          } else if (e.key === 'Home') {
+            nextIdx = 0;
+          } else if (e.key === 'End') {
+            nextIdx = codeTabs.length - 1;
+          }
+          if (nextIdx !== -1) {
+            e.preventDefault();
+            var nextBtn = codeTabs[nextIdx];
+            renderCodeTab(nextBtn.getAttribute('data-tab'));
+            nextBtn.focus();
+          }
+        });
+      })(codeTabs[i], i);
     }
 
     var catBtns = document.querySelectorAll('.cat-btn');
+    function syncCatButtons() {
+      for (var j = 0; j < catBtns.length; j++) {
+        var active = (catBtns[j].getAttribute('data-cat') || 'all') === state.cat;
+        catBtns[j].classList.toggle('is-active', active);
+        catBtns[j].setAttribute('aria-pressed', active ? 'true' : 'false');
+      }
+    }
+    syncCatButtons();
     for (var c = 0; c < catBtns.length; c++) {
       (function (btn) {
         btn.addEventListener('click', function () {
           state.cat = btn.getAttribute('data-cat') || 'all';
-          for (var j = 0; j < catBtns.length; j++) {
-            catBtns[j].classList.toggle('is-active', catBtns[j] === btn);
-          }
+          syncCatButtons();
           renderCatalog();
         });
       })(catBtns[c]);
