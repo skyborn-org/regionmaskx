@@ -36,27 +36,26 @@ On Linux and Windows, use standard `cargo` and `maturin` commands with `PYTHONDO
 
 ## Local Verification Checklist
 
-Before opening a pull request, run all formatting, lint, Rust, Python, and hygiene checks:
+`tools/fast_verify.py` is the single source of truth shared by `.pre-commit-config.yaml`, CI (`hygiene-check` and `rust-quality`), and local verification (see [`AGENTS.md`](AGENTS.md)). Install the pre-commit hooks once per clone and run the canonical gates before opening a pull request:
 
 ```bash
-# 1. Rust formatting, rustdoc, Clippy, and release tests
-cargo fmt --check
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude regionmaskx-py --no-deps
-cargo clippy --workspace --all-targets -- -D warnings
+# Install and run pre-commit hooks
+pre-commit install
+pre-commit run --all-files
+
+# Diff-aware local verification, full hygiene gate, and full Rust quality gate
+PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py
+PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --hygiene
+PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --rust-quality
+
+# Full Rust and Python test suites (zero bytecode, no cacheprovider)
 RUSTFLAGS="-D warnings" cargo test --release --workspace
-
-# 2. Python lint, strict lazy-import gate, and pytest suite (zero bytecode)
-ruff check src tests tools
-PYTHONDONTWRITEBYTECODE=1 python3 -B -c "import json, sys, regionmaskx; bad = [m for m in ('xarray','pandas','geopandas','shapely','matplotlib','cartopy','dask') if m in sys.modules]; assert not bad, bad; print('OK')"
 PYTHONDONTWRITEBYTECODE=1 python3 -B -m pytest -p no:cacheprovider -v tests/
-
-# 3. Privacy & bytecode hygiene check (must return zero matches)
-find src tests tools -name "__pycache__" -o -name "*.pyc" -o -name ".pytest_cache"
 ```
 
 ## AI & Coding Agent Policy
 
-AI coding assistants are welcome under active human supervision. You are responsible for reviewing, understanding, and locally verifying every line in your pull request before submission. Unreviewed automated PRs may be closed without review.
+AI coding assistants are welcome under active human supervision. Follow [`AGENTS.md`](AGENTS.md) for engineering invariants and verification commands; you are responsible for reviewing, understanding, and locally verifying every line in your pull request before submission. Unreviewed automated PRs may be closed without review.
 
 ## Security
 

@@ -69,6 +69,7 @@ rust/target/
 # Development notes
 /*\.md
 !README.md
+!AGENTS.md
 !ARCHITECTURE.md
 !CONTRIBUTING.md
 !SECURITY.md

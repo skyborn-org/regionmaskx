@@ -106,3 +106,39 @@ def test_guardrails_repo_clean_and_rules_enforced():
         "src/regionmaskx/demo.py", "5", 'PATH = "/' + 'Users/example/data"'
     )
     assert diff_local_err is not None
+
+
+def test_fast_verify_hygiene_and_rust_quality_match_ci():
+    hygiene_cmds = [
+        spec.format_display()
+        for spec in fast_verify.build_hygiene_commands(
+            base_ref="",
+            include_actionlint=True,
+            require_actionlint=True,
+        )
+    ]
+    assert any("ruff check --no-cache src tests tools" in cmd for cmd in hygiene_cmds)
+    assert any(
+        "--python-version 3.10" in cmd and "src/regionmaskx tools" in cmd
+        for cmd in hygiene_cmds
+    )
+    assert any(
+        "--python-version 3.12" in cmd and "src/regionmaskx tools" in cmd
+        for cmd in hygiene_cmds
+    )
+    assert any(cmd == "actionlint" for cmd in hygiene_cmds)
+    assert any(
+        "tools/check_ci_guardrails.py" in cmd and "--cpd --cpd-threshold 2.0" in cmd
+        for cmd in hygiene_cmds
+    )
+
+    rust_cmds = [spec.format_display() for spec in fast_verify.build_rust_quality_commands()]
+    assert any(cmd == "cargo fmt --all -- --check" for cmd in rust_cmds)
+    assert any(
+        "RUSTDOCFLAGS='-D warnings'" in cmd
+        and "cargo doc --workspace --exclude regionmaskx-py --no-deps" in cmd
+        for cmd in rust_cmds
+    )
+    assert any("--all-features --all-targets" in cmd for cmd in rust_cmds)
+    assert any("--no-default-features --lib --bins" in cmd for cmd in rust_cmds)
+
