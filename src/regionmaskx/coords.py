@@ -61,6 +61,15 @@ def _coerce_weights_np(w_raw: Any) -> NDArray[Any]:
 
 def is_dask_collection(obj: Any) -> bool:
     """Return True if *obj* (or its underlying data) is Dask-backed without importing dask."""
+    if is_xarray_object(obj) and hasattr(obj, "data_vars"):
+        variables = getattr(obj, "variables", None)
+        if variables is not None:
+            return any(
+                hasattr(getattr(v, "data", None), "chunks")
+                and hasattr(getattr(v, "data", None), "dask")
+                for v in variables.values()
+            )
+        return any(is_dask_collection(v) for v in obj.data_vars.values())
     data = _unwrap_array_data(obj)
     return hasattr(data, "chunks") and hasattr(data, "dask")
 
@@ -886,7 +895,7 @@ def dask_mask_rectilinear(
             attrs=dict(attrs or {}),
         )
 
-    n_reg = len(prepared)
+    n_reg = 0 if prepared is None else len(prepared)
     if mode == "3d_bool":
         out_dtype: Any = np.bool_
     elif dtype in ("float64", np.float64, float):
@@ -894,10 +903,33 @@ def dask_mask_rectilinear(
     else:
         out_dtype = np.float32
 
-    def _chunk_3d(lat_blk: np.ndarray, lon_blk: np.ndarray) -> np.ndarray:
-        def _run(lo: np.ndarray, la: np.ndarray) -> np.ndarray:
-            if mode == "3d_bool":
-                return prepared.mask_rectilinear_3d_bool(
+    if n_reg == 0:
+        out_da = da.zeros((0, lat_vals.size, lon_vals.size), chunks=((0,), lat_c, lon_c), dtype=out_dtype)
+    else:
+        def _chunk_3d(lat_blk: np.ndarray, lon_blk: np.ndarray) -> np.ndarray:
+            def _run(lo: np.ndarray, la: np.ndarray) -> np.ndarray:
+                if mode == "3d_bool":
+                    return prepared.mask_rectilinear_3d_bool(
+                        lo,
+                        la,
+                        area_mode=area_mode,
+                        edge_rule=edge_rule,
+                        wrap_lon=wrap_lon,
+                        use_overlap_resolution=use_overlap_resolution,
+                        parallel=parallel,
+                        min_frac=min_frac,
+                    )
+                if out_dtype is np.float64:
+                    return prepared.mask_rectilinear_3d_frac_f64(
+                        lo,
+                        la,
+                        area_mode=area_mode,
+                        edge_rule=edge_rule,
+                        wrap_lon=wrap_lon,
+                        use_overlap_resolution=use_overlap_resolution,
+                        parallel=parallel,
+                    )
+                return prepared.mask_rectilinear_3d_frac(
                     lo,
                     la,
                     area_mode=area_mode,
@@ -905,41 +937,21 @@ def dask_mask_rectilinear(
                     wrap_lon=wrap_lon,
                     use_overlap_resolution=use_overlap_resolution,
                     parallel=parallel,
-                    min_frac=min_frac,
                 )
-            if out_dtype is np.float64:
-                return prepared.mask_rectilinear_3d_frac_f64(
-                    lo,
-                    la,
-                    area_mode=area_mode,
-                    edge_rule=edge_rule,
-                    wrap_lon=wrap_lon,
-                    use_overlap_resolution=use_overlap_resolution,
-                    parallel=parallel,
-                )
-            return prepared.mask_rectilinear_3d_frac(
-                lo,
-                la,
-                area_mode=area_mode,
-                edge_rule=edge_rule,
-                wrap_lon=wrap_lon,
-                use_overlap_resolution=use_overlap_resolution,
-                parallel=parallel,
-            )
 
-        return _finite_1d_scatter_3d(lat_blk, lon_blk, n_reg, _run, out_dtype=out_dtype)
+            return _finite_1d_scatter_3d(lat_blk, lon_blk, n_reg, _run, out_dtype=out_dtype)
 
-    out_da = da.blockwise(
-        _chunk_3d,
-        "kij",
-        lat_dask,
-        "i",
-        lon_dask,
-        "j",
-        new_axes={"k": n_reg},
-        dtype=out_dtype,
-        meta=np.empty((0, 0, 0), dtype=out_dtype),
-    )
+        out_da = da.blockwise(
+            _chunk_3d,
+            "kij",
+            lat_dask,
+            "i",
+            lon_dask,
+            "j",
+            new_axes={"k": n_reg},
+            dtype=out_dtype,
+            meta=np.empty((0, 0, 0), dtype=out_dtype),
+        )
     coords: dict[str, Any] = {lat_dim: lat_da, lon_dim: lon_da}
     if region_coords:
         coords.update(region_coords)
@@ -1090,7 +1102,7 @@ def dask_mask_curvilinear(
             attrs=dict(attrs or {}),
         )
 
-    n_reg = len(prepared)
+    n_reg = 0 if prepared is None else len(prepared)
     if mode == "3d_bool":
         out_dtype: Any = np.bool_
     elif dtype in ("float64", np.float64, float):
@@ -1098,52 +1110,55 @@ def dask_mask_curvilinear(
     else:
         out_dtype = np.float32
 
-    def _curv_3d(r_blk: np.ndarray, c_blk: np.ndarray) -> np.ndarray:
-        lo, la, rs, cs = _slice_coords(r_blk, c_blk)
-        if mode == "3d_bool":
-            res = prepared.mask_curvilinear_3d_bool(
-                lo,
-                la,
-                area_mode=area_mode,
-                edge_rule=edge_rule,
-                wrap_lon=wrap_lon,
-                use_overlap_resolution=use_overlap_resolution,
-                parallel=parallel,
-                min_frac=min_frac,
-            )
-        elif out_dtype is np.float64:
-            res = prepared.mask_curvilinear_3d_frac_f64(
-                lo,
-                la,
-                area_mode=area_mode,
-                edge_rule=edge_rule,
-                wrap_lon=wrap_lon,
-                use_overlap_resolution=use_overlap_resolution,
-                parallel=parallel,
-            )
-        else:
-            res = prepared.mask_curvilinear_3d_frac(
-                lo,
-                la,
-                area_mode=area_mode,
-                edge_rule=edge_rule,
-                wrap_lon=wrap_lon,
-                use_overlap_resolution=use_overlap_resolution,
-                parallel=parallel,
-            )
-        return res[:, rs, cs]
+    if n_reg == 0:
+        out_da = da.zeros((0, n_lat, n_lon), chunks=((0,), lat_c, lon_c), dtype=out_dtype)
+    else:
+        def _curv_3d(r_blk: np.ndarray, c_blk: np.ndarray) -> np.ndarray:
+            lo, la, rs, cs = _slice_coords(r_blk, c_blk)
+            if mode == "3d_bool":
+                res = prepared.mask_curvilinear_3d_bool(
+                    lo,
+                    la,
+                    area_mode=area_mode,
+                    edge_rule=edge_rule,
+                    wrap_lon=wrap_lon,
+                    use_overlap_resolution=use_overlap_resolution,
+                    parallel=parallel,
+                    min_frac=min_frac,
+                )
+            elif out_dtype is np.float64:
+                res = prepared.mask_curvilinear_3d_frac_f64(
+                    lo,
+                    la,
+                    area_mode=area_mode,
+                    edge_rule=edge_rule,
+                    wrap_lon=wrap_lon,
+                    use_overlap_resolution=use_overlap_resolution,
+                    parallel=parallel,
+                )
+            else:
+                res = prepared.mask_curvilinear_3d_frac(
+                    lo,
+                    la,
+                    area_mode=area_mode,
+                    edge_rule=edge_rule,
+                    wrap_lon=wrap_lon,
+                    use_overlap_resolution=use_overlap_resolution,
+                    parallel=parallel,
+                )
+            return res[:, rs, cs]
 
-    out_da = da.blockwise(
-        _curv_3d,
-        "kij",
-        idx_r,
-        "i",
-        idx_c,
-        "j",
-        new_axes={"k": n_reg},
-        dtype=out_dtype,
-        meta=np.empty((0, 0, 0), dtype=out_dtype),
-    )
+        out_da = da.blockwise(
+            _curv_3d,
+            "kij",
+            idx_r,
+            "i",
+            idx_c,
+            "j",
+            new_axes={"k": n_reg},
+            dtype=out_dtype,
+            meta=np.empty((0, 0, 0), dtype=out_dtype),
+        )
     coords = dict(grid.coords)
     if region_coords:
         coords.update(region_coords)
@@ -1267,30 +1282,33 @@ def dask_mask_unstructured(
             name=name,
         )
 
-    n_reg = len(prepared)
+    n_reg = 0 if prepared is None else len(prepared)
 
-    def _chunk_3d(lon_blk: np.ndarray, lat_blk: np.ndarray) -> np.ndarray:
-        return prepared.mask_unstructured_3d_bool(
-            lon_blk,
-            lat_blk,
-            area_mode=area_mode,
-            edge_rule=edge_rule,
-            wrap_lon=wrap_lon,
-            use_overlap_resolution=use_overlap_resolution,
-            parallel=parallel,
+    if n_reg == 0:
+        out_da = da.zeros((0, grid.lon.size), chunks=((0,), lon_dask.chunks[0]), dtype=np.bool_)
+    else:
+        def _chunk_3d(lon_blk: np.ndarray, lat_blk: np.ndarray) -> np.ndarray:
+            return prepared.mask_unstructured_3d_bool(
+                lon_blk,
+                lat_blk,
+                area_mode=area_mode,
+                edge_rule=edge_rule,
+                wrap_lon=wrap_lon,
+                use_overlap_resolution=use_overlap_resolution,
+                parallel=parallel,
+            )
+
+        out_da = da.blockwise(
+            _chunk_3d,
+            "ki",
+            lon_dask,
+            "i",
+            lat_dask,
+            "i",
+            new_axes={"k": n_reg},
+            dtype=np.bool_,
+            meta=np.empty((0, 0), dtype=np.bool_),
         )
-
-    out_da = da.blockwise(
-        _chunk_3d,
-        "ki",
-        lon_dask,
-        "i",
-        lat_dask,
-        "i",
-        new_axes={"k": n_reg},
-        dtype=np.bool_,
-        meta=np.empty((0, 0), dtype=np.bool_),
-    )
     coords = dict(grid.coords)
     if region_coords:
         coords.update(region_coords)
@@ -1406,27 +1424,30 @@ def dask_mask_healpix(
             name=name,
         )
 
-    n_reg = len(prepared)
+    n_reg = 0 if prepared is None else len(prepared)
 
-    def _hp_chunk_3d(id_blk: np.ndarray) -> np.ndarray:
-        return prepared.mask_healpix_3d_bool(
-            nside,
-            nest=nest,
-            cell_ids=np.ascontiguousarray(id_blk, dtype=np.uint64),
-            edge_rule=edge_rule,
-            use_overlap_resolution=use_overlap_resolution,
-            parallel=parallel,
+    if n_reg == 0:
+        out_da = da.zeros((0, ids_dask.size), chunks=((0,), ids_dask.chunks[0]), dtype=np.bool_)
+    else:
+        def _hp_chunk_3d(id_blk: np.ndarray) -> np.ndarray:
+            return prepared.mask_healpix_3d_bool(
+                nside,
+                nest=nest,
+                cell_ids=np.ascontiguousarray(id_blk, dtype=np.uint64),
+                edge_rule=edge_rule,
+                use_overlap_resolution=use_overlap_resolution,
+                parallel=parallel,
+            )
+
+        out_da = da.blockwise(
+            _hp_chunk_3d,
+            "ki",
+            ids_dask,
+            "i",
+            new_axes={"k": n_reg},
+            dtype=np.bool_,
+            meta=np.empty((0, 0), dtype=np.bool_),
         )
-
-    out_da = da.blockwise(
-        _hp_chunk_3d,
-        "ki",
-        ids_dask,
-        "i",
-        new_axes={"k": n_reg},
-        dtype=np.bool_,
-        meta=np.empty((0, 0), dtype=np.bool_),
-    )
     out_coords = dict(coords or {})
     if region_coords:
         out_coords.update(region_coords)
