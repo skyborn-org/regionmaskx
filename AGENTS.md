@@ -1,0 +1,52 @@
+# regionmaskx Agent & Developer Guide (`AGENTS.md`)
+
+**regionmaskx** is a pure-Rust drop-in replacement for `regionmask` backed by a 4-crate Rust workspace (`rust/regionmaskx-defc`, `rust/regionmaskx-registry`, `rust/regionmaskx-core`, `rust/regionmaskx-py`) and a lazy PEP 562 Python package (`src/regionmaskx/`).
+
+## 1. Core Engineering Invariants
+
+1. **Zero C/GDAL/GEOS/PROJ linkage**: `regionmaskx._regionmaskx_rs` must never link against `libgdal`, `libgeos`, `libproj`, `libsqlite`, `libcurl`, or `libzstd`.
+2. **Single-source versioning**: `[workspace.package].version` in `Cargo.toml` is the single source of truth; all sub-crates in `rust/*/Cargo.toml` inherit `version.workspace = true` and `pyproject.toml` keeps `dynamic = ["version"]`.
+3. **Strict lazy-import contract**: `import regionmaskx` may only load stdlib, `numpy`, and `regionmaskx._regionmaskx_rs`. Heavy optional packages (`xarray`, `pandas`, `geopandas`, `shapely`, `matplotlib`, `cartopy`, `dask`) must stay lazy behind PEP 562 `__getattr__` and function-scoped imports.
+4. **Asset, wheel & bytecode hygiene**:
+   - `rust/regionmaskx-registry/assets/builtin-regions.rmx.zst` must remain `RMXR` v2 and `<= 1.5 MiB` (`1,572,864` bytes).
+   - Release wheels must stay `<= 5.0 MiB` (`5,242,880` bytes) with zero `.rs`, `.pyc`, or `__pycache__` entries.
+   - Always run Python with `PYTHONDONTWRITEBYTECODE=1` and `python3 -B`, and never leave `__pycache__`, `.pyc`, `.mypy_cache`, `.ruff_cache`, `.pytest_cache`, or `target/` artifacts in the workspace.
+5. **Privacy & local path hygiene**: Never commit private hostnames, internal cluster paths, confidential datasets, or local filesystem paths.
+6. **Lint & guardrail hygiene**: Never add `#[allow(dead_code)]` or bare `#[allow(clippy::...)]` for safety lints (use `#[expect(clippy::..., reason = "...")]` or fix the site).
+
+## 2. Local Setup & Single-Gate Verification
+
+`tools/fast_verify.py` is the single source of truth shared by `.pre-commit-config.yaml`, `.github/workflows/ci.yml` (`hygiene-check` and `rust-quality`), and local verification. Install the git hooks once per clone:
+
+```bash
+pre-commit install
+pre-commit run --all-files
+```
+
+Before opening a pull request, run the canonical verification gates with bytecode disabled and no on-disk caches:
+
+```bash
+# 1. Diff-aware local static verification (skip local Rust/pytest on macOS SSD)
+PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --skip-rust --no-pytest
+
+# 2. Full CI-parity hygiene gate (direct Ruff on src tests tools, Mypy 3.10 & 3.12
+#    with --cache-dir=/dev/null on src/regionmaskx tools, actionlint, guardrails & CPD <= 2.0%)
+PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --hygiene
+
+# 3. Full CI-parity Rust quality gate (pass --ramdisk on macOS to avoid SSD writes)
+PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --rust-quality --ramdisk
+
+# 4. Rust workspace tests & Python pytest suite (offload to Linux/CI or compute node;
+#    on macOS, wrap Rust tests with ./tools/with_ramdisk.sh and avoid local heavy numerical runs)
+./tools/with_ramdisk.sh env RUSTFLAGS="-D warnings" cargo test --release --workspace
+PYTHONDONTWRITEBYTECODE=1 python3 -B -m pytest -p no:cacheprovider -v tests/  # run on Linux/CI/compute node
+
+# 5. Strict lazy-import check & zero-cache verification (offload import test if running alongside compiled wheel)
+find src tests tools -name "__pycache__" -o -name "*.pyc" -o -name ".pytest_cache" -o -name ".ruff_cache" -o -name ".mypy_cache"
+```
+
+On macOS, always pass `--ramdisk` to `tools/fast_verify.py` or wrap `cargo`/`maturin` commands with `./tools/with_ramdisk.sh` (building wheels into `$TMPDIR/wheels`, never `/tmp/wheels`; see `CONTRIBUTING.md`), then run `./tools/with_ramdisk.sh --clean` / `--eject`; offload full `pytest` and numerical workloads to Linux CI or a remote compute node.
+
+## 3. AI & Coding Agent Policy
+
+AI coding assistants are welcome under active human supervision. You are responsible for reviewing, understanding, and locally verifying every line in your pull request before submission. Unreviewed automated PRs may be closed without review.
