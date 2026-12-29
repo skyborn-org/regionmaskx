@@ -14,7 +14,7 @@ use regionmaskx_core::geometry::{
 };
 use regionmaskx_core::{BBox, PoleMode, PolygonPart, RegionArena, RegionRecord, RingMeta};
 use regionmaskx_defc::{
-    EncodedDataset, PART_FLAG_ANTIMERIDIAN, PART_FLAG_POLE_NORTH, PART_FLAG_POLE_SOUTH,
+    EncodedDataset, FormatError, PART_FLAG_ANTIMERIDIAN, PART_FLAG_POLE_NORTH, PART_FLAG_POLE_SOUTH,
 };
 use shapefile::{PolygonRing, Shape};
 
@@ -566,147 +566,31 @@ pub fn arena_union(
 }
 
 // ---------------------------------------------------------------------------
-// Pure-Rust WKB parser
+// Pure-Rust WKB parser (delegated to `regionmaskx-defc`)
 // ---------------------------------------------------------------------------
 
-struct WkbReader<'a> {
-    data: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> WkbReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
-    }
-
-    fn read_u8(&mut self) -> Result<u8, String> {
-        let b = *self
-            .data
-            .get(self.pos)
-            .ok_or_else(|| "unexpected EOF reading WKB byte".to_string())?;
-        self.pos += 1;
-        Ok(b)
-    }
-
-    fn read_u32(&mut self, le: bool) -> Result<u32, String> {
-        let slice = self
-            .data
-            .get(self.pos..self.pos + 4)
-            .ok_or_else(|| "unexpected EOF reading WKB u32".to_string())?;
-        self.pos += 4;
-        let arr: [u8; 4] = slice
-            .try_into()
-            .map_err(|_| "invalid WKB u32 slice length".to_string())?;
-        Ok(if le {
-            u32::from_le_bytes(arr)
-        } else {
-            u32::from_be_bytes(arr)
-        })
-    }
-
-    fn read_f64(&mut self, le: bool) -> Result<f64, String> {
-        let slice = self
-            .data
-            .get(self.pos..self.pos + 8)
-            .ok_or_else(|| "unexpected EOF reading WKB f64".to_string())?;
-        self.pos += 8;
-        let arr: [u8; 8] = slice
-            .try_into()
-            .map_err(|_| "invalid WKB f64 slice length".to_string())?;
-        Ok(if le {
-            f64::from_le_bytes(arr)
-        } else {
-            f64::from_be_bytes(arr)
-        })
-    }
-
-    fn parse_ring(&mut self, le: bool, dims: usize) -> Result<(Vec<f64>, Vec<f64>), String> {
-        let n_pts = self.read_u32(le)? as usize;
-        let mut lons = Vec::with_capacity(n_pts);
-        let mut lats = Vec::with_capacity(n_pts);
-        for _ in 0..n_pts {
-            let x = self.read_f64(le)?;
-            let y = self.read_f64(le)?;
-            for _ in 2..dims {
-                let _ = self.read_f64(le)?;
-            }
-            lons.push(x);
-            lats.push(y);
-        }
-        Ok((lons, lats))
-    }
-
-    fn parse_polygon(&mut self, le: bool, dims: usize) -> Result<RawPart, String> {
-        let n_rings = self.read_u32(le)? as usize;
-        let mut rings = Vec::with_capacity(n_rings);
-        for idx in 0..n_rings {
-            let (lons, lats) = self.parse_ring(le, dims)?;
-            rings.push((lons, lats, idx > 0));
-        }
-        Ok(RawPart {
-            rings,
-            explicit_pole: None,
-            explicit_antimeridian: None,
-        })
-    }
-
-    fn parse_geometry(&mut self, out: &mut Vec<RawPart>) -> Result<(), String> {
-        let order = self.read_u8()?;
-        let le = match order {
-            0 => false,
-            1 => true,
-            _ => return Err(format!("invalid WKB byte order: {order}")),
-        };
-        let raw_type = self.read_u32(le)?;
-
-        // Handle EWKB flags (PostGIS/Shapely) + ISO Z/M/ZM (+1000/+2000/+3000)
-        let has_ewkb_z = (raw_type & 0x8000_0000) != 0;
-        let has_ewkb_m = (raw_type & 0x4000_0000) != 0;
-        let has_ewkb_srid = (raw_type & 0x2000_0000) != 0;
-        if has_ewkb_srid {
-            let _srid = self.read_u32(le)?;
-        }
-        let masked = raw_type & 0x0FFF_FFFF;
-        let iso_dim_flag = masked / 1000;
-        let base_type = masked % 1000;
-
-        let dims = if has_ewkb_z || has_ewkb_m {
-            2 + usize::from(has_ewkb_z) + usize::from(has_ewkb_m)
-        } else {
-            match iso_dim_flag {
-                0 => 2,
-                1 | 2 => 3,
-                3 => 4,
-                _ => 2,
-            }
-        };
-
-        match base_type {
-            3 => {
-                // Polygon
-                out.push(self.parse_polygon(le, dims)?);
-            }
-            6 | 7 => {
-                // MultiPolygon or GeometryCollection
-                let count = self.read_u32(le)? as usize;
-                for _ in 0..count {
-                    self.parse_geometry(out)?;
-                }
-            }
-            other => {
-                return Err(format!(
-                    "unsupported WKB geometry type {other} (expected Polygon/MultiPolygon/GeometryCollection)"
-                ));
-            }
-        }
-        Ok(())
+fn format_wkb_error(err: FormatError) -> String {
+    match err {
+        FormatError::InvalidRing(msg) => msg,
+        other => other.to_string(),
     }
 }
 
 pub fn parse_wkb_parts(bytes: &[u8]) -> Result<Vec<RawPart>, String> {
-    let mut r = WkbReader::new(bytes);
-    let mut parts = Vec::new();
-    r.parse_geometry(&mut parts)?;
+    let defc_parts = regionmaskx_defc::parse_wkb_parts(bytes).map_err(format_wkb_error)?;
+    let mut parts = Vec::with_capacity(defc_parts.len());
+    for part in defc_parts {
+        let mut rings = Vec::with_capacity(1 + part.holes.len());
+        rings.push((part.exterior.lons, part.exterior.lats, false));
+        for hole in part.holes {
+            rings.push((hole.lons, hole.lats, true));
+        }
+        parts.push(RawPart {
+            rings,
+            explicit_pole: None,
+            explicit_antimeridian: None,
+        });
+    }
     Ok(parts)
 }
 
@@ -1444,4 +1328,251 @@ pub fn arena_from_shapefile(
     disambiguate_arena_keys(&mut arena);
 
     Ok((arena, metadata))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_u32(buf: &mut Vec<u8>, val: u32, le: bool) {
+        if le {
+            buf.extend_from_slice(&val.to_le_bytes());
+        } else {
+            buf.extend_from_slice(&val.to_be_bytes());
+        }
+    }
+
+    fn push_f64(buf: &mut Vec<u8>, val: f64, le: bool) {
+        if le {
+            buf.extend_from_slice(&val.to_le_bytes());
+        } else {
+            buf.extend_from_slice(&val.to_be_bytes());
+        }
+    }
+
+    fn encode_polygon(le: bool, type_word: u32, srid: Option<u32>, rings: &[&[&[f64]]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.push(u8::from(le));
+        push_u32(&mut out, type_word, le);
+        if let Some(code) = srid {
+            push_u32(&mut out, code, le);
+        }
+        push_u32(&mut out, rings.len() as u32, le);
+        for ring in rings {
+            push_u32(&mut out, ring.len() as u32, le);
+            for pt in *ring {
+                for &coord in *pt {
+                    push_f64(&mut out, coord, le);
+                }
+            }
+        }
+        out
+    }
+
+    fn encode_collection(le: bool, type_word: u32, srid: Option<u32>, geoms: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.push(u8::from(le));
+        push_u32(&mut out, type_word, le);
+        if let Some(code) = srid {
+            push_u32(&mut out, code, le);
+        }
+        push_u32(&mut out, geoms.len() as u32, le);
+        for g in geoms {
+            out.extend_from_slice(g);
+        }
+        out
+    }
+
+    fn assert_parity_with_defc(wkb: &[u8]) -> Vec<RawPart> {
+        let defc_parts = regionmaskx_defc::parse_wkb_parts(wkb).expect("defc parse failed");
+        let py_parts = parse_wkb_parts(wkb).expect("py parse failed");
+        assert_eq!(py_parts.len(), defc_parts.len());
+        for (py_part, defc_part) in py_parts.iter().zip(defc_parts.iter()) {
+            assert_eq!(py_part.explicit_pole, None);
+            assert_eq!(py_part.explicit_antimeridian, None);
+            assert_eq!(py_part.rings.len(), 1 + defc_part.holes.len());
+            assert_eq!(py_part.rings[0].0, defc_part.exterior.lons);
+            assert_eq!(py_part.rings[0].1, defc_part.exterior.lats);
+            assert!(!py_part.rings[0].2);
+            for (idx, hole) in defc_part.holes.iter().enumerate() {
+                assert_eq!(py_part.rings[idx + 1].0, hole.lons);
+                assert_eq!(py_part.rings[idx + 1].1, hole.lats);
+                assert!(py_part.rings[idx + 1].2);
+            }
+        }
+        py_parts
+    }
+
+    #[test]
+    fn wkb_polygon_le_and_be_with_hole() {
+        let ext: &[&[f64]] = &[
+            &[0.0, 0.0],
+            &[10.0, 0.0],
+            &[10.0, 10.0],
+            &[0.0, 10.0],
+            &[0.0, 0.0],
+        ];
+        let hole: &[&[f64]] = &[
+            &[2.0, 2.0],
+            &[4.0, 2.0],
+            &[4.0, 4.0],
+            &[2.0, 4.0],
+            &[2.0, 2.0],
+        ];
+        for le in [true, false] {
+            let wkb = encode_polygon(le, 3, None, &[ext, hole]);
+            let parts = assert_parity_with_defc(&wkb);
+            assert_eq!(parts.len(), 1);
+            assert_eq!(parts[0].rings.len(), 2);
+            assert_eq!(parts[0].rings[0].0, vec![0.0, 10.0, 10.0, 0.0, 0.0]);
+            assert_eq!(parts[0].rings[0].1, vec![0.0, 0.0, 10.0, 10.0, 0.0]);
+            assert!(!parts[0].rings[0].2);
+            assert_eq!(parts[0].rings[1].0, vec![2.0, 4.0, 4.0, 2.0, 2.0]);
+            assert_eq!(parts[0].rings[1].1, vec![2.0, 2.0, 4.0, 4.0, 2.0]);
+            assert!(parts[0].rings[1].2);
+        }
+    }
+
+    #[test]
+    fn wkb_combined_ewkb_and_iso_zm_flags_and_srid() {
+        let ring_3d: &[&[f64]] = &[
+            &[1.0, 2.0, 100.0],
+            &[5.0, 2.0, 100.0],
+            &[5.0, 6.0, 100.0],
+            &[1.0, 2.0, 100.0],
+        ];
+        let ring_4d: &[&[f64]] = &[
+            &[1.0, 2.0, 100.0, 9.0],
+            &[5.0, 2.0, 100.0, 9.0],
+            &[5.0, 6.0, 100.0, 9.0],
+            &[1.0, 2.0, 100.0, 9.0],
+        ];
+
+        // Pure ISO Z / M / ZM, pure EWKB Z / M / ZM, and combined EWKB + ISO flags,
+        // with and without SRID header, in both byte orders.
+        let cases_3d = [
+            (1003u32, None),                  // ISO Polygon Z
+            (2003u32, None),                  // ISO Polygon M
+            (0x8000_0003u32, None),           // EWKB Polygon Z
+            (0x4000_0003u32, None),           // EWKB Polygon M
+            (0xA000_0003u32, Some(4326)),     // EWKB Polygon Z + SRID
+            (0x6000_0003u32, Some(4326)),     // EWKB Polygon M + SRID
+            (0x2000_0000 | 1003, Some(4326)), // SRID + ISO Z
+        ];
+        for le in [true, false] {
+            for (type_word, srid) in cases_3d {
+                let wkb = encode_polygon(le, type_word, srid, &[ring_3d]);
+                let parts = assert_parity_with_defc(&wkb);
+                assert_eq!(parts.len(), 1);
+                assert_eq!(parts[0].rings[0].0, vec![1.0, 5.0, 5.0, 1.0]);
+                assert_eq!(parts[0].rings[0].1, vec![2.0, 2.0, 6.0, 2.0]);
+            }
+        }
+
+        let cases_4d = [
+            (3003u32, None),                                // ISO Polygon ZM
+            (0xC000_0003u32, None),                         // EWKB Polygon ZM
+            (0xE000_0003u32, Some(4326)),                   // EWKB Polygon ZM + SRID
+            (0x8000_0000 | 2003, None),                     // Combined EWKB Z + ISO M
+            (0x4000_0000 | 1003, None),                     // Combined EWKB M + ISO Z
+            (0x8000_0000 | 0x2000_0000 | 2003, Some(4326)), // Combined EWKB Z + SRID + ISO M
+            (0x4000_0000 | 0x2000_0000 | 1003, Some(4326)), // Combined EWKB M + SRID + ISO Z
+        ];
+        for le in [true, false] {
+            for (type_word, srid) in cases_4d {
+                let wkb = encode_polygon(le, type_word, srid, &[ring_4d]);
+                let parts = assert_parity_with_defc(&wkb);
+                assert_eq!(parts.len(), 1);
+                assert_eq!(parts[0].rings[0].0, vec![1.0, 5.0, 5.0, 1.0]);
+                assert_eq!(parts[0].rings[0].1, vec![2.0, 2.0, 6.0, 2.0]);
+            }
+        }
+    }
+
+    #[test]
+    fn wkb_zero_ring_empty_polygon_matches_defc() {
+        for le in [true, false] {
+            let empty_poly = encode_polygon(le, 3, None, &[]);
+            let parts = assert_parity_with_defc(&empty_poly);
+            assert!(parts.is_empty());
+
+            let empty_srid = encode_polygon(le, 0x2000_0003, Some(4326), &[]);
+            let parts_srid = assert_parity_with_defc(&empty_srid);
+            assert!(parts_srid.is_empty());
+        }
+    }
+
+    #[test]
+    fn wkb_multipolygon_and_geometry_collection() {
+        let p1_ring: &[&[f64]] = &[&[0.0, 0.0], &[2.0, 0.0], &[2.0, 2.0], &[0.0, 0.0]];
+        let p2_ring: &[&[f64]] = &[&[10.0, 10.0], &[14.0, 10.0], &[14.0, 14.0], &[10.0, 10.0]];
+        let p1_le = encode_polygon(true, 3, None, &[p1_ring]);
+        let empty_be = encode_polygon(false, 3, None, &[]);
+        let p2_be = encode_polygon(false, 3, None, &[p2_ring]);
+
+        // MultiPolygon containing a LE polygon, a zero-ring BE polygon, and a BE polygon.
+        let mp = encode_collection(true, 0x2000_0006, Some(4326), &[&p1_le, &empty_be, &p2_be]);
+        let mp_parts = assert_parity_with_defc(&mp);
+        assert_eq!(mp_parts.len(), 2);
+        assert_eq!(mp_parts[0].rings[0].0, vec![0.0, 2.0, 2.0, 0.0]);
+        assert_eq!(mp_parts[1].rings[0].0, vec![10.0, 14.0, 14.0, 10.0]);
+
+        // GeometryCollection wrapping a Polygon and a MultiPolygon.
+        let gc = encode_collection(false, 7, None, &[&p1_le, &mp]);
+        let gc_parts = assert_parity_with_defc(&gc);
+        assert_eq!(gc_parts.len(), 3);
+        assert_eq!(gc_parts[0].rings[0].0, vec![0.0, 2.0, 2.0, 0.0]);
+        assert_eq!(gc_parts[1].rings[0].0, vec![0.0, 2.0, 2.0, 0.0]);
+        assert_eq!(gc_parts[2].rings[0].0, vec![10.0, 14.0, 14.0, 10.0]);
+    }
+
+    #[test]
+    fn wkb_invalid_inputs_return_readable_errors() {
+        let empty_err = parse_wkb_parts(&[]).err().expect("empty WKB must fail");
+        assert!(empty_err.contains("EOF"), "unexpected error: {empty_err}");
+        assert!(!empty_err.contains("RMXR"));
+
+        let bad_endian = parse_wkb_parts(&[2, 3, 0, 0, 0])
+            .err()
+            .expect("invalid endian must fail");
+        assert!(
+            bad_endian.contains("invalid WKB endian flag"),
+            "unexpected error: {bad_endian}"
+        );
+        assert!(!bad_endian.contains("RMXR"));
+
+        let truncated_u32 = parse_wkb_parts(&[1, 3, 0])
+            .err()
+            .expect("truncated type word must fail");
+        assert!(
+            truncated_u32.contains("EOF"),
+            "unexpected error: {truncated_u32}"
+        );
+
+        let mut truncated_coords = vec![1u8];
+        push_u32(&mut truncated_coords, 3, true); // Polygon
+        push_u32(&mut truncated_coords, 1, true); // 1 ring
+        push_u32(&mut truncated_coords, 1, true); // 1 point
+        push_f64(&mut truncated_coords, 1.0, true); // x only, missing y
+        let truncated_f64 = parse_wkb_parts(&truncated_coords)
+            .err()
+            .expect("truncated f64 must fail");
+        assert!(
+            truncated_f64.contains("EOF"),
+            "unexpected error: {truncated_f64}"
+        );
+
+        let mut point_wkb = vec![1u8];
+        push_u32(&mut point_wkb, 1, true); // Point (unsupported)
+        push_f64(&mut point_wkb, 0.0, true);
+        push_f64(&mut point_wkb, 0.0, true);
+        let unsupported = parse_wkb_parts(&point_wkb)
+            .err()
+            .expect("Point WKB must fail");
+        assert!(
+            unsupported.contains("unsupported WKB geometry type 1"),
+            "unexpected error: {unsupported}"
+        );
+        assert!(!unsupported.contains("RMXR"));
+    }
 }
