@@ -2,12 +2,14 @@
 //! and per-part Y-slab edge indices for sub-linear scanline and point queries.
 
 use std::ops::Range;
+use std::sync::OnceLock;
 
-use rstar::{RTree, RTreeObject, AABB};
+use rstar::{ParentNode, RTree, RTreeNode, RTreeObject, AABB};
 
 use crate::geometry::{
-    compute_bbox, infer_pole_mode, lon_wrap_shift_range, ring_crosses_antimeridian,
-    ring_signed_area, ring_unwrapped_dlon_sum, unwrap_ring_lons_with_pole, wrap_delta_lon_180,
+    compute_bbox, cross3, dot3, infer_pole_mode, lon_lat_to_unit, lon_wrap_shift_range,
+    ring_crosses_antimeridian, ring_signed_area, ring_unwrapped_dlon_sum, unit_arc_cross,
+    unwrap_ring_lons_with_pole, wrap_delta_lon_180, SphericalAabb3, DEGENERATE_CROSS_NORM2_EPS,
 };
 use crate::scanline::segment_intersects_aabb;
 use crate::{BBox, EdgeRule, PoleMode, RegionArena};
@@ -16,6 +18,13 @@ use crate::{BBox, EdgeRule, PoleMode, RegionArena};
 const Y_SLAB_EDGE_THRESHOLD: usize = 32;
 /// Maximum number of Y-slabs per `PolygonPart`.
 const MAX_Y_SLABS: usize = 256;
+/// Minimum projected axis-extremum length in the great-circle plane for interior arc extrema.
+const ARC_EXTREMUM_SIN_EPS: f64 = 1e-15;
+/// Angular sector tolerance (radians, unit-normal frame) when checking whether a great-circle
+/// coordinate extremum lies inside the minor arc sector.
+const ARC_SECTOR_EPS: f64 = 1e-12;
+/// Number of contiguous spherical edges grouped into each per-part 3D AABB block.
+pub(crate) const SPHERICAL_EDGE_BLOCK_SIZE: usize = 16;
 
 /// R-tree entry indexing a single [`crate::PolygonPart`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -103,6 +112,226 @@ pub struct PreparedPart {
     pub slab_inv_height: f64,
 }
 
+/// Lazily cached 3D unit-sphere arc geometry and exact tight 3D AABB for a single [`Edge2D`],
+/// avoiding repeated `sin`/`cos` evaluations during spherical nearest-boundary queries.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SphericalEdgeArc {
+    pub a: [f64; 3],
+    pub b: [f64; 3],
+    pub n_hat: [f64; 3],
+    pub w_a: [f64; 3],
+    pub w_b: [f64; 3],
+    pub(crate) aabb: SphericalAabb3,
+    pub degenerate: bool,
+}
+
+impl SphericalEdgeArc {
+    #[inline]
+    pub fn from_edge(e: &Edge2D) -> Self {
+        let a = lon_lat_to_unit(e.x0, e.y0);
+        let b = lon_lat_to_unit(e.x1, e.y1);
+        let n = unit_arc_cross(a, b);
+        let n_norm2 = dot3(n, n);
+        if n_norm2 < DEGENERATE_CROSS_NORM2_EPS {
+            let aabb = if dot3(a, b) < 0.0 {
+                SphericalAabb3::FULL_SPHERE
+            } else {
+                SphericalAabb3::from_point(a).union(&SphericalAabb3::from_point(b))
+            };
+            return Self {
+                a,
+                b,
+                n_hat: [0.0; 3],
+                w_a: [0.0; 3],
+                w_b: [0.0; 3],
+                aabb,
+                degenerate: true,
+            };
+        }
+        let inv_n = 1.0 / n_norm2.sqrt();
+        let n_hat = [n[0] * inv_n, n[1] * inv_n, n[2] * inv_n];
+        let w_a = cross3(n_hat, a);
+        let w_b = cross3(b, n_hat);
+
+        let mut min = [a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2])];
+        let mut max = [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])];
+
+        for k in 0..3 {
+            let s_k = n_hat[(k + 1) % 3].hypot(n_hat[(k + 2) % 3]);
+            if s_k > ARC_EXTREMUM_SIN_EPS {
+                let inv_s = 1.0 / s_k;
+                let mut v_pos = [
+                    -n_hat[k] * n_hat[0] * inv_s,
+                    -n_hat[k] * n_hat[1] * inv_s,
+                    -n_hat[k] * n_hat[2] * inv_s,
+                ];
+                v_pos[k] = s_k;
+
+                // Cyclic scalar triple product: (a x v) . n_hat == w_a . v and (v x b) . n_hat == w_b . v.
+                let sa = dot3(w_a, v_pos);
+                let sb = dot3(w_b, v_pos);
+                if sa >= -ARC_SECTOR_EPS && sb >= -ARC_SECTOR_EPS {
+                    max[k] = max[k].max(s_k.min(1.0));
+                }
+                if sa <= ARC_SECTOR_EPS && sb <= ARC_SECTOR_EPS {
+                    min[k] = min[k].min((-s_k).max(-1.0));
+                }
+            }
+        }
+
+        Self {
+            a,
+            b,
+            n_hat,
+            w_a,
+            w_b,
+            aabb: SphericalAabb3 { min, max },
+            degenerate: false,
+        }
+    }
+}
+
+/// Flat 3D unit-sphere BVH node mirroring the topology of `RegionSpatialIndex::tree`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SphericalBvhNode {
+    Internal {
+        aabb: SphericalAabb3,
+        child_start: u32,
+        child_len: u32,
+    },
+    Leaf {
+        aabb: SphericalAabb3,
+        part_idx: u32,
+    },
+}
+
+impl SphericalBvhNode {
+    #[inline]
+    pub(crate) fn aabb(&self) -> &SphericalAabb3 {
+        match self {
+            Self::Internal { aabb, .. } | Self::Leaf { aabb, .. } => aabb,
+        }
+    }
+}
+
+/// Lazily constructed 3D unit-sphere acceleration structure for exact spherical nearest-boundary
+/// queries. Planar callers never allocate or build this structure.
+#[derive(Debug, Clone)]
+pub(crate) struct SphericalIndex {
+    pub(crate) edges: Vec<SphericalEdgeArc>,
+    pub(crate) block_aabbs: Vec<SphericalAabb3>,
+    pub(crate) part_block_offsets: Vec<u32>,
+    pub(crate) bvh_nodes: Vec<SphericalBvhNode>,
+}
+
+fn build_spherical_bvh_parent(
+    parent: &ParentNode<IndexedPart>,
+    part_aabbs: &[SphericalAabb3],
+    nodes: &mut Vec<SphericalBvhNode>,
+) -> SphericalAabb3 {
+    let children = parent.children();
+    let child_start = nodes.len();
+    nodes.resize(
+        child_start + children.len(),
+        SphericalBvhNode::Leaf {
+            aabb: SphericalAabb3::EMPTY,
+            part_idx: 0,
+        },
+    );
+    let mut parent_aabb = SphericalAabb3::EMPTY;
+    for (i, child) in children.iter().enumerate() {
+        let slot = child_start + i;
+        let child_aabb = match child {
+            RTreeNode::Leaf(item) => {
+                let aabb = part_aabbs[item.part_idx as usize];
+                nodes[slot] = SphericalBvhNode::Leaf {
+                    aabb,
+                    part_idx: item.part_idx,
+                };
+                aabb
+            }
+            RTreeNode::Parent(sub_parent) => {
+                let sub_start = nodes.len() as u32;
+                let sub_len = sub_parent.children().len() as u32;
+                let aabb = build_spherical_bvh_parent(sub_parent, part_aabbs, nodes);
+                nodes[slot] = SphericalBvhNode::Internal {
+                    aabb,
+                    child_start: sub_start,
+                    child_len: sub_len,
+                };
+                aabb
+            }
+        };
+        parent_aabb = parent_aabb.union(&child_aabb);
+    }
+    parent_aabb
+}
+
+impl SphericalIndex {
+    fn build(
+        tree_root: &ParentNode<IndexedPart>,
+        parts: &[PreparedPart],
+        raw_edges: &[Edge2D],
+    ) -> Self {
+        let edges: Vec<SphericalEdgeArc> =
+            raw_edges.iter().map(SphericalEdgeArc::from_edge).collect();
+        let mut part_aabbs = Vec::with_capacity(parts.len());
+        let mut part_block_offsets = Vec::with_capacity(parts.len() + 1);
+        let mut block_aabbs = Vec::new();
+
+        for part in parts {
+            part_block_offsets.push(block_aabbs.len() as u32);
+            let e_start = part.edge_start as usize;
+            let e_end = e_start + (part.edge_len as usize);
+            let mut part_aabb = SphericalAabb3::EMPTY;
+            if (part.edge_len as usize) > SPHERICAL_EDGE_BLOCK_SIZE {
+                for chunk in edges[e_start..e_end].chunks(SPHERICAL_EDGE_BLOCK_SIZE) {
+                    let mut block_aabb = SphericalAabb3::EMPTY;
+                    for arc in chunk {
+                        block_aabb = block_aabb.union(&arc.aabb);
+                    }
+                    block_aabbs.push(block_aabb);
+                    part_aabb = part_aabb.union(&block_aabb);
+                }
+            } else {
+                for arc in &edges[e_start..e_end] {
+                    part_aabb = part_aabb.union(&arc.aabb);
+                }
+            }
+            part_aabbs.push(part_aabb);
+        }
+        part_block_offsets.push(block_aabbs.len() as u32);
+
+        let mut bvh_nodes = Vec::new();
+        if !tree_root.children().is_empty() {
+            bvh_nodes.push(SphericalBvhNode::Leaf {
+                aabb: SphericalAabb3::EMPTY,
+                part_idx: 0,
+            });
+            let root_aabb = build_spherical_bvh_parent(tree_root, &part_aabbs, &mut bvh_nodes);
+            bvh_nodes[0] = SphericalBvhNode::Internal {
+                aabb: root_aabb,
+                child_start: 1,
+                child_len: tree_root.children().len() as u32,
+            };
+        }
+
+        Self {
+            edges,
+            block_aabbs,
+            part_block_offsets,
+            bvh_nodes,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn part_block_aabbs(&self, part_idx: usize) -> &[SphericalAabb3] {
+        let start = self.part_block_offsets[part_idx] as usize;
+        let end = self.part_block_offsets[part_idx + 1] as usize;
+        &self.block_aabbs[start..end]
+    }
+}
+
 /// Spatial index supporting fast candidate-part pruning, Y-slab edge lookups,
 /// antimeridian wrapping, and polar-cap topology.
 #[derive(Debug, Clone)]
@@ -117,6 +346,7 @@ pub struct RegionSpatialIndex {
     slab_edge_ids: Vec<u32>,
     polar_parts: Vec<u32>,
     global_bbox: Option<BBox>,
+    spherical_index: OnceLock<SphericalIndex>,
 }
 
 impl RegionSpatialIndex {
@@ -473,6 +703,7 @@ impl RegionSpatialIndex {
             slab_edge_ids,
             polar_parts,
             global_bbox,
+            spherical_index: OnceLock::new(),
         }
     }
 
@@ -533,6 +764,33 @@ impl RegionSpatialIndex {
     #[inline]
     pub fn global_bbox(&self) -> Option<BBox> {
         self.global_bbox
+    }
+
+    #[inline]
+    pub(crate) fn tree_root(&self) -> &ParentNode<IndexedPart> {
+        self.tree.root()
+    }
+
+    /// Lazily builds and returns the 3D unit-sphere acceleration index for nearest-boundary queries.
+    #[inline]
+    pub(crate) fn spherical_index(&self) -> &SphericalIndex {
+        self.spherical_index
+            .get_or_init(|| SphericalIndex::build(self.tree.root(), &self.parts, &self.edges))
+    }
+
+    /// Lazily builds and returns per-edge 3D spherical arc vectors aligned 1:1 with `all_edges()`.
+    #[inline]
+    pub fn spherical_edges(&self) -> &[SphericalEdgeArc] {
+        &self.spherical_index().edges
+    }
+
+    /// Returns the global edge indices stored in slab `slab_idx` of `part`.
+    #[inline]
+    pub fn slab_edge_ids(&self, part: &PreparedPart, slab_idx: usize) -> &[u32] {
+        let off_idx = (part.slab_offset_start as usize) + slab_idx;
+        let start = self.slab_offsets[off_idx] as usize;
+        let end = self.slab_offsets[off_idx + 1] as usize;
+        &self.slab_edge_ids[start..end]
     }
 
     /// Returns the slice of global edge indices stored in the Y-slab covering latitude `y`
