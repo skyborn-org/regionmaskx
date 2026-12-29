@@ -96,6 +96,17 @@ _STYLE = """<style>
   color: var(--jp-ui-font-color2, rgba(128, 128, 128, 0.85));
   font-style: italic;
 }
+.rmx-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
 </style>"""
 
 
@@ -138,7 +149,8 @@ def render_html_card(
         if not rows:
             parts.append("<div class='rmx-muted'>(empty)</div>")
         else:
-            head_cells = "".join(f"<th>{esc(c)}</th>" for c in cols)
+            caption_text = f"{heading}: {subtitle}" if subtitle is not None else heading
+            head_cells = "".join(f"<th scope='col'>{esc(c)}</th>" for c in cols)
             body_rows = []
             for row in rows:
                 cells = []
@@ -154,7 +166,8 @@ def render_html_card(
                     f"... {total - len(rows)} more {esc(noun)}</td></tr>"
                 )
             parts.append(
-                f"<table class='rmx-table'><thead><tr>{head_cells}</tr></thead>"
+                f"<table class='rmx-table'><caption class='rmx-sr-only'>{esc(caption_text)}</caption>"
+                f"<thead><tr>{head_cells}</tr></thead>"
                 f"<tbody>{''.join(body_rows)}</tbody></table>"
             )
         parts.append("</details>")

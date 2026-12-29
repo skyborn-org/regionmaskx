@@ -248,6 +248,7 @@
       'cat.climate': 'CLIMATE & INDICES (9)',
       'cat.ne512': 'NATURAL EARTH 5.1.2 (6)',
       'cat.ne500': 'NATURAL EARTH 5.0.0 (1)',
+      'ctab.caption': 'Offline built-in climate and Natural Earth region datasets',
       'ctab.id': 'Dataset ID / Attribute',
       'ctab.regions': 'Regions',
       'ctab.cat': 'Category',
@@ -259,6 +260,7 @@
       'bexp.title': 'INTERACTIVE BENCHMARK EXPLORER',
       'bexp.speedup': 'SPEEDUP (×)',
       'bexp.rss': 'PEAK RSS (MIB)',
+      'btab.caption': 'regionmaskx vs regionmask 0.13.0 runtime and peak RSS benchmark comparison',
       'btab.workload': 'Workload',
       'btab.legacy': 'regionmask 0.13.0',
       'btab.rmx': 'regionmaskx',
@@ -337,6 +339,7 @@
       'cat.climate': '气候与指数 (9)',
       'cat.ne512': 'NATURAL EARTH 5.1.2 (6)',
       'cat.ne500': 'NATURAL EARTH 5.0.0 (1)',
+      'ctab.caption': '内置离线气候区划与 Natural Earth 地理区域数据集清单',
       'ctab.id': '数据集 ID / 属性',
       'ctab.regions': '区域数',
       'ctab.cat': '分类',
@@ -348,6 +351,7 @@
       'bexp.title': '交互式性能基准浏览器',
       'bexp.speedup': '加速比 (×)',
       'bexp.rss': '峰值内存 (MIB)',
+      'btab.caption': 'regionmaskx 与 regionmask 0.13.0 耗时与峰值内存基准对比',
       'btab.workload': '测试负载',
       'btab.legacy': 'regionmask 0.13.0',
       'btab.rmx': 'regionmaskx',
@@ -761,7 +765,8 @@
           }
           var target = document.getElementById(sec.id);
           if (target) {
-            target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            var scrollBehavior = (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) ? 'auto' : 'smooth';
+            target.scrollIntoView({ behavior: scrollBehavior, block: 'start' });
           }
         });
 
@@ -1116,17 +1121,20 @@
       } else if (e.key === 'PageUp') {
         step = -window.innerHeight * 0.85;
       } else if (e.key === 'Home') {
-        window.scrollTo({ top: 0, behavior: 'smooth' });
+        var homeBehavior = (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) ? 'auto' : 'smooth';
+        window.scrollTo({ top: 0, behavior: homeBehavior });
         e.preventDefault();
         return;
       } else if (e.key === 'End') {
-        window.scrollTo({ top: getMaxScroll(), behavior: 'smooth' });
+        var endBehavior = (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) ? 'auto' : 'smooth';
+        window.scrollTo({ top: getMaxScroll(), behavior: endBehavior });
         e.preventDefault();
         return;
       }
       if (step !== 0) {
+        var stepBehavior = (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) ? 'auto' : 'smooth';
         e.preventDefault();
-        window.scrollBy({ top: step, behavior: 'smooth' });
+        window.scrollBy({ top: step, behavior: stepBehavior });
       }
     });
   }

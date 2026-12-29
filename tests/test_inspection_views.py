@@ -62,6 +62,13 @@ def test_regions_repr_html_metadata_and_escaping() -> None:
     assert "<b>A</b>" not in html_out
     assert "<evil>" not in html_out
     assert "&lt;script&gt;alert(&#x27;x&#x27;)&lt;/script&gt;&amp;&quot;quoted&quot;" in html_out
+    assert (
+        "<caption class='rmx-sr-only'>Regions: "
+        "&lt;script&gt;alert(&#x27;x&#x27;)&lt;/script&gt;&amp;&quot;quoted&quot;</caption>"
+    ) in html_out
+    assert "<th scope='col'>number</th>" in html_out
+    assert "<th scope='col'>abbrev</th>" in html_out
+    assert "<th scope='col'>name</th>" in html_out
     assert "&lt;b&gt;A&lt;/b&gt;" in html_out
     assert "&lt;img src=x onerror=1&gt;" in html_out
     assert "overlap=True" in html_out
