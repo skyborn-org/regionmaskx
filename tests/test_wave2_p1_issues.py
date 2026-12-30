@@ -142,7 +142,9 @@ def test_geodataframe_crs_reprojection_and_include_metadata_issue_27() -> None:
     b = regs_reproj.bounds_global
     assert -0.1 < b[0] < 0.1 and 19.9 < b[2] < 20.1
 
-    regs_custom = Regions.from_geodataframe(gdf_3857, numbers="num", target_crs="EPSG:4326", overlap=False)
+    regs_custom = Regions.from_geodataframe(
+        gdf_3857, numbers="num", names=None, abbrevs=None, target_crs="EPSG:4326", overlap=False
+    )
     assert regs_custom.crs == "EPSG:4326"
 
     lon = np.array([2.5, 7.5, 12.5, 17.5], dtype=np.float64)

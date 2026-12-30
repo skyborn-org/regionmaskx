@@ -4718,7 +4718,7 @@ class Regions:
     # ------------------------------------------------------------------
 
     @classmethod
-    def from_geodataframe(
+    def _from_geopandas_impl(
         cls,
         geodataframe: Any,
         numbers: str | Sequence[int] | None = None,
@@ -4731,14 +4731,9 @@ class Regions:
         gcj02: bool = False,
         auto_reproject: bool = False,
         target_crs: str | None = None,
+        stacklevel: int = 3,
     ) -> Regions:
-        """Create :class:`Regions` from a ``geopandas.GeoDataFrame`` or ``GeoSeries``.
-
-        When ``numbers`` is ``None``, region numbers default to ``geodataframe.index``
-        (which must contain unique integer labels). Pass ``abbrevs="_from_name"`` to
-        auto-generate unique abbreviations from region names. For ``GeoDataFrame``
-        inputs, non-geometry columns are preserved in :attr:`metadata`.
-        """
+        """Shared ingestion implementation for ``Regions.from_geodataframe`` and ``from_geopandas``."""
         n_rows = len(geodataframe)
         if n_rows == 0:
             raise ValueError("GeoDataFrame or GeoSeries is empty")
@@ -4758,7 +4753,7 @@ class Regions:
                     "in Regions. Pass auto_reproject=True to reproject to EPSG:4326 or pass "
                     "grid_crs=... when masking/reducing grids.",
                     UserWarning,
-                    stacklevel=2,
+                    stacklevel=stacklevel,
                 )
 
         def _resolve_col(arg: Any, default_vals: list[Any], transform: Any, *, param_name: str) -> list[Any]:
@@ -4793,7 +4788,7 @@ class Regions:
             warnings.warn(
                 "Passing abbrevs='from_names' is deprecated; use abbrevs='_from_name' instead.",
                 DeprecationWarning,
-                stacklevel=2,
+                stacklevel=stacklevel,
             )
             abbrev_list = _abbrevs_from_names(name_list, num_list)
         else:
@@ -4801,13 +4796,22 @@ class Regions:
             if len(abbrev_list) != n_rows:
                 raise ValueError("abbrevs must have the same length as geodataframe")
 
+        def _normalize_iso(v: Any) -> str | None:
+            if v is None:
+                return None
+            if isinstance(v, (float, np.floating)) and math.isnan(float(v)):
+                return None
+            if type(v).__name__ == "NAType":
+                return None
+            return str(v)
+
         iso_list: list[str | None]
         metadata: dict[str, list[Any]] = {}
         if has_columns:
             if "iso_a3" in gdf.columns:
-                iso_list = [None if v is None else str(v) for v in gdf["iso_a3"].tolist()]
+                iso_list = [_normalize_iso(v) for v in gdf["iso_a3"].tolist()]
             elif "ISO_A3" in gdf.columns:
-                iso_list = [None if v is None else str(v) for v in gdf["ISO_A3"].tolist()]
+                iso_list = [_normalize_iso(v) for v in gdf["ISO_A3"].tolist()]
             else:
                 iso_list = [None] * n_rows
 
@@ -4855,6 +4859,67 @@ class Regions:
             crs=crs_str,
             iso_a3s=iso_list,
             metadata=metadata,
+        )
+
+    @classmethod
+    def from_geodataframe(
+        cls,
+        geodataframe: Any,
+        numbers: str | Sequence[int] | None = None,
+        names: str | Sequence[str] | None = "names",
+        abbrevs: str | Sequence[str] | None = "abbrevs",
+        name: str | None = None,
+        source: str | None = None,
+        overlap: bool | None = None,
+        *,
+        gcj02: bool = False,
+        auto_reproject: bool = False,
+        target_crs: str | None = None,
+    ) -> Regions:
+        """Create :class:`Regions` from a ``geopandas.GeoDataFrame`` exported by :meth:`to_geodataframe`.
+
+        Matches upstream ``regionmask.Regions.from_geodataframe`` round-trip defaults:
+        ``numbers`` defaults to ``geodataframe.index`` (unique integers), ``names`` defaults
+        to the ``"names"`` column, ``abbrevs`` defaults to the ``"abbrevs"`` column, and
+        omitted ``name``, ``source``, and ``overlap`` values are read from
+        ``geodataframe.attrs`` (falling back to ``"unnamed"`` for ``name`` when absent).
+
+        For arbitrary ``GeoDataFrame`` or ``GeoSeries`` inputs without round-trip columns,
+        use :func:`from_geopandas` or pass explicit ``names`` and ``abbrevs`` arguments.
+        """
+        raw_attrs = getattr(geodataframe, "attrs", None)
+        attrs: Mapping[Any, Any] = raw_attrs if isinstance(raw_attrs, Mapping) else {}
+
+        if name is None:
+            attr_name = attrs.get("name")
+            resolved_name = "unnamed" if attr_name is None else str(attr_name)
+        else:
+            resolved_name = name
+
+        if source is None:
+            attr_source = attrs.get("source")
+            resolved_source: str | None = None if attr_source is None else str(attr_source)
+        else:
+            resolved_source = source
+
+        if overlap is None:
+            attr_overlap = attrs.get("overlap")
+            resolved_overlap: bool | None = None if attr_overlap is None else bool(attr_overlap)
+        else:
+            resolved_overlap = overlap
+
+        return cls._from_geopandas_impl(
+            geodataframe,
+            numbers=numbers,
+            names=names,
+            abbrevs=abbrevs,
+            name=resolved_name,
+            source=resolved_source,
+            overlap=resolved_overlap,
+            gcj02=gcj02,
+            auto_reproject=auto_reproject,
+            target_crs=target_crs,
+            stacklevel=3,
         )
 
     @classmethod
@@ -5238,33 +5303,39 @@ class Regions:
         )
 
     def to_dataframe(self) -> Any:
-        """Return region metadata as a ``pandas.DataFrame`` (lazy pandas import)."""
+        """Return region metadata as a ``pandas.DataFrame`` indexed by region numbers (lazy pandas import)."""
         pd = import_optional_dependency("pandas", feature="Regions.to_dataframe()")
 
         data: dict[str, Any] = {
-            "numbers": self._numbers,
             "abbrevs": self._abbrevs,
             "names": self._names,
         }
         if any(x is not None for x in self._iso_a3s):
             data["iso_a3"] = self._iso_a3s
         for col, vals in self._metadata.items():
-            if col not in data and len(vals) == len(self):
+            if col != "numbers" and col not in data and len(vals) == len(self):
                 data[col] = vals
-        return pd.DataFrame(data)
+        index = pd.Index(self._numbers, name="numbers")
+        return pd.DataFrame(data, index=index)
 
     def to_geoseries(self) -> Any:
-        """Return region geometries as a ``geopandas.GeoSeries`` (lazy geopandas import)."""
+        """Return region geometries as a ``geopandas.GeoSeries`` indexed by region numbers (lazy geopandas import)."""
         gpd = import_optional_dependency("geopandas", feature="Regions.to_geoseries()")
+        pd = import_optional_dependency("pandas", feature="Regions.to_geoseries()")
 
-        return gpd.GeoSeries(self.polygons, crs=self._crs or "EPSG:4326")
+        index = pd.Index(self._numbers, name="numbers")
+        gs = gpd.GeoSeries(self.polygons, index=index, crs=self._crs or "EPSG:4326")
+        gs.attrs = {"name": self.name, "source": self.source, "overlap": self.overlap}
+        return gs
 
     def to_geodataframe(self) -> Any:
         """Return regions and preserved metadata as a ``geopandas.GeoDataFrame``."""
         gpd = import_optional_dependency("geopandas", feature="Regions.to_geodataframe()")
 
         df = self.to_dataframe()
-        return gpd.GeoDataFrame(df, geometry=self.polygons, crs=self._crs or "EPSG:4326")
+        gdf = gpd.GeoDataFrame(df, geometry=self.polygons, crs=self._crs or "EPSG:4326")
+        gdf.attrs = {"name": self.name, "source": self.source, "overlap": self.overlap}
+        return gdf
 
     def _is_projected_crs(self) -> bool:
         """Return True if ``self._crs`` denotes a non-geographic (projected) CRS without importing pyproj."""
@@ -9425,9 +9496,19 @@ def from_geopandas(
     """Create a :class:`Regions` object from a GeoPandas ``GeoDataFrame`` or ``GeoSeries``.
 
     Supports ``abbrevs="_from_name"`` to auto-generate unique abbreviations from region names
-    and defaults ``numbers=None`` to ``geodataframe.index``.
+    and defaults ``numbers=None`` to ``geodataframe.index``. For lossless round-trips of
+    tables created with :meth:`Regions.to_geodataframe`, use :meth:`Regions.from_geodataframe`.
     """
-    return Regions.from_geodataframe(
+    raw_attrs = getattr(geodataframe, "attrs", None)
+    if isinstance(raw_attrs, Mapping) and any(k in raw_attrs for k in ("name", "source", "overlap")):
+        warnings.warn(
+            "Detected 'name', 'source', or 'overlap' in geodataframe.attrs. "
+            "Use `Regions.from_geodataframe()` for lossless round-trips of "
+            "GeoDataFrames created with `Regions.to_geodataframe()`.",
+            UserWarning,
+            stacklevel=2,
+        )
+    return Regions._from_geopandas_impl(
         geodataframe,
         numbers=numbers,
         names=names,
@@ -9437,6 +9518,7 @@ def from_geopandas(
         overlap=overlap,
         auto_reproject=auto_reproject,
         target_crs=target_crs,
+        stacklevel=3,
     )
 
 

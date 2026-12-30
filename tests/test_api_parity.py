@@ -234,7 +234,8 @@ def test_geoseries_and_all_geopandas_entrypoints() -> None:
         crs="EPSG:4326",
     )
 
-    r_cls = rmx.Regions.from_geodataframe(gs)
+    r_cls = rmx.Regions.from_geodataframe(gs, names=None, abbrevs=None)
+    r_fn_default = rmx.from_geopandas(gs)
     r_fn = rmx.from_geopandas(gs, names=["North Basin", "North Bank"], abbrevs="_from_name")
 
     assert r_cls.numbers == [10, 20]
@@ -243,6 +244,9 @@ def test_geoseries_and_all_geopandas_entrypoints() -> None:
     assert r_cls.iso_a3s == [None, None]
     assert r_cls.metadata == {}
     assert r_cls.crs == "EPSG:4326"
+    assert r_fn_default.numbers == r_cls.numbers
+    assert r_fn_default.names == r_cls.names
+    assert r_fn_default.abbrevs == r_cls.abbrevs
 
     assert r_fn.numbers == [10, 20]
     assert len(set(r_fn.abbrevs)) == 2
@@ -366,6 +370,103 @@ def test_from_geodataframe_default_numbers_index_validation() -> None:
     gdf_dup = gpd.GeoDataFrame({"label": ["A", "B"]}, geometry=polys, index=[3, 3], crs="EPSG:4326")
     with pytest.raises(ValueError, match="unique"):
         rmx.from_geopandas(gdf_dup, names="label")
+
+
+def test_geopandas_roundtrip_contract() -> None:
+    """Verify upstream regionmask GeoPandas round-trip contract, index, attrs, and warning."""
+    gpd = pytest.importorskip("geopandas")
+    from shapely.geometry import Polygon
+
+    polys = [
+        Polygon([(0, 0), (10, 0), (10, 10), (0, 10)]),
+        Polygon([(5, 0), (15, 0), (15, 10), (5, 10)]),
+        Polygon([(20, 0), (25, 0), (25, 5), (20, 5)]),
+    ]
+    r = rmx.Regions(
+        polys,
+        numbers=[-10, 5, 42],
+        names=["West Overlap", "East Overlap", "Isolated"],
+        abbrevs=["WO", "EO", "ISO"],
+        name="CustomRegions",
+        source="unit-test-source",
+        overlap=True,
+        crs="EPSG:4326",
+        iso_a3s=["AAA", "BBB", None],
+        metadata={"tag": ["t1", "t2", "t3"], "rank": [100, 200, 300], "numbers": [0, 1, 2]},
+    )
+
+    df = r.to_dataframe()
+    assert df.index.name == "numbers"
+    assert list(df.index) == [-10, 5, 42]
+    assert "numbers" not in df.columns
+    assert list(df["names"]) == ["West Overlap", "East Overlap", "Isolated"]
+    assert list(df["abbrevs"]) == ["WO", "EO", "ISO"]
+    assert list(df["tag"]) == ["t1", "t2", "t3"]
+    assert list(df["rank"]) == [100, 200, 300]
+
+    gs = r.to_geoseries()
+    assert gs.index.name == "numbers"
+    assert list(gs.index) == [-10, 5, 42]
+    assert gs.attrs == {"name": "CustomRegions", "source": "unit-test-source", "overlap": True}
+
+    gdf = r.to_geodataframe()
+    assert gdf.index.name == "numbers"
+    assert list(gdf.index) == [-10, 5, 42]
+    assert "numbers" not in gdf.columns
+    assert gdf.attrs == {"name": "CustomRegions", "source": "unit-test-source", "overlap": True}
+
+    # Lossless round-trip via Regions.from_geodataframe
+    r_rt = rmx.Regions.from_geodataframe(gdf)
+    assert r_rt.numbers == [-10, 5, 42]
+    assert r_rt.names == ["West Overlap", "East Overlap", "Isolated"]
+    assert r_rt.abbrevs == ["WO", "EO", "ISO"]
+    assert r_rt.name == "CustomRegions"
+    assert r_rt.source == "unit-test-source"
+    assert r_rt.overlap is True
+    assert r_rt.crs == "EPSG:4326"
+    assert r_rt.iso_a3s == ["AAA", "BBB", None]
+    assert r_rt.metadata["tag"] == ["t1", "t2", "t3"]
+    assert r_rt.metadata["rank"] == [100, 200, 300]
+
+    # Explicit arguments override values in gdf.attrs
+    r_override = rmx.Regions.from_geodataframe(
+        gdf,
+        name="OverrideName",
+        source="override-source",
+        overlap=False,
+    )
+    assert r_override.name == "OverrideName"
+    assert r_override.source == "override-source"
+    assert r_override.overlap is False
+
+    # Stripping gdf.attrs still preserves numbers, names, and abbrevs, falling back name to "unnamed"
+    gdf_no_attrs = gdf.copy()
+    gdf_no_attrs.attrs.clear()
+    r_no_attrs = rmx.Regions.from_geodataframe(gdf_no_attrs)
+    assert r_no_attrs.numbers == [-10, 5, 42]
+    assert r_no_attrs.names == ["West Overlap", "East Overlap", "Isolated"]
+    assert r_no_attrs.abbrevs == ["WO", "EO", "ISO"]
+    assert r_no_attrs.name == "unnamed"
+    assert r_no_attrs.source is None
+
+    # from_geopandas warns when given a GeoDataFrame or GeoSeries carrying round-trip attrs
+    with pytest.warns(UserWarning, match=r"Regions\.from_geodataframe"):
+        r_warn = rmx.from_geopandas(gdf)
+    assert r_warn.numbers == [-10, 5, 42]
+    assert r_warn.names == ["Region-10", "Region5", "Region42"]
+    assert r_warn.abbrevs == ["r-10", "r5", "r42"]
+
+    with pytest.warns(UserWarning, match=r"Regions\.from_geodataframe"):
+        rmx.from_geopandas(gs)
+
+    # Arbitrary GeoDataFrame without 'names'/'abbrevs' columns requires explicit args in Regions.from_geodataframe
+    gdf_arb = gpd.GeoDataFrame({"label": ["A", "B"]}, geometry=polys[:2], index=[1, 2], crs="EPSG:4326")
+    with pytest.raises(KeyError):
+        rmx.Regions.from_geodataframe(gdf_arb)
+    r_arb_explicit = rmx.Regions.from_geodataframe(gdf_arb, names=None, abbrevs=None)
+    assert r_arb_explicit.numbers == [1, 2]
+    assert r_arb_explicit.names == ["Region1", "Region2"]
+    assert r_arb_explicit.abbrevs == ["r1", "r2"]
 
 
 def test_all_builtin_catalog_namespaces() -> None:
