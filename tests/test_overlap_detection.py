@@ -405,3 +405,166 @@ def test_polar_and_global_cut_seam_crossing_holes() -> None:
     r_cap_hit = rmx.Regions([closed_cap, cap_island_hitting_wall], numbers=[0, 1])
     assert r_cap_hit.prepared.has_overlap() is True
     assert r_cap_hit.overlap is True
+
+
+def test_3d_and_reduction_entry_points_skip_lazy_overlap_detection() -> None:
+    polys = [_box(0.0, 0.0, 10.0, 10.0), _box(5.0, 5.0, 15.0, 15.0)]
+    lon = np.array([2.0, 7.5, 12.0], dtype=np.float64)
+    lat = np.array([2.0, 7.5, 12.0], dtype=np.float64)
+    data = np.arange(9, dtype=np.float64).reshape(3, 3)
+
+    # mask_3D (dense, sparse, bitpacked)
+    r_m3d = rmx.Regions(polys, numbers=[0, 1])
+    m3d = r_m3d.mask_3D(lon, lat, as_numpy=True)
+    assert m3d.shape == (2, 3, 3)
+    assert r_m3d._overlap is None
+
+    m3d_sparse = r_m3d.mask_3D(lon, lat, sparse=True)
+    assert m3d_sparse.to_dense_bool().shape == (2, 3, 3)
+    assert r_m3d._overlap is None
+
+    m3d_bp = r_m3d.mask_3D(lon, lat, bitpacked=True)
+    assert m3d_bp.shape == (2, 3, 3)
+    assert r_m3d._overlap is None
+
+    # mask_3D_frac (dense, sparse) and mask_3D_frac_approx
+    r_frac = rmx.Regions(polys, numbers=[0, 1])
+    mf = r_frac.mask_3D_frac(lon, lat, as_numpy=True)
+    assert mf.shape == (2, 3, 3)
+    assert r_frac._overlap is None
+
+    mf_sparse = r_frac.mask_3D_frac(lon, lat, sparse=True)
+    assert mf_sparse.to_dense_frac().shape == (2, 3, 3)
+    assert r_frac._overlap is None
+
+    mfa = r_frac.mask_3D_frac_approx(lon, lat, as_numpy=True)
+    assert mfa.shape == (2, 3, 3)
+    assert r_frac._overlap is None
+
+    # compile_reducer + _use_overlap_resolution semantics
+    r_plan = rmx.Regions(polys, numbers=[0, 1])
+    plan_default = r_plan.compile_reducer(lon, lat)
+    assert r_plan._overlap is None
+    assert plan_default._use_overlap_resolution is False
+    plan_true = r_plan.compile_reducer(lon, lat, overlap=True)
+    assert r_plan._overlap is None
+    assert plan_true._use_overlap_resolution is False
+    plan_false = r_plan.compile_reducer(lon, lat, overlap=False)
+    assert r_plan._overlap is None
+    assert plan_false._use_overlap_resolution is True
+
+    # NumPy reduction (_reduce)
+    r_np = rmx.Regions(polys, numbers=[0, 1])
+    out_np = r_np.regional_mean(data, lon, lat)
+    assert out_np.shape == (2,)
+    assert r_np._overlap is None
+
+    # Mixed 3D -> 2D workflow: subsequent mask() / .overlap still evaluates and caches normally
+    with pytest.raises(ValueError, match="overlapping regions"):
+        r_m3d.mask(lon, lat, as_numpy=True)
+    assert r_m3d._overlap is True
+    assert r_m3d.overlap is True
+
+
+def test_xarray_and_dask_3d_and_reduction_skip_lazy_overlap_detection() -> None:
+    xr = pytest.importorskip("xarray")
+    da_mod = pytest.importorskip("dask.array")
+
+    polys = [_box(0.0, 0.0, 10.0, 10.0), _box(5.0, 5.0, 15.0, 15.0)]
+    lon = np.array([2.0, 7.5, 12.0], dtype=np.float64)
+    lat = np.array([2.0, 7.5, 12.0], dtype=np.float64)
+    vals = np.arange(9, dtype=np.float64).reshape(3, 3)
+
+    da = xr.DataArray(vals, dims=("lat", "lon"), coords={"lat": lat, "lon": lon})
+    ds = xr.Dataset({"a": da, "b": da * 2.0})
+
+    # Eager xarray DataArray & Dataset reductions
+    r_da = rmx.Regions(polys, numbers=[0, 1])
+    res_da = r_da.regional_mean(da)
+    assert res_da.sizes["region"] == 2
+    assert r_da._overlap is None
+
+    r_ds = rmx.Regions(polys, numbers=[0, 1])
+    res_ds = r_ds.regional_mean(ds)
+    assert set(res_ds.data_vars) == {"a", "b"}
+    assert r_ds._overlap is None
+
+    # Dask-backed xarray 3D mask, 3D frac, and reductions (DataArray & Dataset)
+    dask_da = xr.DataArray(
+        da_mod.from_array(vals, chunks=(2, 2)),
+        dims=("lat", "lon"),
+        coords={"lat": lat, "lon": lon},
+    )
+    dask_ds = xr.Dataset({"a": dask_da, "b": dask_da * 2.0})
+
+    r_dask_m3d = rmx.Regions(polys, numbers=[0, 1])
+    m3d_dask = r_dask_m3d.mask_3D(dask_da)
+    assert r_dask_m3d._overlap is None
+    assert m3d_dask.compute().shape == (2, 3, 3)
+    assert r_dask_m3d._overlap is None
+
+    r_dask_frac = rmx.Regions(polys, numbers=[0, 1])
+    frac_dask = r_dask_frac.mask_3D_frac(dask_da)
+    assert r_dask_frac._overlap is None
+    assert frac_dask.compute().shape == (2, 3, 3)
+    assert r_dask_frac._overlap is None
+
+    r_dask_da = rmx.Regions(polys, numbers=[0, 1])
+    red_dask_da = r_dask_da.regional_mean(dask_da)
+    assert r_dask_da._overlap is None
+    assert red_dask_da.compute().sizes["region"] == 2
+    assert r_dask_da._overlap is None
+
+    r_dask_ds = rmx.Regions(polys, numbers=[0, 1])
+    red_dask_ds = r_dask_ds.regional_mean(dask_ds)
+    assert r_dask_ds._overlap is None
+    assert set(red_dask_ds.compute().data_vars) == {"a", "b"}
+    assert r_dask_ds._overlap is None
+
+
+@pytest.mark.parametrize(
+    "polys",
+    [
+        [_box(0.0, 0.0, 10.0, 10.0), _box(5.0, 5.0, 15.0, 15.0)],
+        [_box(0.0, 0.0, 10.0, 10.0), _box(10.0, 0.0, 20.0, 10.0)],
+    ],
+    ids=["overlapping", "non_overlapping"],
+)
+def test_3d_and_reduction_bit_identical_across_overlap_values(polys: list[dict[str, object]]) -> None:
+    xr = pytest.importorskip("xarray")
+
+    lon = np.linspace(1.0, 19.0, 10, dtype=np.float64)
+    lat = np.linspace(1.0, 14.0, 8, dtype=np.float64)
+    vals = np.arange(lat.size * lon.size, dtype=np.float64).reshape(lat.size, lon.size)
+    da = xr.DataArray(vals, dims=("lat", "lon"), coords={"lat": lat, "lon": lon})
+    ds = xr.Dataset({"a": da, "b": da + 3.0})
+
+    m3d_outs = []
+    frac_outs = []
+    approx_outs = []
+    plan_outs = []
+    da_outs = []
+    ds_a_outs = []
+    ds_b_outs = []
+
+    for ov in (None, True, False):
+        r = rmx.Regions(polys, numbers=[0, 1])
+        m3d_outs.append(r.mask_3D(lon, lat, overlap=ov, as_numpy=True))
+        frac_outs.append(r.mask_3D_frac(lon, lat, overlap=ov, as_numpy=True))
+        approx_outs.append(r.mask_3D_frac_approx(lon, lat, overlap=ov, as_numpy=True))
+        plan = r.compile_reducer(lon, lat, overlap=ov)
+        plan_outs.append(plan.mean(vals))
+        da_outs.append(r.regional_mean(da, overlap=ov).to_numpy())
+        ds_res = r.regional_mean(ds, overlap=ov)
+        ds_a_outs.append(ds_res["a"].to_numpy())
+        ds_b_outs.append(ds_res["b"].to_numpy())
+        assert r._overlap is None
+
+    for i in (1, 2):
+        assert np.array_equal(m3d_outs[0], m3d_outs[i])
+        assert np.array_equal(frac_outs[0], frac_outs[i])
+        assert np.array_equal(approx_outs[0], approx_outs[i])
+        assert np.array_equal(plan_outs[0], plan_outs[i], equal_nan=True)
+        assert np.array_equal(da_outs[0], da_outs[i], equal_nan=True)
+        assert np.array_equal(ds_a_outs[0], ds_a_outs[i], equal_nan=True)
+        assert np.array_equal(ds_b_outs[0], ds_b_outs[i], equal_nan=True)
