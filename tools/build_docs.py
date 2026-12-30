@@ -242,6 +242,9 @@ theme:
     - search.highlight
     - content.code.copy
 
+extra_css:
+  - stylesheets/reference-a11y.css
+
 plugins:
   - search
   - mkdocstrings:
@@ -291,6 +294,9 @@ def build_docs(output_dir: Path) -> None:
         stage_dir = Path(tmp)
         docs_root = stage_dir / "docs"
         docs_root.mkdir(parents=True, exist_ok=True)
+        stylesheets_dir = docs_root / "stylesheets"
+        stylesheets_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(DOCS_DIR / "reference-a11y.css", stylesheets_dir / "reference-a11y.css")
 
         guide_nav = _generate_guides(docs_root)
         api_nav = _generate_api_docs(docs_root)
