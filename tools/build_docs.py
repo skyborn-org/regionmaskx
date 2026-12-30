@@ -181,13 +181,13 @@ Welcome to the searchable reference documentation for **regionmaskx** (`v{versio
 
     Read all 7 rendered guides covering migration from `regionmask`, unstructured & HEALPix grids, China standard boundaries & packs, `.rmx` xarray accessor, benchmarks, and 4-crate architecture.
 
-    [:octicons-arrow-right-24: Browse Guides](guides/overview.md)
+    [Browse Guides](guides/overview.md)
 
 -   **Python API Reference**
 
     Full signatures, type annotations, and docstrings for `Regions`, `_OneRegion`, `ReductionPlan`, `defined_regions`, `compile_pack`, plotting helpers, and the native `_regionmaskx_rs` Rust stub.
 
-    [:octicons-arrow-right-24: Browse Python API](api/index.md)
+    [Browse Python API](api/index.md)
 
 -   **Landing Page & Architecture Atlas**
 
@@ -198,6 +198,14 @@ Welcome to the searchable reference documentation for **regionmaskx** (`v{versio
 </div>
 """
     (docs_root / "index.md").write_text(home, encoding="utf-8")
+
+
+def _stage_a11y_assets(docs_root: Path) -> None:
+    for rel_path in (Path("stylesheets/a11y.css"), Path("javascripts/a11y.js")):
+        src = DOCS_DIR / rel_path
+        dst = docs_root / rel_path
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
 
 
 def _write_mkdocs_config(
@@ -271,6 +279,12 @@ markdown_extensions:
       anchor_linenums: true
   - pymdownx.superfences
 
+extra_css:
+  - stylesheets/a11y.css
+
+extra_javascript:
+  - javascripts/a11y.js
+
 nav:
   - Home: index.md
   - Guides:
@@ -295,6 +309,7 @@ def build_docs(output_dir: Path) -> None:
         guide_nav = _generate_guides(docs_root)
         api_nav = _generate_api_docs(docs_root)
         _write_home_page(docs_root, version)
+        _stage_a11y_assets(docs_root)
         cfg_path = _write_mkdocs_config(stage_dir, guide_nav, api_nav)
 
         site_dir = output_dir / "reference"
