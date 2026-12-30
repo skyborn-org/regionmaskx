@@ -87,6 +87,23 @@ pub(crate) fn has_overlap(spatial: &RegionSpatialIndex, n_regions: usize) -> boo
     false
 }
 
+#[inline]
+fn part_uses_periodic_geo_overlap(spatial: &RegionSpatialIndex, part: &PreparedPart) -> bool {
+    if part.pole_mode != PoleMode::None {
+        return true;
+    }
+    if spatial.is_projected()
+        || (!part.has_seam_crossing_hole
+            && part.bbox.max_lon - part.bbox.min_lon < FULL_CIRCLE_SEAM_DEG)
+    {
+        return false;
+    }
+    part.has_seam_crossing_hole
+        || spatial.part_rings(part).iter().any(|ring| {
+            !ring.is_hole && ring.bbox.max_lon - ring.bbox.min_lon >= FULL_CIRCLE_SEAM_DEG
+        })
+}
+
 fn parts_have_interior_overlap(
     spatial: &RegionSpatialIndex,
     part_a: &PreparedPart,
@@ -101,8 +118,10 @@ fn parts_have_interior_overlap(
         return false;
     }
 
-    if part_a.pole_mode != PoleMode::None || part_b.pole_mode != PoleMode::None {
-        return polar_parts_have_interior_overlap(
+    if part_uses_periodic_geo_overlap(spatial, part_a)
+        || part_uses_periodic_geo_overlap(spatial, part_b)
+    {
+        return geo_periodic_parts_have_interior_overlap(
             spatial, part_a, part_b, ov_min_y, ov_max_y, crossings, splits,
         );
     }
@@ -202,7 +221,7 @@ fn part_boundary_enters_nonpolar(
     false
 }
 
-fn polar_parts_have_interior_overlap(
+fn geo_periodic_parts_have_interior_overlap(
     spatial: &RegionSpatialIndex,
     part_a: &PreparedPart,
     part_b: &PreparedPart,
@@ -295,7 +314,7 @@ fn part_boundary_enters_geo(
         if (e.x1 - e.x0).abs() >= FULL_CIRCLE_SEAM_DEG && e.y0 != e.y1 {
             continue;
         }
-        if !is_artificial_polar_seam_at_y(spatial, src, e, e.y0)
+        if !is_artificial_geo_seam_at_y(spatial, src, e, e.y0)
             && point_strictly_in_part_geo(spatial, dst, e.x0, e.y0)
         {
             return true;
@@ -314,8 +333,8 @@ fn any_proper_edge_crossing(
     delta: f64,
     ov_bbox: BBox,
 ) -> bool {
-    let check_polar_seams =
-        part_a.pole_mode != PoleMode::None || part_b.pole_mode != PoleMode::None;
+    let check_geo_seams = part_uses_periodic_geo_overlap(spatial, part_a)
+        || part_uses_periodic_geo_overlap(spatial, part_b);
     for e_a in spatial.part_edges(part_a) {
         if e_a.x_max < ov_bbox.min_lon
             || e_a.x_min > ov_bbox.max_lon
@@ -337,12 +356,12 @@ fn any_proper_edge_crossing(
             if !segments_properly_cross(e_a, bx0, e_b.y0, bx1, e_b.y1) {
                 return false;
             }
-            if !check_polar_seams {
+            if !check_geo_seams {
                 return true;
             }
             let y_int = crossing_y_along_a(e_a, bx0, e_b.y0, bx1, e_b.y1);
-            !is_artificial_polar_seam_at_y(spatial, part_a, e_a, y_int)
-                && !is_artificial_polar_seam_at_y(spatial, part_b, e_b, y_int)
+            !is_artificial_geo_seam_at_y(spatial, part_a, e_a, y_int)
+                && !is_artificial_geo_seam_at_y(spatial, part_b, e_b, y_int)
         });
         if crossed {
             return true;
@@ -421,7 +440,7 @@ fn edge_has_interior_point_in_geo_part(
     }
 
     let mid_y = 0.5 * (edge.y0 + edge.y1);
-    if !is_artificial_polar_seam_at_y(spatial, src, edge, mid_y)
+    if !is_artificial_geo_seam_at_y(spatial, src, edge, mid_y)
         && point_strictly_in_part_geo(spatial, target, 0.5 * (edge.x0 + edge.x1), mid_y)
     {
         return true;
@@ -451,7 +470,7 @@ fn edge_has_interior_point_in_geo_part(
 
     test_split_subsegments(splits, |tm| {
         let py = edge.y0 + tm * dy;
-        !is_artificial_polar_seam_at_y(spatial, src, edge, py)
+        !is_artificial_geo_seam_at_y(spatial, src, edge, py)
             && point_strictly_in_part_geo(spatial, target, edge.x0 + tm * dx, py)
     })
 }
@@ -623,7 +642,7 @@ fn point_strictly_in_part_geo(
     if !px.is_finite() || !py.is_finite() || py <= part.bbox.min_lat || py >= part.bbox.max_lat {
         return false;
     }
-    if part.pole_mode == PoleMode::None {
+    if !part_uses_periodic_geo_overlap(spatial, part) {
         let shifts = lon_wrap_shift_range(part.bbox.min_lon, part.bbox.max_lon, px, px, true);
         for k in shifts {
             let qx = px - (k as f64) * 360.0;
@@ -634,7 +653,7 @@ fn point_strictly_in_part_geo(
         return false;
     }
 
-    // Reject points lying directly on any physical edge of the polar part (under 360° wrapping),
+    // Reject points lying directly on any physical edge of the periodic part (under 360° wrapping),
     // ignoring paired artificial exterior cut-seam edges that cancel on the periodic meridian.
     let on_edge = spatial.for_each_part_edge_in_y_range(
         part,
@@ -644,7 +663,7 @@ fn point_strictly_in_part_geo(
             if py < e.y_min - GEO_BOUNDARY_LAT_EPS || py > e.y_max + GEO_BOUNDARY_LAT_EPS {
                 return false;
             }
-            if is_artificial_polar_seam_at_y(spatial, part, e, py) {
+            if is_artificial_geo_seam_at_y(spatial, part, e, py) {
                 return false;
             }
             let shifts = lon_wrap_shift_range(e.x_min, e.x_max, px, px, true);
@@ -669,22 +688,28 @@ fn point_strictly_in_part_geo(
     point_in_part(spatial, part, px, py, opts)
 }
 
-/// Returns `true` if `edge` belongs to a full-`360°` polar exterior ring of `part` and is either
-/// a `±90°` pole closure edge or a vertical cut-seam meridian edge (`min_lon`/`max_lon`) paired
-/// with an opposite-side vertical seam edge covering latitude `y`.
+/// Returns `true` if `edge` belongs to a full-`360°` geographic exterior ring of `part` and is
+/// either a polar `±90°` closure edge or a vertical cut-seam meridian edge (`min_lon`/`max_lon`)
+/// paired with an opposite-side vertical seam edge covering latitude `y`.
 ///
 /// Hole edges always return `false`, and unpaired vertical coastline cliffs return `false`.
-fn is_artificial_polar_seam_at_y(
+fn is_artificial_geo_seam_at_y(
     spatial: &RegionSpatialIndex,
     part: &PreparedPart,
     edge: &Edge2D,
     y: f64,
 ) -> bool {
-    if part.pole_mode == PoleMode::None {
+    if spatial.is_projected() {
+        return false;
+    }
+    if part.pole_mode == PoleMode::None
+        && part.bbox.max_lon - part.bbox.min_lon < FULL_CIRCLE_SEAM_DEG
+    {
         return false;
     }
     let is_vertical = (edge.x1 - edge.x0).abs() <= SPLIT_PARAM_EPS;
-    let is_pole_closure = (edge.x1 - edge.x0).abs() >= FULL_CIRCLE_SEAM_DEG
+    let is_pole_closure = part.pole_mode != PoleMode::None
+        && (edge.x1 - edge.x0).abs() >= FULL_CIRCLE_SEAM_DEG
         && edge.y0.abs() >= POLE_CLOSURE_LAT_DEG
         && edge.y1.abs() >= POLE_CLOSURE_LAT_DEG;
     if !is_vertical && !is_pole_closure {
@@ -693,14 +718,14 @@ fn is_artificial_polar_seam_at_y(
 
     let edge_ptr = edge as *const Edge2D;
     for ring in spatial.part_rings(part) {
-        if ring.is_hole || ring.pole_mode == PoleMode::None {
+        if ring.is_hole {
             continue;
         }
         let ring_edges = spatial.ring_edges(ring);
         if !ring_edges.as_ptr_range().contains(&edge_ptr) {
             continue;
         }
-        if is_pole_closure {
+        if is_pole_closure && ring.pole_mode != PoleMode::None {
             return true;
         }
         if ring.bbox.max_lon - ring.bbox.min_lon < FULL_CIRCLE_SEAM_DEG {

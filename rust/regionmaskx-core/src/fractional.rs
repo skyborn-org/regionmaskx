@@ -535,42 +535,58 @@ fn eval_part_row_frac(
 
     // Step 2: Interior fast-path (1.0) via 1D scanline at y_mid for untouched columns.
     let y_mid = 0.5 * (cy0 + cy1);
-    scratch.crossings.clear();
-    for ring in spatial.part_rings(part) {
-        if ring.bbox.max_lat < y_mid || ring.bbox.min_lat > y_mid {
-            continue;
-        }
-        let (r_lons, r_lats) = spatial.ring_clip_coords(ring);
-        let nv = r_lons.len();
-        for i in 0..nv {
-            let j = if i + 1 == nv { 0 } else { i + 1 };
-            let y0 = r_lats[i];
-            let y1 = r_lats[j];
-            if (y0 < y_mid) != (y1 < y_mid) {
-                let x0 = r_lons[i];
-                let x1 = r_lons[j];
-                let x_int = if x0 == x1 {
-                    x0
-                } else {
-                    x0 + (y_mid - y0) * (x1 - x0) / (y1 - y0)
-                };
-                scratch.crossings.push(x_int);
+    if wrap && part.has_seam_crossing_hole {
+        let interior_opts = MaskOptions {
+            edge_rule: EdgeRule::Regionmask,
+            wrap_lon: true,
+            ..opts
+        };
+        for (c, &(cx0, cx1)) in lon_edges.iter().enumerate() {
+            if scratch.col_touched[c] == 0 {
+                let x_mid = 0.5 * (cx0 + cx1);
+                if point_in_part(spatial, part, x_mid, y_mid, interior_opts) {
+                    scratch.part_frac[c] = 1.0;
+                }
             }
         }
-    }
-    if !scratch.crossings.is_empty() {
-        scratch.crossings.sort_unstable_by(f64::total_cmp);
-        for k in shifts.clone() {
-            let delta = (k as f64) * 360.0;
-            for &[x_left, x_right] in scratch.crossings.as_chunks::<2>().0 {
-                let (c0, c1) =
-                    overlapping_cell_range(lon_edges, x_left + delta, x_right + delta, lon_asc);
-                for c in c0..c1 {
-                    if scratch.col_touched[c] == 0 {
-                        let (cx0, cx1) = lon_edges[c];
-                        let x_mid = 0.5 * (cx0 + cx1);
-                        if x_mid > x_left + delta && x_mid <= x_right + delta {
-                            scratch.part_frac[c] = 1.0;
+    } else {
+        scratch.crossings.clear();
+        for ring in spatial.part_rings(part) {
+            if ring.bbox.max_lat < y_mid || ring.bbox.min_lat > y_mid {
+                continue;
+            }
+            let (r_lons, r_lats) = spatial.ring_clip_coords(ring);
+            let nv = r_lons.len();
+            for i in 0..nv {
+                let j = if i + 1 == nv { 0 } else { i + 1 };
+                let y0 = r_lats[i];
+                let y1 = r_lats[j];
+                if (y0 < y_mid) != (y1 < y_mid) {
+                    let x0 = r_lons[i];
+                    let x1 = r_lons[j];
+                    let x_int = if x0 == x1 {
+                        x0
+                    } else {
+                        x0 + (y_mid - y0) * (x1 - x0) / (y1 - y0)
+                    };
+                    scratch.crossings.push(x_int);
+                }
+            }
+        }
+        if !scratch.crossings.is_empty() {
+            scratch.crossings.sort_unstable_by(f64::total_cmp);
+            for k in shifts.clone() {
+                let delta = (k as f64) * 360.0;
+                for &[x_left, x_right] in scratch.crossings.as_chunks::<2>().0 {
+                    let (c0, c1) =
+                        overlapping_cell_range(lon_edges, x_left + delta, x_right + delta, lon_asc);
+                    for c in c0..c1 {
+                        if scratch.col_touched[c] == 0 {
+                            let (cx0, cx1) = lon_edges[c];
+                            let x_mid = 0.5 * (cx0 + cx1);
+                            if x_mid > x_left + delta && x_mid <= x_right + delta {
+                                scratch.part_frac[c] = 1.0;
+                            }
                         }
                     }
                 }
@@ -2442,7 +2458,7 @@ fn quad_part_interior_fast_path(
         }
     }
     if !any_edge_hits_any_shift {
-        if part.pole_mode == PoleMode::None {
+        if part.pole_mode == PoleMode::None && !(wrap && part.has_seam_crossing_hole) {
             for k in shifts {
                 let delta = (k as f64) * 360.0;
                 let qx = quad.interior_pt.0 - delta;

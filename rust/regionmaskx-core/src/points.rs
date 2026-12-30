@@ -396,8 +396,7 @@ impl SphericalSearchState {
 
     fn eval_part(&mut self, part_idx: usize, part: &PreparedPart, sph_index: &SphericalIndex) {
         let reg_idx = part.region_idx as i32;
-        let edge_start = part.edge_start as usize;
-        let edge_end = edge_start + (part.edge_len as usize);
+        let (edge_start, edge_end) = sph_index.part_edge_range(part_idx);
         let blocks = sph_index.part_block_aabbs(part_idx);
 
         if blocks.is_empty() {
