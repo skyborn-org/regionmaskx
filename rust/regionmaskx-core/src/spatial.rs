@@ -9,7 +9,8 @@ use rstar::{ParentNode, RTree, RTreeNode, RTreeObject, AABB};
 use crate::geometry::{
     compute_bbox, cross3, dot3, infer_pole_mode, lon_lat_to_unit, lon_wrap_shift_range,
     ring_crosses_antimeridian, ring_signed_area, ring_unwrapped_dlon_sum, unit_arc_cross,
-    unwrap_ring_lons_with_pole, wrap_delta_lon_180, SphericalAabb3, DEGENERATE_CROSS_NORM2_EPS,
+    unwrap_nonpolar_ring_lons, unwrap_ring_lons_with_pole, wrap_delta_lon_180, SphericalAabb3,
+    DEGENERATE_CROSS_NORM2_EPS,
 };
 use crate::scanline::segment_intersects_aabb;
 use crate::{BBox, EdgeRule, PoleMode, RegionArena};
@@ -25,6 +26,13 @@ const ARC_EXTREMUM_SIN_EPS: f64 = 1e-15;
 const ARC_SECTOR_EPS: f64 = 1e-12;
 /// Number of contiguous spherical edges grouped into each per-part 3D AABB block.
 pub(crate) const SPHERICAL_EDGE_BLOCK_SIZE: usize = 16;
+/// Longitude span (degrees) strictly above which a geographic edge cannot be represented by a
+/// single minor great-circle arc (e.g. full-`360°` zonal-band parallels) and is subdivided.
+const SUPER_HEMISPHERIC_DLON_DEG: f64 = 180.0;
+/// Maximum longitude span (degrees) per subdivided great-circle sub-arc for super-hemispheric edges.
+const SPHERICAL_SUBDIVIDE_STEP_DEG: f64 = 1.0;
+/// Latitude threshold above which a constant-pole edge collapses to a single point on `S^2`.
+const POLE_LAT_COLLAPSE_DEG: f64 = 89.999_999;
 
 /// R-tree entry indexing a single [`crate::PolygonPart`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -98,6 +106,7 @@ pub struct PreparedPart {
     pub pole_mode: PoleMode,
     pub crosses_antimeridian: bool,
     pub is_simple_rect: bool,
+    pub has_seam_crossing_hole: bool,
     pub bbox: BBox,
     pub bbox_area: f64,
     pub edge_min_lat: f64,
@@ -219,6 +228,7 @@ impl SphericalBvhNode {
 #[derive(Debug, Clone)]
 pub(crate) struct SphericalIndex {
     pub(crate) edges: Vec<SphericalEdgeArc>,
+    pub(crate) part_edge_offsets: Vec<u32>,
     pub(crate) block_aabbs: Vec<SphericalAabb3>,
     pub(crate) part_block_offsets: Vec<u32>,
     pub(crate) bvh_nodes: Vec<SphericalBvhNode>,
@@ -272,19 +282,52 @@ impl SphericalIndex {
         tree_root: &ParentNode<IndexedPart>,
         parts: &[PreparedPart],
         raw_edges: &[Edge2D],
+        is_projected: bool,
     ) -> Self {
-        let edges: Vec<SphericalEdgeArc> =
-            raw_edges.iter().map(SphericalEdgeArc::from_edge).collect();
+        let mut edges = Vec::with_capacity(raw_edges.len());
+        let mut part_edge_offsets = Vec::with_capacity(parts.len() + 1);
         let mut part_aabbs = Vec::with_capacity(parts.len());
         let mut part_block_offsets = Vec::with_capacity(parts.len() + 1);
         let mut block_aabbs = Vec::new();
 
         for part in parts {
+            part_edge_offsets.push(edges.len() as u32);
             part_block_offsets.push(block_aabbs.len() as u32);
-            let e_start = part.edge_start as usize;
-            let e_end = e_start + (part.edge_len as usize);
+            let raw_start = part.edge_start as usize;
+            let raw_end = raw_start + (part.edge_len as usize);
+            let e_start = edges.len();
+
+            for e in &raw_edges[raw_start..raw_end] {
+                let dx = e.x1 - e.x0;
+                let both_at_same_pole = e.y0.abs() >= POLE_LAT_COLLAPSE_DEG
+                    && e.y1.abs() >= POLE_LAT_COLLAPSE_DEG
+                    && (e.y0 * e.y1 > 0.0);
+                if !is_projected && dx.abs() > SUPER_HEMISPHERIC_DLON_DEG && !both_at_same_pole {
+                    let n_sub = (dx.abs() / SPHERICAL_SUBDIVIDE_STEP_DEG).ceil() as usize;
+                    let inv_n = 1.0 / (n_sub as f64);
+                    let dy = e.y1 - e.y0;
+                    let mut prev_x = e.x0;
+                    let mut prev_y = e.y0;
+                    for step in 1..=n_sub {
+                        let (next_x, next_y) = if step == n_sub {
+                            (e.x1, e.y1)
+                        } else {
+                            let t = (step as f64) * inv_n;
+                            (e.x0 + t * dx, e.y0 + t * dy)
+                        };
+                        let sub_edge = Edge2D::new(prev_x, prev_y, next_x, next_y);
+                        edges.push(SphericalEdgeArc::from_edge(&sub_edge));
+                        prev_x = next_x;
+                        prev_y = next_y;
+                    }
+                } else {
+                    edges.push(SphericalEdgeArc::from_edge(e));
+                }
+            }
+
+            let e_end = edges.len();
             let mut part_aabb = SphericalAabb3::EMPTY;
-            if (part.edge_len as usize) > SPHERICAL_EDGE_BLOCK_SIZE {
+            if (e_end - e_start) > SPHERICAL_EDGE_BLOCK_SIZE {
                 for chunk in edges[e_start..e_end].chunks(SPHERICAL_EDGE_BLOCK_SIZE) {
                     let mut block_aabb = SphericalAabb3::EMPTY;
                     for arc in chunk {
@@ -300,6 +343,7 @@ impl SphericalIndex {
             }
             part_aabbs.push(part_aabb);
         }
+        part_edge_offsets.push(edges.len() as u32);
         part_block_offsets.push(block_aabbs.len() as u32);
 
         let mut bvh_nodes = Vec::new();
@@ -318,10 +362,18 @@ impl SphericalIndex {
 
         Self {
             edges,
+            part_edge_offsets,
             block_aabbs,
             part_block_offsets,
             bvh_nodes,
         }
+    }
+
+    #[inline]
+    pub(crate) fn part_edge_range(&self, part_idx: usize) -> (usize, usize) {
+        let start = self.part_edge_offsets[part_idx] as usize;
+        let end = self.part_edge_offsets[part_idx + 1] as usize;
+        (start, end)
     }
 
     #[inline]
@@ -445,8 +497,10 @@ impl RegionSpatialIndex {
 
                 let unwrapped_xs = if arena_is_projected {
                     xs_slice.to_vec()
+                } else if ring_pole != PoleMode::None {
+                    unwrap_ring_lons_with_pole(xs_slice, true)
                 } else {
-                    unwrap_ring_lons_with_pole(xs_slice, ring_pole != PoleMode::None)
+                    unwrap_nonpolar_ring_lons(xs_slice, ys_slice)
                 };
                 let ring_edge_start = edges.len() as u32;
                 let clip_v_start = clip_lons.len() as u32;
@@ -524,7 +578,7 @@ impl RegionSpatialIndex {
                         let y0 = ys_slice[i];
                         let mut x1 = unwrapped_xs[j];
                         let y1 = ys_slice[j];
-                        if j == 0 {
+                        if !arena_is_projected && j == 0 {
                             let dx = x1 - x0;
                             if dx.abs() > 270.0 && dx.abs() < 359.999 {
                                 x1 = x0 + wrap_delta_lon_180(dx);
@@ -600,6 +654,30 @@ impl RegionSpatialIndex {
                 && edges[(p_edge_start as usize)..(edges.len())]
                     .iter()
                     .all(|e| e.x0 == e.x1 || e.y0 == e.y1);
+
+            // Detect non-polar geographic parts with a hole extending beyond the exterior
+            // ring's unwrapped longitude bounds (e.g. seam-crossing hole in a full-360° band).
+            let has_seam_crossing_hole = if !arena_is_projected
+                && effective_pole == PoleMode::None
+                && hole_count > 0
+                && ext_ring_count > 0
+            {
+                let part_rings_slice = &rings[(p_ring_start as usize)..];
+                let mut ext_min = f64::INFINITY;
+                let mut ext_max = f64::NEG_INFINITY;
+                for r in part_rings_slice {
+                    if !r.is_hole {
+                        ext_min = ext_min.min(r.bbox.min_lon);
+                        ext_max = ext_max.max(r.bbox.max_lon);
+                    }
+                }
+                part_rings_slice.iter().any(|r| {
+                    r.is_hole
+                        && (r.bbox.min_lon < ext_min - 1e-6 || r.bbox.max_lon > ext_max + 1e-6)
+                })
+            } else {
+                false
+            };
 
             // Build Y-slab edge index for this part.
             let slab_offset_start = slab_offsets.len() as u32;
@@ -678,6 +756,7 @@ impl RegionSpatialIndex {
                 pole_mode: effective_pole,
                 crosses_antimeridian: any_antimeridian,
                 is_simple_rect,
+                has_seam_crossing_hole,
                 bbox: p_bbox,
                 bbox_area: p_bbox.area(),
                 edge_min_lat,
@@ -781,11 +860,18 @@ impl RegionSpatialIndex {
     /// Lazily builds and returns the 3D unit-sphere acceleration index for nearest-boundary queries.
     #[inline]
     pub(crate) fn spherical_index(&self) -> &SphericalIndex {
-        self.spherical_index
-            .get_or_init(|| SphericalIndex::build(self.tree.root(), &self.parts, &self.edges))
+        self.spherical_index.get_or_init(|| {
+            SphericalIndex::build(
+                self.tree.root(),
+                &self.parts,
+                &self.edges,
+                self.is_projected,
+            )
+        })
     }
 
-    /// Lazily builds and returns per-edge 3D spherical arc vectors aligned 1:1 with `all_edges()`.
+    /// Lazily builds and returns per-edge 3D spherical arc vectors (subdividing geographic
+    /// super-hemispheric edges with `|Δlon| > 180°` into minor great-circle sub-arcs).
     #[inline]
     pub fn spherical_edges(&self) -> &[SphericalEdgeArc] {
         &self.spherical_index().edges

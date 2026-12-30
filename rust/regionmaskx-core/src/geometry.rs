@@ -322,7 +322,37 @@ pub fn infer_pole_mode(lons: &[f64], lats: &[f64]) -> PoleMode {
         lat_sum += y;
     }
 
+    let full_lon_span = (max_lon - min_lon) >= 359.999;
+    let touches_north = max_lat >= 89.999;
+    let touches_south = min_lat <= -89.999;
+
     if sum_dlon.abs() > 180.0 {
+        // A non-polar full-360° zonal band with mixed edge granularity (e.g. a 360° south edge
+        // paired with subdivided north edges) produces |sum_dlon| ~= 360° because
+        // `ring_unwrapped_dlon_sum` zeros exact ±360° jumps, yet closes cleanly as a non-polar
+        // band with paired vertical cut-seam spans at `min_lon` and `max_lon`.
+        if full_lon_span && !touches_north && !touches_south {
+            let mut min_lon_ymin = f64::INFINITY;
+            let mut min_lon_ymax = f64::NEG_INFINITY;
+            let mut max_lon_ymin = f64::INFINITY;
+            let mut max_lon_ymax = f64::NEG_INFINITY;
+            for (&x, &y) in lons.iter().zip(lats.iter()) {
+                if (x - min_lon).abs() <= 1e-6 {
+                    min_lon_ymin = min_lon_ymin.min(y);
+                    min_lon_ymax = min_lon_ymax.max(y);
+                }
+                if (x - max_lon).abs() <= 1e-6 {
+                    max_lon_ymin = max_lon_ymin.min(y);
+                    max_lon_ymax = max_lon_ymax.max(y);
+                }
+            }
+            if (min_lon_ymax - min_lon_ymin) > 1e-6
+                && (max_lon_ymax - max_lon_ymin) > 1e-6
+                && try_unwrap_full_circle_closed_ring(lons, lats).is_some()
+            {
+                return PoleMode::None;
+            }
+        }
         let mean_lat = lat_sum / (lons.len() as f64);
         return if mean_lat >= 0.0 {
             PoleMode::North
@@ -331,10 +361,7 @@ pub fn infer_pole_mode(lons: &[f64], lats: &[f64]) -> PoleMode {
         };
     }
 
-    let full_lon_span = (max_lon - min_lon) >= 359.999;
     if full_lon_span {
-        let touches_north = max_lat >= 89.999;
-        let touches_south = min_lat <= -89.999;
         match (touches_north, touches_south) {
             (true, true) => PoleMode::Both,
             (true, false) => PoleMode::North,
@@ -377,6 +404,17 @@ pub fn unwrap_ring_lons(lons: &[f64]) -> Vec<f64> {
     unwrap_ring_lons_with_pole(lons, true)
 }
 
+#[inline]
+fn unwrap_lon_step(diff: f64, preserve_full_circle: bool) -> f64 {
+    if preserve_full_circle && (diff.abs() - 360.0).abs() < 1e-6 {
+        diff
+    } else if diff.abs() > 270.0 {
+        wrap_delta_lon_180(diff)
+    } else {
+        diff
+    }
+}
+
 /// Unwraps a ring's longitudes continuously. When `preserve_full_circle` is `false` (non-polar
 /// rings), exact `±360°` seam jumps (`+180° <-> -180°`) collapse to `0°` via `wrap_delta_lon_180`.
 pub fn unwrap_ring_lons_with_pole(lons: &[f64], preserve_full_circle: bool) -> Vec<f64> {
@@ -388,19 +426,64 @@ pub fn unwrap_ring_lons_with_pole(lons: &[f64], preserve_full_circle: bool) -> V
     let mut prev_raw = lons[0];
     let mut prev_unwrapped = lons[0];
     for &raw in &lons[1..] {
-        let diff = raw - prev_raw;
-        let step = if preserve_full_circle && (diff.abs() - 360.0).abs() < 1e-6 {
-            diff
-        } else if diff.abs() > 270.0 {
-            wrap_delta_lon_180(diff)
-        } else {
-            diff
-        };
+        let step = unwrap_lon_step(raw - prev_raw, preserve_full_circle);
         prev_unwrapped += step;
         out.push(prev_unwrapped);
         prev_raw = raw;
     }
     out
+}
+
+/// Unwraps `lons` preserving exact `±360°` jumps and returns `Some(full)` iff the ring closes
+/// back to `full[0]` on the closing edge with non-degenerate planar area.
+fn try_unwrap_full_circle_closed_ring(lons: &[f64], lats: &[f64]) -> Option<Vec<f64>> {
+    let n = lons.len();
+    if n < 3 || lats.len() != n {
+        return None;
+    }
+    let full = unwrap_ring_lons_with_pole(lons, true);
+    let close_diff = lons[0] - lons[n - 1];
+    let full_end_x = full[n - 1] + unwrap_lon_step(close_diff, true);
+    if (full_end_x - full[0]).abs() <= 1e-6 && ring_signed_area(&full, lats).abs() > 1e-12 {
+        Some(full)
+    } else {
+        None
+    }
+}
+
+/// Unwraps a non-polar ring's longitudes continuously while preserving full-`360°`
+/// zonal bands (e.g. `[-180, 180]` or `[0, 360]`, including mixed 4- or 5-vertex rings)
+/// without disturbing antimeridian rings that contain duplicate `±180°` seam vertices.
+pub fn unwrap_nonpolar_ring_lons(lons: &[f64], lats: &[f64]) -> Vec<f64> {
+    let cand = unwrap_ring_lons_with_pole(lons, false);
+    let n = lons.len();
+    if n < 3 || lats.len() != n {
+        return cand;
+    }
+    let close_diff = lons[0] - lons[n - 1];
+    let end_x = cand[n - 1] + unwrap_lon_step(close_diff, false);
+    let closes = (end_x - cand[0]).abs() <= 1e-6;
+    let area_collapsed = if closes {
+        let mut raw_min = lons[0];
+        let mut raw_max = lons[0];
+        for &x in &lons[1..] {
+            if x < raw_min {
+                raw_min = x;
+            }
+            if x > raw_max {
+                raw_max = x;
+            }
+        }
+        (raw_max - raw_min) >= 359.999 && ring_signed_area(&cand, lats).abs() <= 1e-12
+    } else {
+        false
+    };
+    if !closes || area_collapsed {
+        if let Some(full) = try_unwrap_full_circle_closed_ring(lons, lats) {
+            return full;
+        }
+    }
+    cand
 }
 
 /// Computes the axis-aligned bounding box of coordinate slices.
@@ -1318,7 +1401,7 @@ pub fn repair_polygon_ring(lons: &[f64], lats: &[f64]) -> Vec<(Vec<f64>, Vec<f64
 
     let had_antimeridian = !is_projected && ring_crosses_antimeridian(&raw_xs);
     let work_xs = if had_antimeridian {
-        unwrap_ring_lons_with_pole(&raw_xs, false)
+        unwrap_nonpolar_ring_lons(&raw_xs, &raw_ys)
     } else {
         raw_xs.clone()
     };

@@ -263,6 +263,9 @@ pub(crate) fn point_in_part(
     if part.pole_mode != PoleMode::None {
         return point_in_polar_part(spatial, part, px, py, opts);
     }
+    if opts.wrap_lon && part.has_seam_crossing_hole {
+        return point_in_periodic_nonpolar_part(spatial, part, px, py, opts.edge_rule);
+    }
 
     let shifts = lon_wrap_shift_range(part.bbox.min_lon, part.bbox.max_lon, px, px, opts.wrap_lon);
     for k in shifts {
@@ -357,6 +360,76 @@ fn evaluate_point_edge(e: &Edge2D, px: f64, py: f64, rule: EdgeRule, inside: &mu
     false
 }
 
+fn apply_periodic_holes_point(
+    spatial: &RegionSpatialIndex,
+    part: &PreparedPart,
+    px: f64,
+    py: f64,
+    rule: EdgeRule,
+    in_exterior: bool,
+) -> bool {
+    if !in_exterior {
+        return false;
+    }
+    for ring in spatial.part_rings(part) {
+        if !ring.is_hole || py < ring.bbox.min_lat || py > ring.bbox.max_lat {
+            continue;
+        }
+        let shifts = lon_wrap_shift_range(ring.bbox.min_lon, ring.bbox.max_lon, px, px, true);
+        for k in shifts {
+            let qx = px - (k as f64) * 360.0;
+            if qx < ring.bbox.min_lon || qx > ring.bbox.max_lon {
+                continue;
+            }
+            let mut in_hole = false;
+            for e in spatial.ring_edges(ring) {
+                if evaluate_point_edge(e, qx, py, rule, &mut in_hole) {
+                    // Boundary of a hole belongs to the closed polygon under Inclusive/AllTouched.
+                    return true;
+                }
+            }
+            if in_hole {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn point_in_periodic_nonpolar_part(
+    spatial: &RegionSpatialIndex,
+    part: &PreparedPart,
+    px: f64,
+    py: f64,
+    rule: EdgeRule,
+) -> bool {
+    let mut in_exterior = false;
+    'ext: for ring in spatial.part_rings(part) {
+        if ring.is_hole || py < ring.bbox.min_lat || py > ring.bbox.max_lat {
+            continue;
+        }
+        let shifts = lon_wrap_shift_range(ring.bbox.min_lon, ring.bbox.max_lon, px, px, true);
+        for k in shifts {
+            let qx = px - (k as f64) * 360.0;
+            if qx < ring.bbox.min_lon || qx > ring.bbox.max_lon {
+                continue;
+            }
+            let mut inside = false;
+            for e in spatial.ring_edges(ring) {
+                if evaluate_point_edge(e, qx, py, rule, &mut inside) {
+                    in_exterior = true;
+                    break 'ext;
+                }
+            }
+            if inside {
+                in_exterior = true;
+                break 'ext;
+            }
+        }
+    }
+    apply_periodic_holes_point(spatial, part, px, py, rule, in_exterior)
+}
+
 fn point_in_polar_part(
     spatial: &RegionSpatialIndex,
     part: &PreparedPart,
@@ -364,7 +437,7 @@ fn point_in_polar_part(
     py: f64,
     opts: MaskOptions,
 ) -> bool {
-    let mut in_exterior = match part.pole_mode {
+    let in_exterior = match part.pole_mode {
         PoleMode::South if py == -90.0 => true,
         PoleMode::North if py == 90.0 => true,
         PoleMode::Both if py == -90.0 || py == 90.0 => true,
@@ -418,43 +491,7 @@ fn point_in_polar_part(
         }
     };
 
-    // Subtract any interior holes.
-    for ring in spatial.part_rings(part) {
-        if !ring.is_hole {
-            continue;
-        }
-        if py < ring.bbox.min_lat || py > ring.bbox.max_lat {
-            continue;
-        }
-        let shifts = lon_wrap_shift_range(ring.bbox.min_lon, ring.bbox.max_lon, px, px, true);
-        for k in shifts {
-            let qx = px - (k as f64) * 360.0;
-            if qx < ring.bbox.min_lon || qx > ring.bbox.max_lon {
-                continue;
-            }
-            let mut in_hole = false;
-            for e in spatial.ring_edges(ring) {
-                if opts.edge_rule != EdgeRule::Regionmask
-                    && py >= e.y_min
-                    && py <= e.y_max
-                    && qx >= e.x_min
-                    && qx <= e.x_max
-                    && (e.y0 == e.y1 && py == e.y0 || qx == edge_x_at_y(e, py))
-                {
-                    // Boundary of a hole belongs to the closed polygon under Inclusive/AllTouched.
-                    return true;
-                }
-                if (e.y0 < py) != (e.y1 < py) && qx <= edge_x_at_y(e, py) {
-                    in_hole = !in_hole;
-                }
-            }
-            if in_hole {
-                in_exterior = !in_exterior;
-            }
-        }
-    }
-
-    in_exterior
+    apply_periodic_holes_point(spatial, part, px, py, opts.edge_rule, in_exterior)
 }
 
 /// Computes static region priority ranks (`0` = highest priority).
@@ -503,6 +540,63 @@ fn scanline_row_part<F: FnMut(usize)>(
     scratch.crossings.clear();
 
     if part.pole_mode == PoleMode::None {
+        if opts.wrap_lon && part.has_seam_crossing_hole {
+            scratch.part_bits.resize(n_lon, 0);
+            scratch.part_bits.fill(0);
+            for ring in spatial.part_rings(part) {
+                if ring.is_hole || y < ring.bbox.min_lat || y > ring.bbox.max_lat {
+                    continue;
+                }
+                scratch.crossings.clear();
+                for e in spatial.ring_edges(ring) {
+                    if (e.y0 < y) != (e.y1 < y) {
+                        scratch.crossings.push(edge_x_at_y(e, y));
+                    }
+                }
+                scratch.crossings.sort_unstable_by(f64::total_cmp);
+                let shifts = lon_wrap_shift_range(
+                    ring.bbox.min_lon,
+                    ring.bbox.max_lon,
+                    lon_min,
+                    lon_max,
+                    true,
+                );
+                for k in shifts {
+                    let delta = (k as f64) * 360.0;
+                    for &[x_left, x_right] in scratch.crossings.as_chunks::<2>().0 {
+                        lon_axis.fill_half_open(x_left + delta, x_right + delta, |c| {
+                            scratch.part_bits[c] = 1;
+                        });
+                    }
+                    if rule == EdgeRule::Inclusive {
+                        for &x_int in &scratch.crossings {
+                            let x = x_int + delta;
+                            lon_axis.fill_closed(x, x, |c| scratch.part_bits[c] = 1);
+                        }
+                        for e in spatial.ring_edges(ring) {
+                            if e.y0 == e.y1 && e.y0 == y {
+                                lon_axis.fill_closed(e.x_min + delta, e.x_max + delta, |c| {
+                                    scratch.part_bits[c] = 1;
+                                });
+                            } else if y == e.y0 || y == e.y1 {
+                                let xv = if y == e.y0 { e.x0 } else { e.x1 } + delta;
+                                lon_axis.fill_closed(xv, xv, |c| scratch.part_bits[c] = 1);
+                            }
+                        }
+                    }
+                }
+            }
+            apply_periodic_holes_scanline(
+                spatial, part, y, lon_axis, lon_min, lon_max, rule, scratch,
+            );
+            for (c, &bit) in scratch.part_bits.iter().enumerate() {
+                if bit != 0 {
+                    mark_col(c);
+                }
+            }
+            return;
+        }
+
         let all_edges = spatial.all_edges();
         if let Some(ids) = spatial.slab_edge_ids_for_lat(part, y) {
             for &e_idx in ids {
@@ -727,6 +821,26 @@ fn scanline_row_part<F: FnMut(usize)>(
         }
     }
 
+    apply_periodic_holes_scanline(spatial, part, y, lon_axis, lon_min, lon_max, rule, scratch);
+
+    for (c, &bit) in scratch.part_bits.iter().enumerate() {
+        if bit != 0 {
+            mark_col(c);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_periodic_holes_scanline(
+    spatial: &RegionSpatialIndex,
+    part: &PreparedPart,
+    y: f64,
+    lon_axis: &LonAxis<'_>,
+    lon_min: f64,
+    lon_max: f64,
+    rule: EdgeRule,
+    scratch: &mut ScanlineScratch,
+) {
     for ring in spatial.part_rings(part) {
         if !ring.is_hole || y < ring.bbox.min_lat || y > ring.bbox.max_lat {
             continue;
@@ -744,7 +858,7 @@ fn scanline_row_part<F: FnMut(usize)>(
             let delta = (k as f64) * 360.0;
             for &[x_left, x_right] in scratch.hole_crossings.as_chunks::<2>().0 {
                 lon_axis.fill_half_open(x_left + delta, x_right + delta, |c| {
-                    scratch.part_bits[c] ^= 1;
+                    scratch.part_bits[c] = 0;
                 });
             }
             if rule == EdgeRule::Inclusive {
@@ -763,12 +877,6 @@ fn scanline_row_part<F: FnMut(usize)>(
                     }
                 }
             }
-        }
-    }
-
-    for (c, &bit) in scratch.part_bits.iter().enumerate() {
-        if bit != 0 {
-            mark_col(c);
         }
     }
 }

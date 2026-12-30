@@ -2,6 +2,7 @@ use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 use regionmaskx_core::geometry::{
     infer_cell_edges, infer_pole_mode, ring_signed_area, ring_spherical_signed_area, union_bboxes,
+    unwrap_nonpolar_ring_lons,
 };
 use regionmaskx_core::healpix::{
     healpix_centers, max_pixel_radius_deg, nest2ring, npix, pix2ang_nest, pix2ang_ring,
@@ -5748,4 +5749,345 @@ fn test_spherical_cancellation_near_equatorial_micro_and_near_antipodal_edges() 
     assert_eq!(m_idx[0], bf_m_idx);
     assert_eq!(m_idx[0], 0);
     assert_eq!((m_dist[0] - bf_m_d).abs(), 0.0);
+}
+
+#[test]
+fn test_unwrap_nonpolar_ring_lons_full_circle_and_duplicate_seam_antimeridian() {
+    // 4-vertex [-180, 180] and [0, 360] zonal bands in both CCW and CW windings.
+    let bands: &[(&[f64], &[f64], f64)] = &[
+        (
+            &[-180.0, 180.0, 180.0, -180.0],
+            &[-20.0, -20.0, 20.0, 20.0],
+            360.0,
+        ),
+        (
+            &[180.0, 180.0, -180.0, -180.0],
+            &[-20.0, 20.0, 20.0, -20.0],
+            360.0,
+        ),
+        (
+            &[0.0, 360.0, 360.0, 0.0],
+            &[-20.0, -20.0, 20.0, 20.0],
+            360.0,
+        ),
+        (
+            &[360.0, 360.0, 0.0, 0.0],
+            &[-20.0, 20.0, 20.0, -20.0],
+            360.0,
+        ),
+        // 5-vertex mixed zonal bands (one 360° jump + one split edge with intermediate 0° vertex).
+        (
+            &[-180.0, 180.0, 180.0, 0.0, -180.0],
+            &[-20.0, -20.0, 20.0, 20.0, 20.0],
+            360.0,
+        ),
+        (
+            &[-180.0, -180.0, 0.0, 180.0, 180.0],
+            &[-20.0, 20.0, 20.0, 20.0, -20.0],
+            360.0,
+        ),
+        (
+            &[0.0, -180.0, -180.0, 180.0, 180.0],
+            &[20.0, 20.0, -20.0, -20.0, 20.0],
+            360.0,
+        ),
+    ];
+    for (idx, &(xs, ys, expected_span)) in bands.iter().enumerate() {
+        assert_eq!(
+            infer_pole_mode(xs, ys),
+            PoleMode::None,
+            "band {idx} must be classified as non-polar"
+        );
+        let unwrapped = unwrap_nonpolar_ring_lons(xs, ys);
+        let min_x = unwrapped.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_x = unwrapped.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            ((max_x - min_x) - expected_span).abs() < 1e-9,
+            "band {idx} span mismatch: got {}, expected {expected_span}",
+            max_x - min_x
+        );
+        assert!(
+            (ring_signed_area(&unwrapped, ys).abs() - 360.0 * 40.0).abs() < 1e-9,
+            "band {idx} area mismatch"
+        );
+    }
+
+    // Antimeridian polygon with duplicate ±180° seam vertices must unwrap to [170, 190] (width 20°).
+    let am_xs = [170.0, 180.0, -180.0, -170.0, -170.0, -180.0, 180.0, 170.0];
+    let am_ys = [-10.0, -10.0, -10.0, -10.0, 10.0, 10.0, 10.0, 10.0];
+    let am_unwrapped = unwrap_nonpolar_ring_lons(&am_xs, &am_ys);
+    let am_min = am_unwrapped.iter().copied().fold(f64::INFINITY, f64::min);
+    let am_max = am_unwrapped
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+    assert!((am_min - 170.0).abs() < 1e-12 && (am_max - 190.0).abs() < 1e-12);
+    assert!((ring_signed_area(&am_unwrapped, &am_ys).abs() - 400.0).abs() < 1e-9);
+}
+
+#[test]
+fn test_full_circle_nonpolar_zonal_band_mask_frac_spherical_distance_and_overlap() {
+    let make_single = |xs: &[f64], ys: &[f64]| -> PreparedRegions {
+        let mut b = RegionArenaBuilder::new();
+        b.push_region(0, "Band", "BD", None, &[(xs, ys, vec![])])
+            .unwrap();
+        PreparedRegions::new(b.build()).unwrap()
+    };
+
+    let ctrl_x = [-180.0, 0.0, 180.0, 180.0, 0.0, -180.0];
+    let ctrl_y = [-20.0, -20.0, -20.0, 20.0, 20.0, 20.0];
+    let ctrl = make_single(&ctrl_x, &ctrl_y);
+
+    let variants: &[(&str, &[f64], &[f64])] = &[
+        (
+            "box_180_ccw",
+            &[-180.0, 180.0, 180.0, -180.0],
+            &[-20.0, -20.0, 20.0, 20.0],
+        ),
+        (
+            "box_180_cw",
+            &[180.0, 180.0, -180.0, -180.0],
+            &[-20.0, 20.0, 20.0, -20.0],
+        ),
+        (
+            "box_360_ccw",
+            &[0.0, 360.0, 360.0, 0.0],
+            &[-20.0, -20.0, 20.0, 20.0],
+        ),
+        (
+            "box_360_cw",
+            &[360.0, 360.0, 0.0, 0.0],
+            &[-20.0, 20.0, 20.0, -20.0],
+        ),
+        (
+            "mixed_5pt_ccw",
+            &[-180.0, 180.0, 180.0, 0.0, -180.0],
+            &[-20.0, -20.0, 20.0, 20.0, 20.0],
+        ),
+        (
+            "mixed_5pt_cw",
+            &[-180.0, -180.0, 0.0, 180.0, 180.0],
+            &[-20.0, 20.0, 20.0, 20.0, -20.0],
+        ),
+    ];
+
+    let lon_bnd = [-180.0, -90.0, 0.0, 15.0, 90.0, 180.0, 270.0, 360.0];
+    let lat_bnd = [-25.0, -20.0, 0.0, 20.0, 25.0];
+    let opts = MaskOptions {
+        wrap_lon: true,
+        parallel: false,
+        ..Default::default()
+    };
+    let ctrl_mask = ctrl.mask_rectilinear_i32(&lon_bnd, &lat_bnd, opts).unwrap();
+    let ctrl_mask3d = ctrl
+        .mask_rectilinear_3d_bool(&lon_bnd, &lat_bnd, opts)
+        .unwrap();
+
+    let lon_f: Vec<f64> = (-175..=175).step_by(10).map(|v| v as f64).collect();
+    let lat_f: Vec<f64> = (-30..=30).step_by(5).map(|v| v as f64).collect();
+    let ctrl_frac_planar = ctrl
+        .mask_rectilinear_3d_frac_f64(
+            &lon_f,
+            &lat_f,
+            MaskOptions {
+                area_mode: AreaMode::Planar,
+                parallel: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let ctrl_frac_sph = ctrl
+        .mask_rectilinear_3d_frac_f64(
+            &lon_f,
+            &lat_f,
+            MaskOptions {
+                area_mode: AreaMode::Spherical,
+                parallel: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let expected_5deg_km = 5.0 * (PI / 180.0) * EARTH_RADIUS_KM;
+
+    for &(label, xs, ys) in variants {
+        let band = make_single(xs, ys);
+        let m = band.mask_rectilinear_i32(&lon_bnd, &lat_bnd, opts).unwrap();
+        assert_eq!(m, ctrl_mask, "{label} mask_rectilinear_i32 mismatch");
+        let m3d = band
+            .mask_rectilinear_3d_bool(&lon_bnd, &lat_bnd, opts)
+            .unwrap();
+        assert_eq!(
+            m3d, ctrl_mask3d,
+            "{label} mask_rectilinear_3d_bool mismatch"
+        );
+
+        // Exact boundary checks: lat=-20 excluded, lat=0 and lat=20 included for all longitudes.
+        let n_lon = lon_bnd.len();
+        assert!(m[0..n_lon].iter().all(|&v| v == -1), "{label} lat=-25");
+        assert!(
+            m[n_lon..2 * n_lon].iter().all(|&v| v == -1),
+            "{label} lat=-20"
+        );
+        assert!(
+            m[2 * n_lon..3 * n_lon].iter().all(|&v| v == 0),
+            "{label} lat=0"
+        );
+        assert!(
+            m[3 * n_lon..4 * n_lon].iter().all(|&v| v == 0),
+            "{label} lat=20"
+        );
+        assert!(
+            m[4 * n_lon..5 * n_lon].iter().all(|&v| v == -1),
+            "{label} lat=25"
+        );
+
+        let fp = band
+            .mask_rectilinear_3d_frac_f64(
+                &lon_f,
+                &lat_f,
+                MaskOptions {
+                    area_mode: AreaMode::Planar,
+                    parallel: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let fs = band
+            .mask_rectilinear_3d_frac_f64(
+                &lon_f,
+                &lat_f,
+                MaskOptions {
+                    area_mode: AreaMode::Spherical,
+                    parallel: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        for i in 0..fp.len() {
+            assert!(
+                (fp[i] - ctrl_frac_planar[i]).abs() <= 1e-12 + 1e-11 * ctrl_frac_planar[i].abs(),
+                "{label} planar frac mismatch at {i}: {} vs {}",
+                fp[i],
+                ctrl_frac_planar[i]
+            );
+            assert!(
+                (fs[i] - ctrl_frac_sph[i]).abs() <= 1e-12 + 1e-11 * ctrl_frac_sph[i].abs(),
+                "{label} spherical frac mismatch at {i}: {} vs {}",
+                fs[i],
+                ctrl_frac_sph[i]
+            );
+        }
+
+        // Spherical nearest-boundary distance on 360° parallel edges must reflect the
+        // 20° parallel (~555.97 km), never degenerating to the ±180° meridian (~15,000 km).
+        let q_lons = [0.0, 90.0, -90.0, 180.0];
+        let q_lats = if label.starts_with("mixed_5pt") {
+            [-25.0, -25.0, -25.0, -25.0]
+        } else {
+            [25.0, -25.0, 25.0, -25.0]
+        };
+        let (n_idx, n_dist) = band
+            .mask_points_i32_with_distance(&q_lons, &q_lats, true, None, false, opts)
+            .unwrap();
+        assert_eq!(n_idx, vec![0, 0, 0, 0], "{label} nearest idx");
+        for (i, &d) in n_dist.iter().enumerate() {
+            assert!(
+                (d - expected_5deg_km).abs() < 0.25,
+                "{label} spherical distance at probe {i} ({}, {}): got {d} km, expected ~{expected_5deg_km} km",
+                q_lons[i],
+                q_lats[i]
+            );
+        }
+    }
+
+    // Overlap checks: interior island -> true; disjoint mid-lat & polar cap -> false;
+    // island strictly inside seam-crossing hole of a full-360° non-polar band -> false;
+    // island crossing hole wall -> true.
+    let band_x = [-180.0, 180.0, 180.0, -180.0];
+    let band_y = [-20.0, -20.0, 20.0, 20.0];
+    let seam_hole_x = [170.0, -170.0, -170.0, 170.0];
+    let seam_hole_y = [-10.0, -10.0, 10.0, 10.0];
+    let island_in_hole_x = [175.0, -175.0, -175.0, 175.0];
+    let island_in_hole_y = [-5.0, -5.0, 5.0, 5.0];
+    let west_in_hole_x = [-178.0, -172.0, -172.0, -178.0];
+    let west_in_hole_y = [-5.0, -5.0, 5.0, 5.0];
+    let island_hit_wall_x = [165.0, -175.0, -175.0, 165.0];
+    let island_hit_wall_y = [-5.0, -5.0, 5.0, 5.0];
+
+    let mut b_hole_in = RegionArenaBuilder::new();
+    b_hole_in
+        .push_region(
+            0,
+            "BandHole",
+            "BH",
+            None,
+            &[(&band_x, &band_y, vec![(&seam_hole_x, &seam_hole_y)])],
+        )
+        .unwrap();
+    b_hole_in
+        .push_region(
+            1,
+            "IslandInHole",
+            "IH",
+            None,
+            &[(&island_in_hole_x, &island_in_hole_y, vec![])],
+        )
+        .unwrap();
+    let r_hole_in = PreparedRegions::new(b_hole_in.build()).unwrap();
+    assert!(!r_hole_in.has_overlap());
+
+    // Mask on band with seam-crossing hole must exclude hole points on both sides of ±180°.
+    let m_hole = r_hole_in
+        .mask_rectilinear_i32(
+            &[165.0, 172.0, 178.0, 180.0, -178.0, -172.0, -165.0],
+            &[0.0],
+            opts,
+        )
+        .unwrap();
+    assert_eq!(m_hole, vec![0, -1, 1, 1, 1, -1, 0]);
+
+    let mut b_west_in = RegionArenaBuilder::new();
+    b_west_in
+        .push_region(
+            0,
+            "BandHole",
+            "BH",
+            None,
+            &[(&band_x, &band_y, vec![(&seam_hole_x, &seam_hole_y)])],
+        )
+        .unwrap();
+    b_west_in
+        .push_region(
+            1,
+            "WestIslandInHole",
+            "WH",
+            None,
+            &[(&west_in_hole_x, &west_in_hole_y, vec![])],
+        )
+        .unwrap();
+    assert!(!PreparedRegions::new(b_west_in.build())
+        .unwrap()
+        .has_overlap());
+
+    let mut b_hit = RegionArenaBuilder::new();
+    b_hit
+        .push_region(
+            0,
+            "BandHole",
+            "BH",
+            None,
+            &[(&band_x, &band_y, vec![(&seam_hole_x, &seam_hole_y)])],
+        )
+        .unwrap();
+    b_hit
+        .push_region(
+            1,
+            "IslandHitWall",
+            "IW",
+            None,
+            &[(&island_hit_wall_x, &island_hit_wall_y, vec![])],
+        )
+        .unwrap();
+    assert!(PreparedRegions::new(b_hit.build()).unwrap().has_overlap());
 }

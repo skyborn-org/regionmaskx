@@ -284,7 +284,7 @@ pub(crate) fn classify_tile_vs_part(
     if tile_bbox.max_lat < part.bbox.min_lat || tile_bbox.min_lat > part.bbox.max_lat {
         return TileContainment::StrictlyOutside;
     }
-    if part.pole_mode != PoleMode::None {
+    if part.pole_mode != PoleMode::None || (opts.wrap_lon && part.has_seam_crossing_hole) {
         if part.ring_len == 1 {
             if part.pole_mode == PoleMode::North && tile_bbox.min_lat > part.edge_max_lat {
                 return TileContainment::StrictlyInside;
