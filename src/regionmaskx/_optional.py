@@ -12,6 +12,7 @@ from typing import Any
 # Canonical optional extras declared in pyproject.toml (excluding ``dev``).
 OPTIONAL_EXTRAS: tuple[str, ...] = (
     "xarray",
+    "cf",
     "dask",
     "plot",
     "geopandas",
@@ -22,6 +23,7 @@ OPTIONAL_EXTRAS: tuple[str, ...] = (
 # Map top-level optional package name -> (pyproject extra name or None, pip install command).
 OPTIONAL_DEP_SPECS: dict[str, tuple[str | None, str]] = {
     "xarray": ("xarray", 'pip install "regionmaskx[xarray]"'),
+    "cf_xarray": ("cf", 'pip install "regionmaskx[cf]"'),
     "dask": ("dask", 'pip install "regionmaskx[dask]"'),
     "matplotlib": ("plot", 'pip install "regionmaskx[plot]"'),
     "cartopy": ("plot", 'pip install "regionmaskx[plot]"'),

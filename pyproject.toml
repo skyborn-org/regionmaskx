@@ -49,6 +49,10 @@ dependencies = [
 xarray = [
     "xarray>=2023.1.0",
 ]
+cf = [
+    "xarray>=2023.1.0",
+    "cf-xarray>=0.8.0",
+]
 dask = [
     "xarray>=2023.1.0",
     "dask[array]>=2023.1.0",
@@ -67,6 +71,7 @@ crs = [
 ]
 all = [
     "xarray>=2023.1.0",
+    "cf-xarray>=0.8.0",
     "dask[array]>=2023.1.0",
     "matplotlib>=3.6",
     "cartopy>=0.21",
@@ -129,6 +134,8 @@ check_untyped_defs = true
 module = [
     "dask",
     "dask.*",
+    "cf_xarray",
+    "cf_xarray.*",
     "geopandas",
     "geopandas.*",
     "shapely",

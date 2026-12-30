@@ -29,6 +29,7 @@ Optional extras:
 
 ```bash
 pip install "regionmaskx[xarray]"      # xarray integration
+pip install "regionmaskx[cf]"          # xarray + cf-xarray CF coordinate detection
 pip install "regionmaskx[dask]"        # xarray + Dask lazy chunked workflows
 pip install "regionmaskx[plot]"        # matplotlib, cartopy & shapely plotting / clip_by_region
 pip install "regionmaskx[geopandas]"   # GeoDataFrame & shapely interop

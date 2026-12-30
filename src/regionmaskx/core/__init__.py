@@ -5137,7 +5137,7 @@ class Regions:
             lon_np, lat_np = grid.lon, grid.lat
             raw_data = mask_obj.data
         else:
-            if lon is None or lat is None:
+            if lon is None or (lat is None and not isinstance(lon, Mapping) and not is_xarray_object(lon)):
                 raise TypeError("lon and lat are required when passing a NumPy mask array")
             grid = extract_grid_coords(lon, lat, use_cf=use_cf)
             if grid.kind != "rectilinear":
@@ -7749,7 +7749,7 @@ class Regions:
 
             arr_np = _coerce_reduction_array(da_ordered.data)
         else:
-            if lon is None or lat is None:
+            if lon is None or (lat is None and not isinstance(lon, Mapping) and not is_xarray_object(lon)):
                 raise TypeError("lon and lat are required when reducing a NumPy array")
             raw_grid = extract_grid_coords(lon, lat, use_cf=use_cf, unstructured=unstructured)
             lb_raw, pb_raw = _resolve_grid_bounds(raw_grid, None, lon_b, lat_b, use_cf)
@@ -8490,7 +8490,7 @@ class Regions:
                 include_metadata=include_metadata,
             )
 
-        if lon is None or lat is None:
+        if lon is None or (lat is None and not isinstance(lon, Mapping) and not is_xarray_object(lon)):
             raise TypeError("lon and lat are required when computing argmin/argmax on a NumPy array")
         plan = self.compile_reducer(
             lon,
@@ -8638,8 +8638,12 @@ class Regions:
         elif lon_or_lat is not None:
             if lon is not None:
                 raise TypeError("Pass either (data, lon, lat) or (lon, lat), not conflicting lon")
-            eff_lon = data_or_lon
-            eff_lat = lon_or_lat
+            if isinstance(lon_or_lat, Mapping) and not is_xarray_object(lon_or_lat):
+                eff_data = data_or_lon
+                eff_lon = lon_or_lat
+            else:
+                eff_lon = data_or_lon
+                eff_lat = lon_or_lat
         elif lon is not None or lat is not None:
             if lon is None and lat is not None:
                 # regional_area_km2(lon_arr, lat=lat_arr)
@@ -8650,9 +8654,11 @@ class Regions:
                 eff_data = data_or_lon
         elif is_xarray_object(data_or_lon):
             eff_data = data_or_lon
+        elif isinstance(data_or_lon, Mapping):
+            eff_lon = data_or_lon
         else:
             raise TypeError(
-                "Pass (lon, lat), (lon_b=..., lat_b=...), an xarray DataArray/Dataset, "
+                "Pass (lon, lat), (lon_b=..., lat_b=...), a Mapping, an xarray DataArray/Dataset, "
                 "or (data, lon, lat) to regional_area_km2"
             )
 
@@ -9011,7 +9017,7 @@ class Regions:
                 include_metadata=include_metadata,
             )
 
-        if lon is None or lat is None:
+        if lon is None or (lat is None and not isinstance(lon, Mapping) and not is_xarray_object(lon)):
             raise TypeError("lon and lat are required when reducing a NumPy array")
         plan = self.compile_reducer(
             lon,
@@ -9112,7 +9118,7 @@ class Regions:
                 unstructured=unstructured,
                 grid_crs=grid_crs,
             )
-        if lon is None or lat is None:
+        if lon is None or (lat is None and not isinstance(lon, Mapping) and not is_xarray_object(lon)):
             raise TypeError("lon and lat are required when reducing a NumPy array")
         return self.compile_reducer(
             lon,
