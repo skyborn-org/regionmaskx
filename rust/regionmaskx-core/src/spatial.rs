@@ -1,7 +1,7 @@
 //! Spatial indexing (`rstar::RTree`) over polygon parts, unwrapped edge storage,
 //! and per-part Y-slab edge indices for sub-linear scanline and point queries.
 
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::sync::OnceLock;
 
 use rstar::{ParentNode, RTree, RTreeNode, RTreeObject, AABB};
@@ -972,6 +972,27 @@ impl RegionSpatialIndex {
         let start = self.slab_offsets[off_idx] as usize;
         let end = self.slab_offsets[off_idx + 1] as usize;
         Some(&self.slab_edge_ids[start..end])
+    }
+
+    /// Returns the inclusive Y-slab index range covering the latitude band `[y0, y1]`
+    /// if the part uses a Y-slab index, or `None` when `part.slab_count == 0`.
+    #[inline]
+    pub fn slab_range_for_lat_band(
+        &self,
+        part: &PreparedPart,
+        y0: f64,
+        y1: f64,
+    ) -> Option<RangeInclusive<usize>> {
+        if part.slab_count == 0 {
+            return None;
+        }
+        let (lo, hi) = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
+        let max_s = (part.slab_count - 1) as isize;
+        let s0 = (((lo - part.slab_lat_min) * part.slab_inv_height).floor() as isize)
+            .clamp(0, max_s) as usize;
+        let s1 = (((hi - part.slab_lat_min) * part.slab_inv_height).floor() as isize)
+            .clamp(0, max_s) as usize;
+        Some(s0..=s1)
     }
 
     /// Appends candidate `part_idx` values intersecting `[min_lon, max_lon] × [min_lat, max_lat]`,
