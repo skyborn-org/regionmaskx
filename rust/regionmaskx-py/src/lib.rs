@@ -2190,17 +2190,10 @@ impl PyPreparedRegions {
     #[getter]
     fn bboxes(&self) -> Vec<(f64, f64, f64, f64)> {
         self.inner
-            .arena()
-            .regions
-            .iter()
-            .map(|r| {
-                (
-                    r.bbox.min_lon,
-                    r.bbox.min_lat,
-                    r.bbox.max_lon,
-                    r.bbox.max_lat,
-                )
-            })
+            .spatial_index()
+            .region_bboxes(self.inner.arena())
+            .into_iter()
+            .map(|b| (b.min_lon, b.min_lat, b.max_lon, b.max_lat))
             .collect()
     }
 

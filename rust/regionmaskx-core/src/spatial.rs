@@ -7,10 +7,10 @@ use std::sync::OnceLock;
 use rstar::{ParentNode, RTree, RTreeNode, RTreeObject, AABB};
 
 use crate::geometry::{
-    compute_bbox, cross3, dot3, infer_pole_mode, lon_lat_to_unit, lon_wrap_shift_range,
-    ring_crosses_antimeridian, ring_signed_area, ring_unwrapped_dlon_sum, unit_arc_cross,
-    unwrap_nonpolar_ring_lons, unwrap_ring_lons_with_pole, wrap_delta_lon_180, SphericalAabb3,
-    DEGENERATE_CROSS_NORM2_EPS,
+    align_hole_lons_to_exterior_branch, compute_bbox, cross3, dot3, geo_360_clamp_shift,
+    infer_pole_mode, lon_lat_to_unit, lon_min_max, lon_wrap_shift_range, ring_crosses_antimeridian,
+    ring_signed_area, ring_unwrapped_dlon_sum, unit_arc_cross, unwrap_nonpolar_ring_lons,
+    unwrap_ring_lons_with_pole, wrap_delta_lon_180, SphericalAabb3, DEGENERATE_CROSS_NORM2_EPS,
 };
 use crate::scanline::segment_intersects_aabb;
 use crate::{BBox, EdgeRule, PoleMode, RegionArena};
@@ -459,6 +459,7 @@ impl RegionSpatialIndex {
             };
             let mut ext_ring_count = 0usize;
             let mut hole_count = 0usize;
+            let mut ext_lon_bounds: Option<(f64, f64)> = None;
 
             for r_idx in r_start..r_end {
                 let Some((raw_xs, raw_ys)) = arena.ring_coords(r_idx) else {
@@ -495,13 +496,55 @@ impl RegionSpatialIndex {
                     any_antimeridian = true;
                 }
 
-                let unwrapped_xs = if arena_is_projected {
+                let mut unwrapped_xs = if arena_is_projected {
                     xs_slice.to_vec()
                 } else if ring_pole != PoleMode::None {
                     unwrap_ring_lons_with_pole(xs_slice, true)
                 } else {
                     unwrap_nonpolar_ring_lons(xs_slice, ys_slice)
                 };
+
+                if !arena_is_projected && effective_pole == PoleMode::None {
+                    if !is_hole {
+                        if let Some((r_min, r_max)) = lon_min_max(&unwrapped_xs) {
+                            ext_lon_bounds = Some(match ext_lon_bounds {
+                                Some((lo, hi)) => (lo.min(r_min), hi.max(r_max)),
+                                None => (r_min, r_max),
+                            });
+                        }
+                    } else {
+                        if ext_lon_bounds.is_none() {
+                            for probe_idx in (r_idx + 1)..r_end {
+                                if !arena.rings[probe_idx].is_hole {
+                                    if let Some((pxs, pys)) = arena.ring_coords(probe_idx) {
+                                        if pxs.len() >= 3 && pxs.len() == pys.len() {
+                                            let mut pn = pxs.len();
+                                            if pn > 3
+                                                && (pxs[0] - pxs[pn - 1]).abs() < 1e-12
+                                                && (pys[0] - pys[pn - 1]).abs() < 1e-12
+                                            {
+                                                pn -= 1;
+                                            }
+                                            let p_unw =
+                                                unwrap_nonpolar_ring_lons(&pxs[..pn], &pys[..pn]);
+                                            if let Some(bounds) = lon_min_max(&p_unw) {
+                                                ext_lon_bounds = Some(bounds);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some((ext_min_x, ext_max_x)) = ext_lon_bounds {
+                            align_hole_lons_to_exterior_branch(
+                                &mut unwrapped_xs,
+                                ext_min_x,
+                                ext_max_x,
+                            );
+                        }
+                    }
+                }
                 let ring_edge_start = edges.len() as u32;
                 let clip_v_start = clip_lons.len() as u32;
 
@@ -845,6 +888,33 @@ impl RegionSpatialIndex {
     #[inline]
     pub fn global_bbox(&self) -> Option<BBox> {
         self.global_bbox
+    }
+
+    /// Computes per-region bounding boxes from unwrapped, branch-aligned part extents
+    /// (normalizing geographic part bboxes exceeding `±360°` back into `[-360°, 360°]`
+    /// so `[0, 360]` seam-crossing polygons remain valid geographic bounds).
+    pub fn region_bboxes(&self, arena: &RegionArena) -> Vec<BBox> {
+        let mut out = Vec::with_capacity(arena.regions.len());
+        for rec in &arena.regions {
+            let p_start = rec.part_start as usize;
+            let p_end = (p_start + rec.part_count as usize).min(self.parts.len());
+            let mut acc: Option<BBox> = None;
+            for part in &self.parts[p_start..p_end] {
+                let mut b = part.bbox;
+                if !self.is_projected {
+                    let shift = geo_360_clamp_shift(b.min_lon, b.max_lon);
+                    if shift != 0.0 {
+                        b = b.shifted_lon(shift);
+                    }
+                }
+                acc = Some(match acc {
+                    Some(prev) => prev.union(&b),
+                    None => b,
+                });
+            }
+            out.push(acc.unwrap_or(rec.bbox));
+        }
+        out
     }
 
     #[inline]
