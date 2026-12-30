@@ -6451,3 +6451,376 @@ fn test_antimeridian_and_prime_meridian_interior_hole_branch_alignment() {
     // lat=-12: both inside southern lobe (0, 0); lat=+12: -175 in hole (-1), 175 in shell (0).
     assert_eq!(m_fig8, vec![0, 0, -1, 0]);
 }
+
+fn build_single_region(
+    ext_x: &[f64],
+    ext_y: &[f64],
+    holes: &[(&[f64], &[f64])],
+) -> PreparedRegions {
+    let mut builder = RegionArenaBuilder::new();
+    builder
+        .push_region(0, "R0", "R0", None, &[(ext_x, ext_y, holes.to_vec())])
+        .unwrap();
+    PreparedRegions::new(builder.build()).unwrap()
+}
+
+fn meshgrid_flat(lon: &[f64], lat: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    let mut lon2d = Vec::with_capacity(lat.len() * lon.len());
+    let mut lat2d = Vec::with_capacity(lat.len() * lon.len());
+    for &y in lat {
+        for &x in lon {
+            lon2d.push(x);
+            lat2d.push(y);
+        }
+    }
+    (lon2d, lat2d)
+}
+
+#[test]
+fn test_artificial_cut_seam_hole_edge_rules_and_active_parity() {
+    let south_cap_hole = build_single_region(
+        &[-180.0, 180.0, 180.0, -180.0],
+        &[-90.0, -90.0, -60.0, -60.0],
+        &[(
+            &[170.0, -170.0, -170.0, 170.0],
+            &[-80.0, -80.0, -70.0, -70.0],
+        )],
+    );
+    let north_cap_hole = build_single_region(
+        &[-180.0, 180.0, 180.0, -180.0],
+        &[60.0, 60.0, 90.0, 90.0],
+        &[(&[170.0, -170.0, -170.0, 170.0], &[70.0, 70.0, 80.0, 80.0])],
+    );
+    let band_180_hole = build_single_region(
+        &[-180.0, 180.0, 180.0, -180.0],
+        &[-20.0, -20.0, 20.0, 20.0],
+        &[(&[170.0, -170.0, -170.0, 170.0], &[-10.0, -10.0, 10.0, 10.0])],
+    );
+    let band_360_hole = build_single_region(
+        &[0.0, 360.0, 360.0, 0.0],
+        &[-20.0, -20.0, 20.0, 20.0],
+        &[(&[350.0, 10.0, 10.0, 350.0], &[-10.0, -10.0, 10.0, 10.0])],
+    );
+    let north_cap_360_hole = build_single_region(
+        &[0.0, 360.0, 360.0, 0.0],
+        &[60.0, 60.0, 90.0, 90.0],
+        &[(&[350.0, 10.0, 10.0, 350.0], &[70.0, 70.0, 80.0, 80.0])],
+    );
+
+    let lon_180 = [
+        -180.0, -175.0, -170.0, -165.0, 0.0, 165.0, 170.0, 175.0, 180.0,
+    ];
+    let lon_360_am = [0.0, 165.0, 170.0, 175.0, 180.0, 185.0, 190.0, 195.0, 360.0];
+    let lon_180_pm = [-180.0, -15.0, -10.0, -5.0, 0.0, 5.0, 10.0, 15.0, 180.0];
+    let lon_360_pm = [0.0, 5.0, 10.0, 15.0, 180.0, 345.0, 350.0, 355.0, 360.0];
+
+    let south_lat = [-90.0, -85.0, -80.0, -75.0, -70.0, -65.0, -60.0];
+    let north_lat = [60.0, 65.0, 70.0, 75.0, 80.0, 85.0, 90.0];
+    let band_lat = [-20.0, -15.0, -10.0, 0.0, 10.0, 15.0, 20.0];
+
+    struct SeamHoleCase<'a> {
+        label: &'a str,
+        reg: &'a PreparedRegions,
+        lon: &'a [f64],
+        lat: &'a [f64],
+        hole_mid_row: usize,
+        expected_hole_row: [i32; 9],
+    }
+
+    let cases = [
+        SeamHoleCase {
+            label: "south_cap_hole_lon180",
+            reg: &south_cap_hole,
+            lon: &lon_180,
+            lat: &south_lat,
+            hole_mid_row: 3, // lat = -75
+            expected_hole_row: [-1, -1, 0, 0, 0, 0, 0, -1, -1],
+        },
+        SeamHoleCase {
+            label: "south_cap_hole_lon360",
+            reg: &south_cap_hole,
+            lon: &lon_360_am,
+            lat: &south_lat,
+            hole_mid_row: 3, // lat = -75
+            expected_hole_row: [0, 0, 0, -1, -1, -1, 0, 0, 0],
+        },
+        SeamHoleCase {
+            label: "north_cap_hole_lon180",
+            reg: &north_cap_hole,
+            lon: &lon_180,
+            lat: &north_lat,
+            hole_mid_row: 3, // lat = 75
+            expected_hole_row: [-1, -1, 0, 0, 0, 0, 0, -1, -1],
+        },
+        SeamHoleCase {
+            label: "north_cap_hole_lon360",
+            reg: &north_cap_hole,
+            lon: &lon_360_am,
+            lat: &north_lat,
+            hole_mid_row: 3, // lat = 75
+            expected_hole_row: [0, 0, 0, -1, -1, -1, 0, 0, 0],
+        },
+        SeamHoleCase {
+            label: "band_180_hole_lon180",
+            reg: &band_180_hole,
+            lon: &lon_180,
+            lat: &band_lat,
+            hole_mid_row: 3, // lat = 0
+            expected_hole_row: [-1, -1, 0, 0, 0, 0, 0, -1, -1],
+        },
+        SeamHoleCase {
+            label: "band_180_hole_lon360",
+            reg: &band_180_hole,
+            lon: &lon_360_am,
+            lat: &band_lat,
+            hole_mid_row: 3, // lat = 0
+            expected_hole_row: [0, 0, 0, -1, -1, -1, 0, 0, 0],
+        },
+        SeamHoleCase {
+            label: "band_360_hole_lon180",
+            reg: &band_360_hole,
+            lon: &lon_180_pm,
+            lat: &band_lat,
+            hole_mid_row: 3, // lat = 0
+            expected_hole_row: [0, 0, 0, -1, -1, -1, 0, 0, 0],
+        },
+        SeamHoleCase {
+            label: "band_360_hole_lon360",
+            reg: &band_360_hole,
+            lon: &lon_360_pm,
+            lat: &band_lat,
+            hole_mid_row: 3, // lat = 0
+            expected_hole_row: [-1, -1, 0, 0, 0, 0, 0, -1, -1],
+        },
+        SeamHoleCase {
+            label: "north_cap_360_hole_lon180",
+            reg: &north_cap_360_hole,
+            lon: &lon_180_pm,
+            lat: &north_lat,
+            hole_mid_row: 3, // lat = 75
+            expected_hole_row: [0, 0, 0, -1, -1, -1, 0, 0, 0],
+        },
+        SeamHoleCase {
+            label: "north_cap_360_hole_lon360",
+            reg: &north_cap_360_hole,
+            lon: &lon_360_pm,
+            lat: &north_lat,
+            hole_mid_row: 3, // lat = 75
+            expected_hole_row: [-1, -1, 0, 0, 0, 0, 0, -1, -1],
+        },
+    ];
+
+    for SeamHoleCase {
+        label,
+        reg,
+        lon,
+        lat,
+        hole_mid_row,
+        expected_hole_row,
+    } in cases
+    {
+        let (lon2d, lat2d) = meshgrid_flat(lon, lat);
+        let n_lon = lon.len();
+        let n_lat = lat.len();
+        for rule in [
+            EdgeRule::Regionmask,
+            EdgeRule::Inclusive,
+            EdgeRule::AllTouched,
+        ] {
+            let opts = MaskOptions {
+                edge_rule: rule,
+                ..Default::default()
+            };
+            let m1d = reg.mask_rectilinear_i32(lon, lat, opts).unwrap();
+            let m2d = reg
+                .mask_curvilinear_i32(&lon2d, &lat2d, (n_lat, n_lon), opts)
+                .unwrap();
+            let mun = reg.mask_unstructured_i32(&lon2d, &lat2d, opts).unwrap();
+            assert_eq!(m1d, m2d, "{label} {rule:?} 1D vs 2D mismatch");
+            assert_eq!(m1d, mun, "{label} {rule:?} 1D vs unstructured mismatch");
+
+            let b3d = reg.mask_rectilinear_3d_bool(lon, lat, opts).unwrap();
+            let (active, b3d_act) = reg.mask_rectilinear_3d_bool_active(lon, lat, opts).unwrap();
+            assert_eq!(active, vec![0], "{label} {rule:?} active regions");
+            assert_eq!(b3d, b3d_act, "{label} {rule:?} 3D vs 3D active mismatch");
+            let expected_u8: Vec<u8> = m1d.iter().map(|&v| u8::from(v >= 0)).collect();
+            assert_eq!(b3d, expected_u8, "{label} {rule:?} 2D vs 3D mismatch");
+
+            let bp = reg
+                .mask_rectilinear_3d_bitpacked(lon, lat, None, opts)
+                .unwrap();
+            assert_eq!(bp, expected_u8, "{label} {rule:?} bitpacked mismatch");
+
+            let sparse = reg
+                .mask_rectilinear_3d_sparse(lon, lat, false, opts)
+                .unwrap();
+            let mut sparse_dense = vec![0u8; n_lat * n_lon];
+            for &idx in &sparse.cell_indices {
+                sparse_dense[idx as usize] = 1;
+            }
+            assert_eq!(
+                sparse_dense, expected_u8,
+                "{label} {rule:?} sparse mismatch"
+            );
+
+            if rule != EdgeRule::Regionmask {
+                let row_slice = &m1d[hole_mid_row * n_lon..(hole_mid_row + 1) * n_lon];
+                assert_eq!(
+                    row_slice, &expected_hole_row,
+                    "{label} {rule:?} hole center row mismatch"
+                );
+                // Real coastlines (first and last lat rows) and hole horizontal walls (rows 2 & 4)
+                // must be included across all longitudes under Inclusive and AllTouched.
+                for r in [0usize, 2, 4, n_lat - 1] {
+                    assert!(
+                        m1d[r * n_lon..(r + 1) * n_lon].iter().all(|&v| v == 0),
+                        "{label} {rule:?} row {r} (lat={}) must be all 0: {:?}",
+                        lat[r],
+                        &m1d[r * n_lon..(r + 1) * n_lon]
+                    );
+                }
+            }
+        }
+    }
+
+    // Grids strictly inside seam-crossing holes across ±180° / 0°/360° must yield empty masks
+    // AND empty active_rectilinear_regions under Inclusive and AllTouched.
+    let hole_only_cases: [(&str, &PreparedRegions, &[f64], &[f64]); 4] = [
+        (
+            "south_cap_hole_only",
+            &south_cap_hole,
+            &[177.0, 180.0, 183.0],
+            &[-76.0, -74.0],
+        ),
+        (
+            "north_cap_hole_only",
+            &north_cap_hole,
+            &[177.0, 180.0, 183.0],
+            &[74.0, 76.0],
+        ),
+        (
+            "band_180_hole_only",
+            &band_180_hole,
+            &[177.0, 180.0, 183.0],
+            &[-3.0, 3.0],
+        ),
+        (
+            "band_360_hole_only",
+            &band_360_hole,
+            &[-3.0, 0.0, 3.0],
+            &[-3.0, 3.0],
+        ),
+    ];
+    for (label, reg, lon, lat) in hole_only_cases {
+        for rule in [
+            EdgeRule::Regionmask,
+            EdgeRule::Inclusive,
+            EdgeRule::AllTouched,
+        ] {
+            let opts = MaskOptions {
+                edge_rule: rule,
+                ..Default::default()
+            };
+            let active = reg.active_rectilinear_regions(lon, lat, opts).unwrap();
+            assert!(
+                active.is_empty(),
+                "{label} {rule:?} must have no active regions"
+            );
+            let b3d = reg.mask_rectilinear_3d_bool(lon, lat, opts).unwrap();
+            assert!(
+                b3d.iter().all(|&v| v == 0),
+                "{label} {rule:?} 3D must be all 0"
+            );
+            let (act_idx, act_buf) = reg.mask_rectilinear_3d_bool_active(lon, lat, opts).unwrap();
+            assert!(
+                act_idx.is_empty() && act_buf.is_empty(),
+                "{label} {rule:?} active 3D"
+            );
+        }
+    }
+
+    // Non-regression 1: standalone unpaired vertical coastline cliff at lon = -180° must remain active.
+    let west_cliff_box = build_single_region(
+        &[-180.0, -100.0, -100.0, -180.0],
+        &[-20.0, -20.0, 20.0, 20.0],
+        &[],
+    );
+    for rule in [EdgeRule::Inclusive, EdgeRule::AllTouched] {
+        let opts = MaskOptions {
+            edge_rule: rule,
+            ..Default::default()
+        };
+        let m_cliff = west_cliff_box
+            .mask_rectilinear_i32(&[-180.0, -150.0, 175.0, 180.0], &[0.0], opts)
+            .unwrap();
+        assert_eq!(m_cliff, vec![0, 0, -1, 0], "unpaired west cliff {rule:?}");
+        assert_eq!(
+            west_cliff_box
+                .active_rectilinear_regions(&[-180.0], &[0.0], opts)
+                .unwrap(),
+            vec![0]
+        );
+    }
+
+    // Non-regression 2: partially paired notched full-360° ring with a subdivided opposite seam
+    // and a seam-crossing hole in the paired southern half.
+    // West side (-180) runs continuously [-20, 20]. East side (+180) is paired on [-20, -10],
+    // [-10, 0], and [10, 20], leaving an unpaired real coastline cliff on (0, 10) at lon = ±180.
+    let notched_band = build_single_region(
+        &[
+            -180.0, 0.0, 180.0, 180.0, 180.0, 170.0, 170.0, 180.0, 180.0, 0.0, -180.0,
+        ],
+        &[
+            -20.0, -20.0, -20.0, -10.0, 0.0, 0.0, 10.0, 10.0, 20.0, 20.0, 20.0,
+        ],
+        &[(&[172.0, -172.0, -172.0, 172.0], &[-16.0, -16.0, -4.0, -4.0])],
+    );
+    let n_lon = [
+        -180.0, -176.0, -172.0, -168.0, 0.0, 166.0, 170.0, 172.0, 176.0, 180.0,
+    ];
+    let n_lat = [-16.0, -10.0, -4.0, 0.0, 5.0, 10.0];
+    let (n_lon2d, n_lat2d) = meshgrid_flat(&n_lon, &n_lat);
+    for rule in [EdgeRule::Inclusive, EdgeRule::AllTouched] {
+        let opts = MaskOptions {
+            edge_rule: rule,
+            ..Default::default()
+        };
+        let m1d = notched_band
+            .mask_rectilinear_i32(&n_lon, &n_lat, opts)
+            .unwrap();
+        let m2d = notched_band
+            .mask_curvilinear_i32(&n_lon2d, &n_lat2d, (n_lat.len(), n_lon.len()), opts)
+            .unwrap();
+        assert_eq!(m1d, m2d, "notched band 1D vs 2D {rule:?}");
+        // Row 1 (lat = -10, strictly inside seam-crossing hole in paired [-20, 0] span):
+        // ±180 and ±176 are strictly inside hole (-1); ±172 are hole walls (0).
+        assert_eq!(
+            &m1d[10..20],
+            &[-1, -1, 0, 0, 0, 0, 0, 0, -1, -1],
+            "notched hole row {rule:?}"
+        );
+        // Row 4 (lat = 5, strictly inside notch (0, 10)):
+        // -180 and +180 lie on the real unpaired west cliff (0); 172 and 176 are inside notch (-1);
+        // 170 is the east notch wall (0).
+        assert_eq!(
+            &m1d[40..50],
+            &[0, 0, 0, 0, 0, 0, 0, -1, -1, 0],
+            "notched cliff row {rule:?}"
+        );
+    }
+    // Single-cell check right inside the paired hole vs on the unpaired cliff under AllTouched.
+    let at_opts = MaskOptions {
+        edge_rule: EdgeRule::AllTouched,
+        ..Default::default()
+    };
+    assert!(notched_band
+        .active_rectilinear_regions(&[178.0, 180.0, 182.0], &[-12.0, -8.0], at_opts)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        notched_band
+            .active_rectilinear_regions(&[177.0, 179.0, 181.0], &[4.0, 6.0], at_opts)
+            .unwrap(),
+        vec![0]
+    );
+}

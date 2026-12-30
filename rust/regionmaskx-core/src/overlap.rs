@@ -6,11 +6,11 @@
 
 use crate::geometry::lon_wrap_shift_range;
 use crate::scanline::{edge_x_at_y, point_in_part};
-use crate::spatial::{Edge2D, PreparedPart, RegionSpatialIndex};
+use crate::spatial::{Edge2D, PreparedPart, PreparedRing, RegionSpatialIndex};
 use crate::{BBox, EdgeRule, MaskOptions, PoleMode};
 
 /// Threshold longitude span above which a polar edge is treated as a full-circle seam jump.
-const FULL_CIRCLE_SEAM_DEG: f64 = 359.999;
+pub(crate) const FULL_CIRCLE_SEAM_DEG: f64 = 359.999;
 /// Latitude threshold identifying exact `±90°` polar-cap closure edges.
 const POLE_CLOSURE_LAT_DEG: f64 = 89.999;
 /// Longitude tolerance (degrees) for matching paired vertical polar cut-seam edges.
@@ -688,12 +688,113 @@ fn point_strictly_in_part_geo(
     point_in_part(spatial, part, px, py, opts)
 }
 
+#[inline]
+fn matches_pole_lat(pole_mode: PoleMode, y0: f64, y1: f64) -> bool {
+    match pole_mode {
+        PoleMode::South => y0 <= -POLE_CLOSURE_LAT_DEG && y1 <= -POLE_CLOSURE_LAT_DEG,
+        PoleMode::North => y0 >= POLE_CLOSURE_LAT_DEG && y1 >= POLE_CLOSURE_LAT_DEG,
+        PoleMode::Both => {
+            (y0 <= -POLE_CLOSURE_LAT_DEG && y1 <= -POLE_CLOSURE_LAT_DEG)
+                || (y0 >= POLE_CLOSURE_LAT_DEG && y1 >= POLE_CLOSURE_LAT_DEG)
+        }
+        PoleMode::None => false,
+    }
+}
+
+#[inline]
+fn is_polar_artificial_edge(pole_mode: PoleMode, edge: &Edge2D) -> bool {
+    if pole_mode == PoleMode::None {
+        return false;
+    }
+    matches_pole_lat(pole_mode, edge.y0, edge.y1)
+        || ((edge.x1 - edge.x0).abs() >= FULL_CIRCLE_SEAM_DEG && edge.y0 != edge.y1)
+}
+
+#[inline]
+fn opposite_vertical_seam_x(ring: &PreparedRing, edge: &Edge2D) -> Option<f64> {
+    if ring.is_hole || (edge.x1 - edge.x0).abs() > SPLIT_PARAM_EPS {
+        return None;
+    }
+    let span = ring.bbox.max_lon - ring.bbox.min_lon;
+    if span < FULL_CIRCLE_SEAM_DEG || (span - 360.0).abs() > 360.0 - FULL_CIRCLE_SEAM_DEG {
+        return None;
+    }
+    if (edge.x0 - ring.bbox.min_lon).abs() <= SEAM_MERIDIAN_EPS_DEG {
+        Some(ring.bbox.max_lon)
+    } else if (edge.x0 - ring.bbox.max_lon).abs() <= SEAM_MERIDIAN_EPS_DEG {
+        Some(ring.bbox.min_lon)
+    } else {
+        None
+    }
+}
+
+fn for_each_unpaired_seam_subinterval<F>(
+    ring_edges: &[Edge2D],
+    edge: &Edge2D,
+    opposite_x: f64,
+    mut visit_y: F,
+) -> bool
+where
+    F: FnMut(f64, f64) -> bool,
+{
+    let y_lo = edge.y_min;
+    let y_hi = edge.y_max;
+    let mut any_overlap = false;
+    for oe in ring_edges {
+        if oe.y_max - oe.y_min <= GEO_BOUNDARY_LAT_EPS
+            || (oe.x1 - oe.x0).abs() > SPLIT_PARAM_EPS
+            || (oe.x0 - opposite_x).abs() > SEAM_MERIDIAN_EPS_DEG
+        {
+            continue;
+        }
+        if oe.y_min <= y_lo + GEO_BOUNDARY_LAT_EPS && oe.y_max >= y_hi - GEO_BOUNDARY_LAT_EPS {
+            return false;
+        }
+        if oe.y_max >= y_lo - GEO_BOUNDARY_LAT_EPS && oe.y_min <= y_hi + GEO_BOUNDARY_LAT_EPS {
+            any_overlap = true;
+        }
+    }
+    if !any_overlap {
+        return visit_y(y_lo, y_hi);
+    }
+
+    let mut covered: Vec<(f64, f64)> = Vec::new();
+    for oe in ring_edges {
+        if oe.y_max - oe.y_min <= GEO_BOUNDARY_LAT_EPS
+            || (oe.x1 - oe.x0).abs() > SPLIT_PARAM_EPS
+            || (oe.x0 - opposite_x).abs() > SEAM_MERIDIAN_EPS_DEG
+        {
+            continue;
+        }
+        let clo = oe.y_min.max(y_lo);
+        let chi = oe.y_max.min(y_hi);
+        if chi >= clo - GEO_BOUNDARY_LAT_EPS {
+            covered.push((clo, chi));
+        }
+    }
+    covered.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+
+    let mut cursor = y_lo;
+    for (clo, chi) in covered {
+        if clo > cursor + GEO_BOUNDARY_LAT_EPS && visit_y(cursor, clo) {
+            return true;
+        }
+        if chi > cursor {
+            cursor = chi;
+        }
+    }
+    if y_hi > cursor + GEO_BOUNDARY_LAT_EPS {
+        return visit_y(cursor, y_hi);
+    }
+    false
+}
+
 /// Returns `true` if `edge` belongs to a full-`360°` geographic exterior ring of `part` and is
-/// either a polar `±90°` closure edge or a vertical cut-seam meridian edge (`min_lon`/`max_lon`)
-/// paired with an opposite-side vertical seam edge covering latitude `y`.
+/// a polar `±90°` closure edge, a sloped `360°` polar seam jump, or a vertical cut-seam meridian
+/// edge (`min_lon`/`max_lon`) paired with an opposite-side vertical seam edge covering latitude `y`.
 ///
 /// Hole edges always return `false`, and unpaired vertical coastline cliffs return `false`.
-fn is_artificial_geo_seam_at_y(
+pub(crate) fn is_artificial_geo_seam_at_y(
     spatial: &RegionSpatialIndex,
     part: &PreparedPart,
     edge: &Edge2D,
@@ -708,11 +809,8 @@ fn is_artificial_geo_seam_at_y(
         return false;
     }
     let is_vertical = (edge.x1 - edge.x0).abs() <= SPLIT_PARAM_EPS;
-    let is_pole_closure = part.pole_mode != PoleMode::None
-        && (edge.x1 - edge.x0).abs() >= FULL_CIRCLE_SEAM_DEG
-        && edge.y0.abs() >= POLE_CLOSURE_LAT_DEG
-        && edge.y1.abs() >= POLE_CLOSURE_LAT_DEG;
-    if !is_vertical && !is_pole_closure {
+    let is_polar_art = is_polar_artificial_edge(part.pole_mode, edge);
+    if !is_vertical && !is_polar_art {
         return false;
     }
 
@@ -725,24 +823,15 @@ fn is_artificial_geo_seam_at_y(
         if !ring_edges.as_ptr_range().contains(&edge_ptr) {
             continue;
         }
-        if is_pole_closure && ring.pole_mode != PoleMode::None {
+        if is_polar_artificial_edge(ring.pole_mode, edge) {
             return true;
         }
-        if ring.bbox.max_lon - ring.bbox.min_lon < FULL_CIRCLE_SEAM_DEG {
+        let Some(opposite_x) = opposite_vertical_seam_x(ring, edge) else {
             return false;
-        }
-        let on_min = (edge.x0 - ring.bbox.min_lon).abs() <= SEAM_MERIDIAN_EPS_DEG;
-        let on_max = (edge.x0 - ring.bbox.max_lon).abs() <= SEAM_MERIDIAN_EPS_DEG;
-        if !on_min && !on_max {
-            return false;
-        }
-        let opposite_x = if on_min {
-            ring.bbox.max_lon
-        } else {
-            ring.bbox.min_lon
         };
         for oe in ring_edges {
-            if (oe.x1 - oe.x0).abs() <= SPLIT_PARAM_EPS
+            if oe.y_max - oe.y_min > GEO_BOUNDARY_LAT_EPS
+                && (oe.x1 - oe.x0).abs() <= SPLIT_PARAM_EPS
                 && (oe.x0 - opposite_x).abs() <= SEAM_MERIDIAN_EPS_DEG
                 && y >= oe.y_min - GEO_BOUNDARY_LAT_EPS
                 && y <= oe.y_max + GEO_BOUNDARY_LAT_EPS
@@ -751,6 +840,65 @@ fn is_artificial_geo_seam_at_y(
             }
         }
         return false;
+    }
+    false
+}
+
+/// Visits every physical (non-artificial) edge segment `(x0, y0, x1, y1)` of `part`,
+/// skipping paired artificial vertical cut-seam sub-intervals (`min_lon`/`max_lon` on
+/// full-`360°` geographic exterior rings), polar `±90°` closure edges, and sloped `360°`
+/// polar seam jumps, while preserving all hole walls, real coastlines, and unpaired cliffs.
+///
+/// Stops early and returns `true` if `visit` returns `true`.
+pub(crate) fn for_each_physical_part_segment<F>(
+    spatial: &RegionSpatialIndex,
+    part: &PreparedPart,
+    wrap: bool,
+    mut visit: F,
+) -> bool
+where
+    F: FnMut(f64, f64, f64, f64) -> bool,
+{
+    if !wrap
+        || spatial.is_projected()
+        || (part.pole_mode == PoleMode::None
+            && part.bbox.max_lon - part.bbox.min_lon < FULL_CIRCLE_SEAM_DEG)
+    {
+        for e in spatial.part_edges(part) {
+            if visit(e.x0, e.y0, e.x1, e.y1) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    for ring in spatial.part_rings(part) {
+        let ring_edges = spatial.ring_edges(ring);
+        if ring.is_hole
+            || (ring.pole_mode == PoleMode::None
+                && ring.bbox.max_lon - ring.bbox.min_lon < FULL_CIRCLE_SEAM_DEG)
+        {
+            for e in ring_edges {
+                if visit(e.x0, e.y0, e.x1, e.y1) {
+                    return true;
+                }
+            }
+            continue;
+        }
+        for e in ring_edges {
+            if is_polar_artificial_edge(ring.pole_mode, e) {
+                continue;
+            }
+            if let Some(opposite_x) = opposite_vertical_seam_x(ring, e) {
+                if for_each_unpaired_seam_subinterval(ring_edges, e, opposite_x, |y0, y1| {
+                    visit(e.x0, y0, e.x0, y1)
+                }) {
+                    return true;
+                }
+            } else if visit(e.x0, e.y0, e.x1, e.y1) {
+                return true;
+            }
+        }
     }
     false
 }
