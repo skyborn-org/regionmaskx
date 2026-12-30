@@ -3,7 +3,8 @@
 
 use rayon::prelude::*;
 use regionmaskx_core::reduce::{
-    finalize_multi_slice, reduce_cell_samples, MomentAccum, MultiAccum, MultiFlags, VarAccum,
+    coverage_insufficient, finalize_multi_slice, pick_max_pair, pick_min_pair, reduce_cell_samples,
+    MomentAccum, MultiAccum, MultiFlags, VarAccum,
 };
 use regionmaskx_core::{
     CoreError, MaskOptions, PreparedRegions, ReductionKind, ReductionPlan, SampleFloat,
@@ -201,53 +202,6 @@ pub fn compute_leading_offsets(leading_shape: &[usize], leading_strides: &[isize
 }
 
 #[inline]
-fn cov_bad(valid_w: f64, total_w: f64, mvf: Option<f64>) -> bool {
-    let Some(thr) = mvf else {
-        return false;
-    };
-    if thr <= 0.0 {
-        return false;
-    }
-    total_w <= 0.0 || !valid_w.is_finite() || (valid_w + 1e-12 * total_w < thr * total_w)
-}
-
-#[inline]
-fn pick_min_pair(a_val: f64, a_idx: i64, b_val: f64, b_idx: i64) -> (f64, i64) {
-    if a_val < b_val {
-        return (a_val, a_idx);
-    }
-    if b_val < a_val {
-        return (b_val, b_idx);
-    }
-    let idx = if a_idx < 0 {
-        b_idx
-    } else if b_idx < 0 {
-        a_idx
-    } else {
-        a_idx.min(b_idx)
-    };
-    (a_val, idx)
-}
-
-#[inline]
-fn pick_max_pair(a_val: f64, a_idx: i64, b_val: f64, b_idx: i64) -> (f64, i64) {
-    if a_val > b_val {
-        return (a_val, a_idx);
-    }
-    if b_val > a_val {
-        return (b_val, b_idx);
-    }
-    let idx = if a_idx < 0 {
-        b_idx
-    } else if b_idx < 0 {
-        a_idx
-    } else {
-        a_idx.min(b_idx)
-    };
-    (a_val, idx)
-}
-
-#[inline]
 fn finalize_reduction(
     val_acc: f64,
     w_acc: f64,
@@ -256,7 +210,7 @@ fn finalize_reduction(
     total_w: f64,
     mvf: Option<f64>,
 ) -> f64 {
-    if !matches!(kind, ReductionKind::Count) && cov_bad(w_acc, total_w, mvf) {
+    if !matches!(kind, ReductionKind::Count) && coverage_insufficient(w_acc, total_w, mvf) {
         return f64::NAN;
     }
     match kind {
@@ -333,7 +287,7 @@ fn reduce_region_arg_extrema_strided<T: SampleFloat>(
             }
         }
     }
-    if cov_bad(vw, total_w, mvf) || !best.is_finite() || best_idx < 0 {
+    if coverage_insufficient(vw, total_w, mvf) || !best.is_finite() || best_idx < 0 {
         (f64::NAN, -1)
     } else {
         (best, best_idx)
@@ -411,7 +365,7 @@ fn reduce_region_arg_extrema_strided_par<T: SampleFloat>(
                 (pair, a.1 + b.1)
             },
         );
-    if cov_bad(vw, total_w, mvf) || !best.is_finite() || best_idx < 0 {
+    if coverage_insufficient(vw, total_w, mvf) || !best.is_finite() || best_idx < 0 {
         (f64::NAN, -1)
     } else {
         (best, best_idx)
@@ -486,7 +440,7 @@ fn reduce_region_kind_strided<T: SampleFloat>(
                 let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
                 acc.push(x, w);
             }
-            if cov_bad(acc.w_sum, total_w, mvf) {
+            if coverage_insufficient(acc.w_sum, total_w, mvf) {
                 f64::NAN
             } else if matches!(kind, ReductionKind::Std { .. }) {
                 acc.finalize_std(ddof)
@@ -509,7 +463,7 @@ fn reduce_region_kind_strided<T: SampleFloat>(
                     }
                 }
             }
-            if cov_bad(vw, total_w, mvf) || !best.is_finite() {
+            if coverage_insufficient(vw, total_w, mvf) || !best.is_finite() {
                 f64::NAN
             } else {
                 best
@@ -530,7 +484,7 @@ fn reduce_region_kind_strided<T: SampleFloat>(
                     }
                 }
             }
-            if cov_bad(vw, total_w, mvf) || !best.is_finite() {
+            if coverage_insufficient(vw, total_w, mvf) || !best.is_finite() {
                 f64::NAN
             } else {
                 best
@@ -547,7 +501,7 @@ fn reduce_region_kind_strided<T: SampleFloat>(
                     scratch.push((x, w));
                 }
             }
-            if cov_bad(vw, total_w, mvf) {
+            if coverage_insufficient(vw, total_w, mvf) {
                 f64::NAN
             } else {
                 reduce_cell_samples(scratch, kind).unwrap_or(f64::NAN)
@@ -560,7 +514,7 @@ fn reduce_region_kind_strided<T: SampleFloat>(
                 let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
                 acc.push(x, w);
             }
-            if cov_bad(acc.w_sum, total_w, mvf) {
+            if coverage_insufficient(acc.w_sum, total_w, mvf) {
                 f64::NAN
             } else if matches!(kind, ReductionKind::Skew) {
                 acc.finalize_skew()
@@ -611,7 +565,7 @@ fn reduce_region_kind_strided<T: SampleFloat>(
                     vw += w;
                 }
             }
-            if cov_bad(vw, total_w, mvf) {
+            if coverage_insufficient(vw, total_w, mvf) {
                 f64::NAN
             } else {
                 vw
@@ -709,7 +663,7 @@ fn reduce_region_kind_strided_par<T: SampleFloat>(
                     local
                 })
                 .reduce(VarAccum::default, VarAccum::merge);
-            if cov_bad(acc.w_sum, total_w, mvf) {
+            if coverage_insufficient(acc.w_sum, total_w, mvf) {
                 f64::NAN
             } else if matches!(kind, ReductionKind::Std { .. }) {
                 acc.finalize_std(ddof)
@@ -739,7 +693,7 @@ fn reduce_region_kind_strided_par<T: SampleFloat>(
                     (b, d)
                 })
                 .reduce(|| (f64::INFINITY, 0.0), |a, b| (a.0.min(b.0), a.1 + b.1));
-            if cov_bad(vw, total_w, mvf) || !best.is_finite() {
+            if coverage_insufficient(vw, total_w, mvf) || !best.is_finite() {
                 f64::NAN
             } else {
                 best
@@ -770,7 +724,7 @@ fn reduce_region_kind_strided_par<T: SampleFloat>(
                     || (f64::NEG_INFINITY, 0.0),
                     |a, b| (a.0.max(b.0), a.1 + b.1),
                 );
-            if cov_bad(vw, total_w, mvf) || !best.is_finite() {
+            if coverage_insufficient(vw, total_w, mvf) || !best.is_finite() {
                 f64::NAN
             } else {
                 best
@@ -801,7 +755,7 @@ fn reduce_region_kind_strided_par<T: SampleFloat>(
                     local
                 })
                 .reduce(MomentAccum::default, MomentAccum::merge);
-            if cov_bad(acc.w_sum, total_w, mvf) {
+            if coverage_insufficient(acc.w_sum, total_w, mvf) {
                 f64::NAN
             } else if matches!(kind, ReductionKind::Skew) {
                 acc.finalize_skew()
@@ -859,7 +813,7 @@ fn reduce_region_kind_strided_par<T: SampleFloat>(
                     d
                 })
                 .sum();
-            if cov_bad(vw, total_w, mvf) {
+            if coverage_insufficient(vw, total_w, mvf) {
                 f64::NAN
             } else {
                 vw
