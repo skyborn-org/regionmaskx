@@ -4,6 +4,9 @@
 use rayon::prelude::*;
 
 use crate::geometry::{infer_cell_edges, infer_lat_edges, inspect_1d_coords, lon_wrap_shift_range};
+use crate::overlap::{
+    for_each_physical_part_segment, is_artificial_geo_seam_at_y, FULL_CIRCLE_SEAM_DEG,
+};
 use crate::spatial::{Edge2D, PreparedPart, RegionSpatialIndex};
 use crate::{CoreError, EdgeRule, MaskOptions, PoleMode, PreparedRegions, SparseMask3D};
 
@@ -384,7 +387,15 @@ fn point_in_periodic_rings(
             }
             let mut inside = false;
             for e in spatial.ring_edges(ring) {
-                if evaluate_point_edge(e, qx, py, rule, &mut inside) {
+                let edge_rule = if !want_hole
+                    && rule != EdgeRule::Regionmask
+                    && is_artificial_geo_seam_at_y(spatial, part, e, py)
+                {
+                    EdgeRule::Regionmask
+                } else {
+                    rule
+                };
+                if evaluate_point_edge(e, qx, py, edge_rule, &mut inside) {
                     return (true, true);
                 }
             }
@@ -441,22 +452,32 @@ fn point_in_polar_part(
             if ux == 0.0 {
                 ux = 360.0;
             }
-            for ring in spatial.part_rings(part) {
+            'ext: for ring in spatial.part_rings(part) {
                 if ring.is_hole {
                     continue;
                 }
                 for e in spatial.ring_edges(ring) {
-                    if (e.x1 - e.x0).abs() >= 359.999 {
+                    let dx_abs = (e.x1 - e.x0).abs();
+                    if dx_abs >= FULL_CIRCLE_SEAM_DEG && e.y0 != e.y1 {
                         continue;
                     }
-                    if opts.edge_rule != EdgeRule::Regionmask && py >= e.y_min && py <= e.y_max {
-                        let cx_lo = e.x_min.rem_euclid(360.0);
-                        let cx_hi = e.x_max.rem_euclid(360.0);
+                    if opts.edge_rule != EdgeRule::Regionmask
+                        && py >= e.y_min
+                        && py <= e.y_max
+                        && !is_artificial_geo_seam_at_y(spatial, part, e, py)
+                    {
                         if e.y0 == e.y1 && py == e.y0 {
+                            if dx_abs >= FULL_CIRCLE_SEAM_DEG {
+                                inside = true;
+                                break 'ext;
+                            }
+                            let cx_lo = e.x_min.rem_euclid(360.0);
+                            let cx_hi = e.x_max.rem_euclid(360.0);
                             let dx = e.x_max - e.x_min;
                             let d_from_lo = (px - e.x_min).rem_euclid(360.0);
                             if d_from_lo <= dx || (cx_lo == cx_hi && ux == cx_lo) {
-                                return true;
+                                inside = true;
+                                break 'ext;
                             }
                         } else if e.y0 != e.y1
                             && ((e.y0 < py) != (e.y1 < py) || py == e.y0 || py == e.y1)
@@ -466,7 +487,8 @@ fn point_in_polar_part(
                                 cx = 360.0;
                             }
                             if ux == cx {
-                                return true;
+                                inside = true;
+                                break 'ext;
                             }
                         }
                     }
@@ -626,162 +648,183 @@ fn scanline_row_part<F: FnMut(usize)>(
     };
 
     let has_holes = part.ring_len > 1;
-    if !has_holes {
-        if is_exact_pole {
-            for c in 0..n_lon {
-                mark_col(c);
-            }
-            return;
-        }
-        let initial_inside = spatial.polar_initial_inside_at_zero_plus(part, y, rule);
-        for ring in spatial.part_rings(part) {
-            if ring.is_hole {
-                continue;
-            }
-            for e in spatial.ring_edges(ring) {
-                if (e.x1 - e.x0).abs() >= 359.999 {
-                    continue;
-                }
-                if (e.y0 < y) != (e.y1 < y) {
-                    let mut cx = edge_x_at_y(e, y).rem_euclid(360.0);
-                    if cx == 0.0 {
-                        cx = 360.0;
-                    }
-                    scratch.crossings.push(cx);
-                }
-            }
-        }
-        scratch.crossings.sort_unstable_by(f64::total_cmp);
-
-        if initial_inside && scratch.crossings.is_empty() {
-            for c in 0..n_lon {
-                mark_col(c);
-            }
-            return;
-        }
-
-        let shifts = lon_wrap_shift_range(0.0, 360.0, lon_min, lon_max, true);
-        if !initial_inside {
-            for k in shifts.clone() {
-                let delta = (k as f64) * 360.0;
-                for &[x_left, x_right] in scratch.crossings.as_chunks::<2>().0 {
-                    lon_axis.fill_half_open(x_left + delta, x_right + delta, &mut mark_col);
-                }
-            }
-        } else {
-            let m = scratch.crossings.len();
-            let first = scratch.crossings[0];
-            let last = scratch.crossings[m - 1];
-            for k in shifts.clone() {
-                let delta = (k as f64) * 360.0;
-                lon_axis.fill_half_open(delta, first + delta, &mut mark_col);
-                for &[x_left, x_right] in scratch.crossings[1..(m - 1)].as_chunks::<2>().0 {
-                    lon_axis.fill_half_open(x_left + delta, x_right + delta, &mut mark_col);
-                }
-                lon_axis.fill_half_open(last + delta, 360.0 + delta, &mut mark_col);
-            }
-        }
-
-        if rule == EdgeRule::Inclusive {
-            for k in shifts {
-                let delta = (k as f64) * 360.0;
-                for &cx in &scratch.crossings {
-                    lon_axis.fill_closed(cx + delta, cx + delta, &mut mark_col);
-                }
-                for ring in spatial.part_rings(part) {
-                    if ring.is_hole {
-                        continue;
-                    }
-                    for e in spatial.ring_edges(ring) {
-                        if e.y0 == e.y1 && e.y0 == y {
-                            if (e.x1 - e.x0).abs() >= 359.999 {
-                                for c in 0..n_lon {
-                                    mark_col(c);
-                                }
-                                return;
-                            }
-                            let x0w = e.x_min.rem_euclid(360.0);
-                            let x1w = x0w + (e.x_max - e.x_min);
-                            lon_axis.fill_closed(x0w + delta, x1w + delta, &mut mark_col);
-                        } else if (y == e.y0 || y == e.y1) && (e.x1 - e.x0).abs() < 359.999 {
-                            let mut xv = (if y == e.y0 { e.x0 } else { e.x1 }).rem_euclid(360.0);
-                            if xv == 0.0 {
-                                xv = 360.0;
-                            }
-                            lon_axis.fill_closed(xv + delta, xv + delta, &mut mark_col);
-                        }
-                    }
-                }
-            }
+    if !has_holes && is_exact_pole {
+        for c in 0..n_lon {
+            mark_col(c);
         }
         return;
     }
 
-    // Polar cap WITH holes: compose exterior + holes in reusable `scratch.part_bits`.
-    scratch.part_bits.resize(n_lon, 0);
-    scratch.part_bits.fill(0);
-    if is_exact_pole {
-        scratch.part_bits.fill(1);
-    } else {
-        let initial_inside = spatial.polar_initial_inside_at_zero_plus(part, y, rule);
-        for ring in spatial.part_rings(part) {
-            if ring.is_hole {
-                continue;
-            }
-            for e in spatial.ring_edges(ring) {
-                if (e.x1 - e.x0).abs() >= 359.999 {
-                    continue;
-                }
-                if (e.y0 < y) != (e.y1 < y) {
-                    let mut cx = edge_x_at_y(e, y).rem_euclid(360.0);
-                    if cx == 0.0 {
-                        cx = 360.0;
-                    }
-                    scratch.crossings.push(cx);
-                }
-            }
-        }
-        scratch.crossings.sort_unstable_by(f64::total_cmp);
-        let shifts = lon_wrap_shift_range(0.0, 360.0, lon_min, lon_max, true);
-        if initial_inside && scratch.crossings.is_empty() {
-            scratch.part_bits.fill(1);
-        } else if !initial_inside {
-            for k in shifts {
-                let delta = (k as f64) * 360.0;
-                for &[x_left, x_right] in scratch.crossings.as_chunks::<2>().0 {
-                    lon_axis.fill_half_open(x_left + delta, x_right + delta, |c| {
-                        scratch.part_bits[c] = 1;
-                    });
-                }
-            }
-        } else {
-            let m = scratch.crossings.len();
-            let first = scratch.crossings[0];
-            let last = scratch.crossings[m - 1];
-            for k in shifts {
-                let delta = (k as f64) * 360.0;
-                lon_axis.fill_half_open(delta, first + delta, |c| {
-                    scratch.part_bits[c] = 1;
-                });
-                for &[x_left, x_right] in scratch.crossings[1..(m - 1)].as_chunks::<2>().0 {
-                    lon_axis.fill_half_open(x_left + delta, x_right + delta, |c| {
-                        scratch.part_bits[c] = 1;
-                    });
-                }
-                lon_axis.fill_half_open(last + delta, 360.0 + delta, |c| {
-                    scratch.part_bits[c] = 1;
-                });
-            }
-        }
-    }
-
-    apply_periodic_rings_scanline(
-        spatial, part, y, lon_axis, lon_min, lon_max, rule, scratch, true, 0,
+    fill_polar_exterior_bits(
+        spatial,
+        part,
+        y,
+        lon_axis,
+        lon_min,
+        lon_max,
+        n_lon,
+        rule,
+        is_exact_pole,
+        scratch,
     );
+
+    if has_holes {
+        apply_periodic_rings_scanline(
+            spatial, part, y, lon_axis, lon_min, lon_max, rule, scratch, true, 0,
+        );
+    }
 
     for (c, &bit) in scratch.part_bits.iter().enumerate() {
         if bit != 0 {
             mark_col(c);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_polar_exterior_bits(
+    spatial: &RegionSpatialIndex,
+    part: &PreparedPart,
+    y: f64,
+    lon_axis: &LonAxis<'_>,
+    lon_min: f64,
+    lon_max: f64,
+    n_lon: usize,
+    rule: EdgeRule,
+    is_exact_pole: bool,
+    scratch: &mut ScanlineScratch,
+) {
+    scratch.part_bits.resize(n_lon, 0);
+    scratch.part_bits.fill(0);
+    if is_exact_pole {
+        scratch.part_bits.fill(1);
+        return;
+    }
+
+    let initial_inside = spatial.polar_initial_inside_at_zero_plus(part, y, rule);
+    for ring in spatial.part_rings(part) {
+        if ring.is_hole {
+            continue;
+        }
+        for e in spatial.ring_edges(ring) {
+            if (e.x1 - e.x0).abs() >= FULL_CIRCLE_SEAM_DEG {
+                continue;
+            }
+            if (e.y0 < y) != (e.y1 < y) {
+                let mut cx = edge_x_at_y(e, y).rem_euclid(360.0);
+                if cx == 0.0 {
+                    cx = 360.0;
+                }
+                scratch.crossings.push(cx);
+            }
+        }
+    }
+    scratch.crossings.sort_unstable_by(f64::total_cmp);
+
+    if initial_inside && scratch.crossings.is_empty() {
+        scratch.part_bits.fill(1);
+        return;
+    }
+
+    let shifts = lon_wrap_shift_range(0.0, 360.0, lon_min, lon_max, true);
+    if !initial_inside {
+        for k in shifts.clone() {
+            let delta = (k as f64) * 360.0;
+            for &[x_left, x_right] in scratch.crossings.as_chunks::<2>().0 {
+                lon_axis.fill_half_open(x_left + delta, x_right + delta, |c| {
+                    scratch.part_bits[c] = 1;
+                });
+            }
+        }
+    } else {
+        let m = scratch.crossings.len();
+        let first = scratch.crossings[0];
+        let last = scratch.crossings[m - 1];
+        for k in shifts.clone() {
+            let delta = (k as f64) * 360.0;
+            lon_axis.fill_half_open(delta, first + delta, |c| {
+                scratch.part_bits[c] = 1;
+            });
+            for &[x_left, x_right] in scratch.crossings[1..(m - 1)].as_chunks::<2>().0 {
+                lon_axis.fill_half_open(x_left + delta, x_right + delta, |c| {
+                    scratch.part_bits[c] = 1;
+                });
+            }
+            lon_axis.fill_half_open(last + delta, 360.0 + delta, |c| {
+                scratch.part_bits[c] = 1;
+            });
+        }
+    }
+
+    if rule == EdgeRule::Inclusive {
+        mark_polar_exterior_inclusive_bits(spatial, part, y, lon_axis, shifts, scratch);
+    }
+}
+
+fn mark_polar_exterior_inclusive_bits(
+    spatial: &RegionSpatialIndex,
+    part: &PreparedPart,
+    y: f64,
+    lon_axis: &LonAxis<'_>,
+    shifts: std::ops::RangeInclusive<i32>,
+    scratch: &mut ScanlineScratch,
+) {
+    for ring in spatial.part_rings(part) {
+        if ring.is_hole {
+            continue;
+        }
+        for e in spatial.ring_edges(ring) {
+            if y < e.y_min || y > e.y_max {
+                continue;
+            }
+            let dx_abs = (e.x1 - e.x0).abs();
+            if dx_abs >= FULL_CIRCLE_SEAM_DEG && e.y0 != e.y1 {
+                continue;
+            }
+            if is_artificial_geo_seam_at_y(spatial, part, e, y) {
+                continue;
+            }
+            if e.y0 == e.y1 && e.y0 == y {
+                if dx_abs >= FULL_CIRCLE_SEAM_DEG {
+                    scratch.part_bits.fill(1);
+                    return;
+                }
+                let x0w = e.x_min.rem_euclid(360.0);
+                let x1w = x0w + (e.x_max - e.x_min);
+                for k in shifts.clone() {
+                    let delta = (k as f64) * 360.0;
+                    if x1w <= 360.0 {
+                        lon_axis.fill_closed(x0w + delta, x1w + delta, |c| {
+                            scratch.part_bits[c] = 1;
+                        });
+                    } else {
+                        lon_axis.fill_closed(x0w + delta, 360.0 + delta, |c| {
+                            scratch.part_bits[c] = 1;
+                        });
+                        lon_axis.fill_closed(delta, (x1w - 360.0) + delta, |c| {
+                            scratch.part_bits[c] = 1;
+                        });
+                    }
+                }
+            } else if (e.y0 < y) != (e.y1 < y) || y == e.y0 || y == e.y1 {
+                let mut cx = if y == e.y0 {
+                    e.x0
+                } else if y == e.y1 {
+                    e.x1
+                } else {
+                    edge_x_at_y(e, y)
+                }
+                .rem_euclid(360.0);
+                if cx == 0.0 {
+                    cx = 360.0;
+                }
+                for k in shifts.clone() {
+                    let delta = (k as f64) * 360.0;
+                    lon_axis.fill_closed(cx + delta, cx + delta, |c| {
+                        scratch.part_bits[c] = 1;
+                    });
+                }
+            }
         }
     }
 }
@@ -820,11 +863,16 @@ fn apply_periodic_rings_scanline(
                 });
             }
             if rule == EdgeRule::Inclusive {
-                for &x_int in &scratch.hole_crossings {
-                    let x = x_int + delta;
-                    lon_axis.fill_closed(x, x, |c| scratch.part_bits[c] = 1);
+                if want_hole {
+                    for &x_int in &scratch.hole_crossings {
+                        let x = x_int + delta;
+                        lon_axis.fill_closed(x, x, |c| scratch.part_bits[c] = 1);
+                    }
                 }
                 for e in spatial.ring_edges(ring) {
+                    if !want_hole && is_artificial_geo_seam_at_y(spatial, part, e, y) {
+                        continue;
+                    }
                     if e.y0 == e.y1 && e.y0 == y {
                         lon_axis.fill_closed(e.x_min + delta, e.x_max + delta, |c| {
                             scratch.part_bits[c] = 1;
@@ -832,6 +880,9 @@ fn apply_periodic_rings_scanline(
                     } else if y == e.y0 || y == e.y1 {
                         let xv = if y == e.y0 { e.x0 } else { e.x1 } + delta;
                         lon_axis.fill_closed(xv, xv, |c| scratch.part_bits[c] = 1);
+                    } else if !want_hole && (e.y0 < y) != (e.y1 < y) {
+                        let x = edge_x_at_y(e, y) + delta;
+                        lon_axis.fill_closed(x, x, |c| scratch.part_bits[c] = 1);
                     }
                 }
             }
@@ -839,7 +890,60 @@ fn apply_periodic_rings_scanline(
     }
 }
 
-/// Marks cells touched by any edge of `part` for `EdgeRule::AllTouched` on a rectilinear grid.
+/// Visits every `(row, col)` cell whose inferred AABB intersects any physical edge of `part`,
+/// skipping paired artificial vertical cut-seam edges, polar closure edges, and sloped polar
+/// seam jumps. Stops early and returns `true` when `visit` returns `true`.
+#[allow(clippy::too_many_arguments)]
+fn visit_all_touched_part_cells<F: FnMut(usize, usize) -> bool>(
+    spatial: &RegionSpatialIndex,
+    part: &PreparedPart,
+    lon_edges: &[(f64, f64)],
+    lat_edges: &[(f64, f64)],
+    lon_asc: bool,
+    lat_asc: bool,
+    grid_lon_min: f64,
+    grid_lon_max: f64,
+    opts: MaskOptions,
+    mut visit: F,
+) -> bool {
+    let wrap = opts.wrap_lon || part.pole_mode != PoleMode::None;
+    let shifts = lon_wrap_shift_range(
+        part.bbox.min_lon,
+        part.bbox.max_lon,
+        grid_lon_min,
+        grid_lon_max,
+        wrap,
+    );
+
+    for_each_physical_part_segment(spatial, part, wrap, |x0, y0, x1, y1| {
+        let (y_min, y_max) = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
+        let (r0, r1) = overlapping_cell_range(lat_edges, y_min, y_max, lat_asc);
+        if r0 >= r1 {
+            return false;
+        }
+        for k in shifts.clone() {
+            let delta = (k as f64) * 360.0;
+            let ex0 = x0 + delta;
+            let ex1 = x1 + delta;
+            let (ex_min, ex_max) = if ex0 <= ex1 { (ex0, ex1) } else { (ex1, ex0) };
+            let (c0, c1) = overlapping_cell_range(lon_edges, ex_min, ex_max, lon_asc);
+            if c0 >= c1 {
+                continue;
+            }
+            for (r, &(cy0, cy1)) in lat_edges.iter().enumerate().take(r1).skip(r0) {
+                for (c, &(cx0, cx1)) in lon_edges.iter().enumerate().take(c1).skip(c0) {
+                    if segment_intersects_aabb(ex0, y0, ex1, y1, cx0, cy0, cx1, cy1) && visit(r, c)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    })
+}
+
+/// Marks cells touched by any physical edge of `part` for `EdgeRule::AllTouched` on a rectilinear grid.
 #[allow(clippy::too_many_arguments)]
 fn mark_all_touched_part_edges<F: FnMut(usize, usize)>(
     spatial: &RegionSpatialIndex,
@@ -853,41 +957,21 @@ fn mark_all_touched_part_edges<F: FnMut(usize, usize)>(
     opts: MaskOptions,
     mut mark_cell: F,
 ) {
-    let wrap = opts.wrap_lon || part.pole_mode != PoleMode::None;
-    let shifts = lon_wrap_shift_range(
-        part.bbox.min_lon,
-        part.bbox.max_lon,
+    visit_all_touched_part_cells(
+        spatial,
+        part,
+        lon_edges,
+        lat_edges,
+        lon_asc,
+        lat_asc,
         grid_lon_min,
         grid_lon_max,
-        wrap,
+        opts,
+        |r, c| {
+            mark_cell(r, c);
+            false
+        },
     );
-
-    for e in spatial.part_edges(part) {
-        if part.pole_mode != PoleMode::None && (e.x1 - e.x0).abs() >= 359.999 {
-            continue;
-        }
-        let (r0, r1) = overlapping_cell_range(lat_edges, e.y_min, e.y_max, lat_asc);
-        if r0 >= r1 {
-            continue;
-        }
-        for k in shifts.clone() {
-            let delta = (k as f64) * 360.0;
-            let ex0 = e.x0 + delta;
-            let ex1 = e.x1 + delta;
-            let (ex_min, ex_max) = if ex0 <= ex1 { (ex0, ex1) } else { (ex1, ex0) };
-            let (c0, c1) = overlapping_cell_range(lon_edges, ex_min, ex_max, lon_asc);
-            if c0 >= c1 {
-                continue;
-            }
-            for (r, &(cy0, cy1)) in lat_edges.iter().enumerate().take(r1).skip(r0) {
-                for (c, &(cx0, cx1)) in lon_edges.iter().enumerate().take(c1).skip(c0) {
-                    if segment_intersects_aabb(ex0, e.y0, ex1, e.y1, cx0, cy0, cx1, cy1) {
-                        mark_cell(r, c);
-                    }
-                }
-            }
-        }
-    }
 }
 
 /// Finds half-open index range `start..end` of monotonic cell `(min, max)` bounds overlapping `[q_min, q_max]`.
@@ -1567,41 +1651,18 @@ fn all_touched_part_hits_any(
     grid_lon_max: f64,
     opts: MaskOptions,
 ) -> bool {
-    let wrap = opts.wrap_lon || part.pole_mode != PoleMode::None;
-    let shifts = lon_wrap_shift_range(
-        part.bbox.min_lon,
-        part.bbox.max_lon,
+    visit_all_touched_part_cells(
+        spatial,
+        part,
+        &at.lon_edges,
+        &at.lat_edges,
+        at.lon_asc,
+        at.lat_asc,
         grid_lon_min,
         grid_lon_max,
-        wrap,
-    );
-    for e in spatial.part_edges(part) {
-        if part.pole_mode != PoleMode::None && (e.x1 - e.x0).abs() >= 359.999 {
-            continue;
-        }
-        let (r0, r1) = overlapping_cell_range(&at.lat_edges, e.y_min, e.y_max, at.lat_asc);
-        if r0 >= r1 {
-            continue;
-        }
-        for k in shifts.clone() {
-            let delta = (k as f64) * 360.0;
-            let ex0 = e.x0 + delta;
-            let ex1 = e.x1 + delta;
-            let (ex_min, ex_max) = if ex0 <= ex1 { (ex0, ex1) } else { (ex1, ex0) };
-            let (c0, c1) = overlapping_cell_range(&at.lon_edges, ex_min, ex_max, at.lon_asc);
-            if c0 >= c1 {
-                continue;
-            }
-            for &(cy0, cy1) in &at.lat_edges[r0..r1] {
-                for &(cx0, cx1) in &at.lon_edges[c0..c1] {
-                    if segment_intersects_aabb(ex0, e.y0, ex1, e.y1, cx0, cy0, cx1, cy1) {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
+        opts,
+        |_, _| true,
+    )
 }
 
 #[inline]
