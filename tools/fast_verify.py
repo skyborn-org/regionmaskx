@@ -54,6 +54,8 @@ DOCS_ONLY_GLOBS: tuple[str, ...] = (
     ".github/ISSUE_TEMPLATE/**",
     ".github/PULL_REQUEST_TEMPLATE.md",
     ".github/release.yml",
+    "tools/build_docs.py",
+    "tools/check_contrast.py",
 )
 
 DOCS_BUILD_GLOBS: tuple[str, ...] = (
