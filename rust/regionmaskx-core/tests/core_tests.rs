@@ -7005,3 +7005,189 @@ fn test_yslab_fractional_parity_and_reduction_plan_high_vertex() {
         }
     }
 }
+
+#[test]
+fn test_parallel_spatial_index_build_matches_serial_bit_for_bit() {
+    use regionmaskx_core::spatial::RegionSpatialIndex;
+
+    let mut builder = RegionArenaBuilder::new();
+    let mut reg_num = 0i32;
+
+    // 1. Simple axis-aligned rectangles (slab_count == 0, is_simple_rect == true).
+    for i in 0..8 {
+        let x0 = -170.0 + (i as f64) * 10.0;
+        let xs = [x0, x0 + 6.0, x0 + 6.0, x0];
+        let ys = [-60.0, -60.0, -54.0, -54.0];
+        builder
+            .push_region(
+                reg_num,
+                format!("Rect_{i}"),
+                format!("R{i}"),
+                None,
+                &[(&xs, &ys, vec![])],
+            )
+            .unwrap();
+        reg_num += 1;
+    }
+
+    // 2. High-vertex wavy polygons with holes (triggering Y-slabs and exceeding parallel threshold).
+    let n_wavy = 72usize;
+    let verts_per_ring = 160usize;
+    for i in 0..n_wavy {
+        let row = i / 12;
+        let col = i % 12;
+        let cx = -150.0 + (col as f64) * 26.0;
+        let cy = -40.0 + (row as f64) * 16.0;
+        let rx = 9.0;
+        let ry = 5.5;
+        let mut xs = Vec::with_capacity(verts_per_ring + 1);
+        let mut ys = Vec::with_capacity(verts_per_ring + 1);
+        for k in 0..verts_per_ring {
+            let ang = 2.0 * PI * (k as f64) / (verts_per_ring as f64);
+            let wobble = 1.0 + 0.12 * (5.0 * ang).sin();
+            xs.push(cx + rx * wobble * ang.cos());
+            ys.push(cy + ry * wobble * ang.sin());
+        }
+        xs.push(xs[0]);
+        ys.push(ys[0]);
+
+        // Add a hole to every third wavy polygon.
+        let mut hole_xs = Vec::new();
+        let mut hole_ys = Vec::new();
+        let holes: Vec<(&[f64], &[f64])> = if i % 3 == 0 {
+            for k in (0..24).rev() {
+                let ang = 2.0 * PI * (k as f64) / 24.0;
+                hole_xs.push(cx + 2.0 * ang.cos());
+                hole_ys.push(cy + 1.5 * ang.sin());
+            }
+            vec![(&hole_xs[..], &hole_ys[..])]
+        } else {
+            vec![]
+        };
+        builder
+            .push_region(
+                reg_num,
+                format!("Wavy_{i}"),
+                format!("W{i}"),
+                None,
+                &[(&xs, &ys, holes)],
+            )
+            .unwrap();
+        reg_num += 1;
+    }
+
+    // 3. Antimeridian-crossing polygon.
+    let am_xs = [172.0, -172.0, -172.0, 172.0];
+    let am_ys = [55.0, 55.0, 65.0, 65.0];
+    builder
+        .push_region(
+            reg_num,
+            "Antimeridian",
+            "AM",
+            None,
+            &[(&am_xs, &am_ys, vec![])],
+        )
+        .unwrap();
+    reg_num += 1;
+
+    // 4. South polar cap polygon (populates polar_parts).
+    let polar_n = 72usize;
+    let mut p_xs = Vec::with_capacity(polar_n);
+    let mut p_ys = Vec::with_capacity(polar_n);
+    for k in 0..polar_n {
+        let lon = -180.0 + 360.0 * (k as f64) / (polar_n as f64);
+        let lat = -75.0 + 2.0 * (3.0 * lon.to_radians()).sin();
+        p_xs.push(lon);
+        p_ys.push(lat);
+    }
+    builder
+        .push_region(reg_num, "SouthPole", "SP", None, &[(&p_xs, &p_ys, vec![])])
+        .unwrap();
+
+    let arena = builder.build();
+    assert!(arena.lons.len() > 8_192);
+    assert!(arena.parts.len() > 64);
+
+    let serial = RegionSpatialIndex::build_with_parallel(&arena, false);
+    let parallel = RegionSpatialIndex::build_with_parallel(&arena, true);
+    let auto_idx = RegionSpatialIndex::build(&arena);
+
+    for (label, candidate) in [("parallel", &parallel), ("auto", &auto_idx)] {
+        assert_eq!(
+            serial.parts(),
+            candidate.parts(),
+            "{label}: PreparedPart mismatch"
+        );
+        assert_eq!(
+            serial.rings(),
+            candidate.rings(),
+            "{label}: PreparedRing mismatch"
+        );
+        assert_eq!(
+            serial.all_edges(),
+            candidate.all_edges(),
+            "{label}: Edge2D mismatch"
+        );
+        assert_eq!(
+            serial.slab_offsets(),
+            candidate.slab_offsets(),
+            "{label}: slab_offsets mismatch"
+        );
+        assert_eq!(
+            serial.all_slab_edge_ids(),
+            candidate.all_slab_edge_ids(),
+            "{label}: slab_edge_ids mismatch"
+        );
+        assert_eq!(
+            serial.polar_part_indices(),
+            candidate.polar_part_indices(),
+            "{label}: polar_parts mismatch"
+        );
+        assert_eq!(
+            serial.global_bbox(),
+            candidate.global_bbox(),
+            "{label}: global_bbox mismatch"
+        );
+        for (r_s, r_p) in serial.rings().iter().zip(candidate.rings().iter()) {
+            assert_eq!(
+                serial.ring_clip_coords(r_s),
+                candidate.ring_clip_coords(r_p),
+                "{label}: ring_clip_coords mismatch"
+            );
+        }
+    }
+
+    assert!(
+        !serial.slab_offsets().is_empty(),
+        "expected Y-slabs to be built"
+    );
+    assert!(
+        !serial.polar_part_indices().is_empty(),
+        "expected polar parts"
+    );
+
+    // Verify masking outputs match between PreparedRegions built via default (parallel) and
+    // per-part point queries on the serial index.
+    let prepared = PreparedRegions::new(arena.clone()).unwrap();
+    let grid_lon: Vec<f64> = (-179..=179).step_by(3).map(f64::from).collect();
+    let grid_lat: Vec<f64> = (-85..=85).step_by(3).map(f64::from).collect();
+    let opts = MaskOptions::default();
+    let mask_par = prepared
+        .mask_rectilinear_i32(&grid_lon, &grid_lat, opts)
+        .unwrap();
+    let mask_ser = prepared
+        .mask_rectilinear_i32(
+            &grid_lon,
+            &grid_lat,
+            MaskOptions {
+                parallel: false,
+                ..opts
+            },
+        )
+        .unwrap();
+    assert_eq!(mask_par, mask_ser);
+    assert!(
+        mask_par.iter().any(|&v| v >= 0),
+        "expected non-empty mask hits"
+    );
+}

@@ -38,7 +38,7 @@ use regionmaskx_core::{
     SparseMask3D,
 };
 use regionmaskx_defc::{
-    compile_dataset, EncodedDataset, EncodedRegistryBundle, DEFAULT_QUANT_SCALE,
+    compile_dataset, DatasetHeader, EncodedRegistryBundle, DEFAULT_QUANT_SCALE,
 };
 use regionmaskx_registry::RegionRegistry;
 
@@ -95,6 +95,25 @@ fn core_err_to_py(err: CoreError) -> PyErr {
     match err {
         CoreError::InvalidGrid(m) | CoreError::InvalidGeometry(m) => PyValueError::new_err(m),
         CoreError::Unimplemented(m) => PyRuntimeError::new_err(format!("unimplemented: {m}")),
+    }
+}
+
+enum InitErr {
+    Value(String),
+    Key(String),
+    Runtime(String),
+    Core(CoreError),
+}
+
+impl InitErr {
+    #[inline]
+    fn into_py(self) -> PyErr {
+        match self {
+            Self::Value(m) => PyValueError::new_err(m),
+            Self::Key(m) => PyKeyError::new_err(m),
+            Self::Runtime(m) => PyRuntimeError::new_err(m),
+            Self::Core(e) => core_err_to_py(e),
+        }
     }
 }
 
@@ -324,16 +343,15 @@ fn build_mask_options(
 
 fn dataset_meta_dict<'py>(
     py: Python<'py>,
-    ds: &EncodedDataset,
+    header: &DatasetHeader,
     extra: Option<&MetadataColumns>,
 ) -> PyResult<Py<PyDict>> {
     let d = PyDict::new(py);
-    d.set_item("dataset_id", &ds.header.dataset_id)?;
-    d.set_item("upstream_version", &ds.header.upstream_version)?;
-    d.set_item("crs", &ds.header.crs)?;
-    d.set_item("quant_scale", ds.header.quant_scale)?;
-    let hex_digest: String = ds
-        .header
+    d.set_item("dataset_id", &header.dataset_id)?;
+    d.set_item("upstream_version", &header.upstream_version)?;
+    d.set_item("crs", &header.crs)?;
+    d.set_item("quant_scale", header.quant_scale)?;
+    let hex_digest: String = header
         .blake3_digest
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -2136,13 +2154,18 @@ pub struct PyPreparedRegions {
 }
 
 impl PyPreparedRegions {
-    fn from_arena(arena: RegionArena) -> PyResult<Self> {
+    fn from_arena_inner(arena: RegionArena) -> Result<Self, CoreError> {
         let numbers: Vec<i32> = arena.regions.iter().map(|r| r.number).collect();
-        let prepared = PreparedRegions::new(arena).map_err(core_err_to_py)?;
+        let prepared = PreparedRegions::new(arena)?;
         Ok(Self {
             inner: Arc::new(prepared),
             cached_numbers: Arc::new(numbers),
         })
+    }
+
+    fn from_arena(py: Python<'_>, arena: RegionArena) -> PyResult<Self> {
+        let work_elems = arena.lons.len();
+        maybe_detach(py, work_elems, move || Self::from_arena_inner(arena)).map_err(core_err_to_py)
     }
 }
 
@@ -2246,8 +2269,10 @@ impl PyPreparedRegions {
 
     #[classmethod]
     #[pyo3(signature = (geoms, numbers, names, abbrevs, iso_a3s=None, gcj02=false))]
+    #[allow(clippy::too_many_arguments)]
     fn from_geo_interfaces(
         _cls: &Bound<'_, pyo3::types::PyType>,
+        py: Python<'_>,
         geoms: &Bound<'_, PyAny>,
         numbers: Vec<i32>,
         names: Vec<String>,
@@ -2265,13 +2290,15 @@ impl PyPreparedRegions {
             ));
         }
         let arena = arena_from_py_geometries(geoms, &numbers, &names, &abbrevs, &iso, gcj02)?;
-        Self::from_arena(arena)
+        Self::from_arena(py, arena)
     }
 
     #[classmethod]
     #[pyo3(signature = (wkb_list, numbers, names, abbrevs, iso_a3s=None, gcj02=false))]
+    #[allow(clippy::too_many_arguments)]
     fn from_wkb(
         _cls: &Bound<'_, pyo3::types::PyType>,
+        py: Python<'_>,
         wkb_list: Vec<Vec<u8>>,
         numbers: Vec<i32>,
         names: Vec<String>,
@@ -2289,10 +2316,13 @@ impl PyPreparedRegions {
                 "wkb_list, numbers, names, abbrevs, and iso_a3s must have the same length",
             ));
         }
-        let refs: Vec<&[u8]> = wkb_list.iter().map(|v| v.as_slice()).collect();
-        let arena = arena_from_wkb_list(&refs, &numbers, &names, &abbrevs, &iso, gcj02)
-            .map_err(PyValueError::new_err)?;
-        Self::from_arena(arena)
+        py.detach(move || {
+            let refs: Vec<&[u8]> = wkb_list.iter().map(|v| v.as_slice()).collect();
+            let arena = arena_from_wkb_list(&refs, &numbers, &names, &abbrevs, &iso, gcj02)
+                .map_err(InitErr::Value)?;
+            Self::from_arena_inner(arena).map_err(InitErr::Core)
+        })
+        .map_err(InitErr::into_py)
     }
 
     #[classmethod]
@@ -2308,16 +2338,21 @@ impl PyPreparedRegions {
         iso_col: Option<&str>,
         gcj02: bool,
     ) -> PyResult<(Self, Py<PyDict>)> {
-        let (arena, cols) = arena_from_geojson(
-            geojson_str,
-            number_col,
-            name_col,
-            abbrev_col,
-            iso_col,
-            gcj02,
-        )
-        .map_err(PyValueError::new_err)?;
-        let prep = Self::from_arena(arena)?;
+        let (prep, cols) = py
+            .detach(|| {
+                let (arena, cols) = arena_from_geojson(
+                    geojson_str,
+                    number_col,
+                    name_col,
+                    abbrev_col,
+                    iso_col,
+                    gcj02,
+                )
+                .map_err(InitErr::Value)?;
+                let prep = Self::from_arena_inner(arena).map_err(InitErr::Core)?;
+                Ok((prep, cols))
+            })
+            .map_err(InitErr::into_py)?;
         let mdict = metadata_cols_to_py(py, &cols)?;
         Ok((prep, mdict))
     }
@@ -2336,10 +2371,15 @@ impl PyPreparedRegions {
         gcj02: bool,
     ) -> PyResult<(Self, Py<PyDict>)> {
         let p = std::path::Path::new(path);
-        let (arena, cols) =
-            arena_from_shapefile(p, number_col, name_col, abbrev_col, iso_col, gcj02)
-                .map_err(PyValueError::new_err)?;
-        let prep = Self::from_arena(arena)?;
+        let (prep, cols) = py
+            .detach(|| {
+                let (arena, cols) =
+                    arena_from_shapefile(p, number_col, name_col, abbrev_col, iso_col, gcj02)
+                        .map_err(InitErr::Value)?;
+                let prep = Self::from_arena_inner(arena).map_err(InitErr::Core)?;
+                Ok((prep, cols))
+            })
+            .map_err(InitErr::into_py)?;
         let mdict = metadata_cols_to_py(py, &cols)?;
         Ok((prep, mdict))
     }
@@ -2363,9 +2403,9 @@ impl PyPreparedRegions {
         let name_c = name_col.map(str::to_owned);
         let abbr_c = abbrev_col.map(str::to_owned);
         let iso_c = iso_col.map(str::to_owned);
-        let (arena, crs_opt, cols) = py
+        let (prep, crs_opt, cols) = py
             .detach(move || {
-                arena_from_fgb_path(
+                let (arena, crs_opt, cols) = arena_from_fgb_path(
                     &p,
                     bbox,
                     num_c.as_deref(),
@@ -2374,9 +2414,11 @@ impl PyPreparedRegions {
                     iso_c.as_deref(),
                     gcj02,
                 )
+                .map_err(InitErr::Value)?;
+                let prep = Self::from_arena_inner(arena).map_err(InitErr::Core)?;
+                Ok((prep, crs_opt, cols))
             })
-            .map_err(PyValueError::new_err)?;
-        let prep = Self::from_arena(arena)?;
+            .map_err(InitErr::into_py)?;
         let mdict = metadata_cols_to_py(py, &cols)?;
         Ok((prep, crs_opt, mdict))
     }
@@ -2398,20 +2440,31 @@ impl PyPreparedRegions {
         let (arena, crs_opt, cols) = crate::geoarrow::arena_from_geoarrow_py_with_cols(
             py, obj, geom_col, number_col, name_col, abbrev_col, iso_col, gcj02,
         )?;
-        let prep = Self::from_arena(arena)?;
+        let prep = Self::from_arena(py, arena)?;
         let mdict = metadata_cols_to_py(py, &cols)?;
         Ok((prep, crs_opt, mdict))
     }
 
-    fn subset(&self, indices: Vec<usize>) -> PyResult<Self> {
-        let arena = arena_subset(self.inner.arena(), &indices).map_err(PyValueError::new_err)?;
-        Self::from_arena(arena)
+    fn subset(&self, py: Python<'_>, indices: Vec<usize>) -> PyResult<Self> {
+        let inner = Arc::clone(&self.inner);
+        let work_elems = inner.arena().lons.len();
+        maybe_detach(py, work_elems, move || {
+            let arena = arena_subset(inner.arena(), &indices).map_err(InitErr::Value)?;
+            Self::from_arena_inner(arena).map_err(InitErr::Core)
+        })
+        .map_err(InitErr::into_py)
     }
 
-    fn union(&self, other: &Self, numbers: Vec<i32>) -> PyResult<Self> {
-        let arena = arena_union(self.inner.arena(), other.inner.arena(), &numbers)
-            .map_err(PyValueError::new_err)?;
-        Self::from_arena(arena)
+    fn union(&self, py: Python<'_>, other: &Self, numbers: Vec<i32>) -> PyResult<Self> {
+        let left = Arc::clone(&self.inner);
+        let right = Arc::clone(&other.inner);
+        let work_elems = left.arena().lons.len() + right.arena().lons.len();
+        maybe_detach(py, work_elems, move || {
+            let arena =
+                arena_union(left.arena(), right.arena(), &numbers).map_err(InitErr::Value)?;
+            Self::from_arena_inner(arena).map_err(InitErr::Core)
+        })
+        .map_err(InitErr::into_py)
     }
 
     #[classmethod]
@@ -2457,18 +2510,19 @@ impl PyPreparedRegions {
             mask.as_array().iter().copied().collect()
         };
         let total = mask_vec.len();
-        let (labels, arena) = maybe_detach(py, total, move || {
-            polygonize_2d_mask_to_arena(
+        let (labels, prep) = maybe_detach(py, total, move || {
+            let (labels, arena) = polygonize_2d_mask_to_arena(
                 &mask_vec,
                 (n_lat, n_lon),
                 &lon_edges,
                 &lat_edges,
                 fill_value,
                 simplify_tol,
-            )
+            )?;
+            let prep = Self::from_arena_inner(arena)?;
+            Ok((labels, prep))
         })
         .map_err(core_err_to_py)?;
-        let prep = Self::from_arena(arena)?;
         Ok((labels, prep))
     }
 
@@ -5671,21 +5725,26 @@ fn load_builtin_dataset(
     py: Python<'_>,
     dataset_id: &str,
 ) -> PyResult<(PyPreparedRegions, Py<PyDict>)> {
-    let reg = RegionRegistry::global().map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
-    let ds = reg.get_dataset(dataset_id).ok_or_else(|| {
-        PyKeyError::new_err(format!(
-            "unknown built-in dataset '{dataset_id}'; available: {:?}",
-            reg.dataset_ids()
-        ))
-    })?;
-    let arena = arena_from_encoded_dataset(ds).map_err(PyRuntimeError::new_err)?;
-    let prep = PyPreparedRegions::from_arena(arena)?;
-    let mut cols: MetadataColumns = HashMap::new();
-    let isos: Vec<Option<String>> = ds.regions.iter().map(|r| r.iso_a3.clone()).collect();
-    if isos.iter().any(Option::is_some) {
-        cols.insert("iso_a3".to_string(), isos);
-    }
-    let meta = dataset_meta_dict(py, ds, if cols.is_empty() { None } else { Some(&cols) })?;
+    let (prep, header, cols) = py
+        .detach(|| {
+            let reg = RegionRegistry::global().map_err(|err| InitErr::Runtime(err.to_string()))?;
+            let ds = reg.get_dataset(dataset_id).ok_or_else(|| {
+                InitErr::Key(format!(
+                    "unknown built-in dataset '{dataset_id}'; available: {:?}",
+                    reg.dataset_ids()
+                ))
+            })?;
+            let arena = arena_from_encoded_dataset(ds).map_err(InitErr::Runtime)?;
+            let prep = PyPreparedRegions::from_arena_inner(arena).map_err(InitErr::Core)?;
+            let mut cols: MetadataColumns = HashMap::new();
+            let isos: Vec<Option<String>> = ds.regions.iter().map(|r| r.iso_a3.clone()).collect();
+            if isos.iter().any(Option::is_some) {
+                cols.insert("iso_a3".to_string(), isos);
+            }
+            Ok((prep, &ds.header, cols))
+        })
+        .map_err(InitErr::into_py)?;
+    let meta = dataset_meta_dict(py, header, if cols.is_empty() { None } else { Some(&cols) })?;
     Ok((prep, meta))
 }
 
@@ -5706,38 +5765,47 @@ fn load_rmx_pack(
     path: &str,
     dataset_id: Option<&str>,
 ) -> PyResult<(PyPreparedRegions, Py<PyDict>)> {
-    let bytes = fs::read(path)
-        .map_err(|err| PyValueError::new_err(format!("failed to read '{path}': {err}")))?;
-    let reg = RegionRegistry::from_zstd(&bytes).map_err(|err| {
-        PyValueError::new_err(format!("failed to decode RMXR pack '{path}': {err}"))
-    })?;
-    let ids = reg.dataset_ids();
-    let target_id = match dataset_id {
-        Some(id) => id,
-        None => {
-            if ids.len() == 1 {
-                ids[0]
-            } else {
-                return Err(PyValueError::new_err(format!(
-                    "RMXR pack '{path}' contains {} datasets ({ids:?}); specify dataset_id",
-                    ids.len()
-                )));
+    let (prep, header, cols) = py
+        .detach(|| {
+            let bytes = fs::read(path)
+                .map_err(|err| InitErr::Value(format!("failed to read '{path}': {err}")))?;
+            let reg = RegionRegistry::from_zstd(&bytes).map_err(|err| {
+                InitErr::Value(format!("failed to decode RMXR pack '{path}': {err}"))
+            })?;
+            let ids = reg.dataset_ids();
+            let target_id = match dataset_id {
+                Some(id) => id,
+                None => {
+                    if ids.len() == 1 {
+                        ids[0]
+                    } else {
+                        return Err(InitErr::Value(format!(
+                            "RMXR pack '{path}' contains {} datasets ({ids:?}); specify dataset_id",
+                            ids.len()
+                        )));
+                    }
+                }
+            };
+            let ds = reg.get_dataset(target_id).ok_or_else(|| {
+                InitErr::Key(format!(
+                    "dataset '{target_id}' not found in '{path}'; available: {ids:?}"
+                ))
+            })?;
+            let arena = arena_from_encoded_dataset(ds).map_err(InitErr::Runtime)?;
+            let prep = PyPreparedRegions::from_arena_inner(arena).map_err(InitErr::Core)?;
+            let mut cols: MetadataColumns = HashMap::new();
+            let isos: Vec<Option<String>> = ds.regions.iter().map(|r| r.iso_a3.clone()).collect();
+            if isos.iter().any(Option::is_some) {
+                cols.insert("iso_a3".to_string(), isos);
             }
-        }
-    };
-    let ds = reg.get_dataset(target_id).ok_or_else(|| {
-        PyKeyError::new_err(format!(
-            "dataset '{target_id}' not found in '{path}'; available: {ids:?}"
-        ))
-    })?;
-    let arena = arena_from_encoded_dataset(ds).map_err(PyRuntimeError::new_err)?;
-    let prep = PyPreparedRegions::from_arena(arena)?;
-    let mut cols: MetadataColumns = HashMap::new();
-    let isos: Vec<Option<String>> = ds.regions.iter().map(|r| r.iso_a3.clone()).collect();
-    if isos.iter().any(Option::is_some) {
-        cols.insert("iso_a3".to_string(), isos);
-    }
-    let meta = dataset_meta_dict(py, ds, if cols.is_empty() { None } else { Some(&cols) })?;
+            Ok((prep, ds.header.clone(), cols))
+        })
+        .map_err(InitErr::into_py)?;
+    let meta = dataset_meta_dict(
+        py,
+        &header,
+        if cols.is_empty() { None } else { Some(&cols) },
+    )?;
     Ok((prep, meta))
 }
 
