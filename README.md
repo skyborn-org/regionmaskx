@@ -36,6 +36,7 @@
   <a href="#quick-start">Quick Start</a> ·
   <a href="#datasets">16 Offline Datasets</a> ·
   <a href="#architecture">Architecture</a> ·
+  <a href="#skyborn-ecosystem">Ecosystem</a> ·
   <a href="#license-attribution">License</a>
 </p>
 
@@ -201,6 +202,21 @@ On macOS, [`tools/with_ramdisk.sh`](https://github.com/skyborn-org/regionmaskx/b
 ```
 
 See [`CONTRIBUTING.md`](https://github.com/skyborn-org/regionmaskx/blob/main/CONTRIBUTING.md) and [`ARCHITECTURE.md`](https://github.com/skyborn-org/regionmaskx/blob/main/ARCHITECTURE.md) for full developer documentation.
+
+---
+
+<a id="skyborn-ecosystem"></a>
+## Skyborn Ecosystem
+
+`regionmaskx` is part of the [Skyborn (`skyborn-org`)](https://github.com/skyborn-org) scientific Python ecosystem. Each package is independently installable without requiring the umbrella `skyborn` package.
+
+| Package / Repo | PyPI (`pip install`) | Python Import | Core Role | Links |
+| :--- | :--- | :--- | :--- | :--- |
+| **`gribx`** | `gribx` | `import gribx` | Pure-Rust GRIB1/GRIB2 reader, writer &amp; `xarray` backend | [GitHub](https://github.com/skyborn-org/gribx) · [Docs](https://gribx.readthedocs.io/en/latest/) |
+| **`netcdf-rust`** | `netcdf-rust` | `import netcdfrust` | Pure-Rust NetCDF-3/4 (HDF5) reader, writer &amp; `xarray` backend | [GitHub](https://github.com/skyborn-org/netcdf-rust) · [Docs](https://netcdf-rust.readthedocs.io/en/latest/) |
+| **`regionmaskx`** | `regionmaskx` | `import regionmaskx` | Pure-Rust spatial masking, fractional overlap &amp; zonal reductions | [GitHub](https://github.com/skyborn-org/regionmaskx) · [Docs](https://regionmaskx.readthedocs.io/en/latest/) |
+| **`skyborn-plot`** | `skyborn-plot` | `import skybornplot` | Pure-Rust NCL-style vector, streamline, LIC, raster &amp; contour plotting | [GitHub](https://github.com/skyborn-org/skyborn-plot) · [Docs](https://skyborn-plot.readthedocs.io/en/latest/) |
+| **`skyborn-tutorials`** | — *(tutorials)* | `skyborn_tutorials` | Executed end-to-end notebooks &amp; offline synthetic scientific workflows | [GitHub](https://github.com/skyborn-org/skyborn-tutorials) |
 
 ---
 
