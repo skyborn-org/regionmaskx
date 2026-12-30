@@ -464,17 +464,9 @@ pub fn unwrap_nonpolar_ring_lons(lons: &[f64], lats: &[f64]) -> Vec<f64> {
     let end_x = cand[n - 1] + unwrap_lon_step(close_diff, false);
     let closes = (end_x - cand[0]).abs() <= 1e-6;
     let area_collapsed = if closes {
-        let mut raw_min = lons[0];
-        let mut raw_max = lons[0];
-        for &x in &lons[1..] {
-            if x < raw_min {
-                raw_min = x;
-            }
-            if x > raw_max {
-                raw_max = x;
-            }
-        }
-        (raw_max - raw_min) >= 359.999 && ring_signed_area(&cand, lats).abs() <= 1e-12
+        lon_min_max(lons).is_some_and(|(raw_min, raw_max)| {
+            (raw_max - raw_min) >= 359.999 && ring_signed_area(&cand, lats).abs() <= 1e-12
+        })
     } else {
         false
     };
@@ -484,6 +476,102 @@ pub fn unwrap_nonpolar_ring_lons(lons: &[f64], lats: &[f64]) -> Vec<f64> {
         }
     }
     cand
+}
+
+/// Computes `(min_lon, max_lon)` of a non-empty longitude slice.
+#[inline]
+pub(crate) fn lon_min_max(lons: &[f64]) -> Option<(f64, f64)> {
+    let &first = lons.first()?;
+    let mut min_x = first;
+    let mut max_x = first;
+    for &x in &lons[1..] {
+        if x < min_x {
+            min_x = x;
+        }
+        if x > max_x {
+            max_x = x;
+        }
+    }
+    if min_x.is_finite() && max_x.is_finite() {
+        Some((min_x, max_x))
+    } else {
+        None
+    }
+}
+
+/// Returns the integer `360°` shift needed to bring `[min_x, max_x]` within `[-360°, 360°]`
+/// (or `0.0` when already inside `[-360°, 360°]`).
+#[inline]
+pub(crate) fn geo_360_clamp_shift(min_x: f64, max_x: f64) -> f64 {
+    if max_x > 360.0 || min_x < -360.0 {
+        -360.0 * (0.5 * (min_x + max_x) / 360.0).round()
+    } else {
+        0.0
+    }
+}
+
+/// Keeps a repaired geographic ring's longitudes within `[-360°, 360°]` by shifting an integer
+/// multiple of `360°` if its unwrapped span exceeds `±360°` (e.g. `[350°, 370°]` -> `[-10°, 10°]`),
+/// preventing misclassification as projected coordinates.
+fn clamp_geo_lons_to_360_range(xs: &mut [f64]) {
+    let Some((min_x, max_x)) = lon_min_max(xs) else {
+        return;
+    };
+    let shift = geo_360_clamp_shift(min_x, max_x);
+    if shift != 0.0 {
+        for x in xs.iter_mut() {
+            *x += shift;
+        }
+    }
+}
+
+/// Shifts a continuously unwrapped hole ring's longitudes in-place by an integer multiple of
+/// `360°` so its longitudinal span aligns with (maximizing overlap/containment within) its
+/// enclosing non-polar exterior ring's unwrapped interval `[ext_min_x, ext_max_x]`.
+pub fn align_hole_lons_to_exterior_branch(hole_lons: &mut [f64], ext_min_x: f64, ext_max_x: f64) {
+    if !ext_min_x.is_finite() || !ext_max_x.is_finite() {
+        return;
+    }
+    let Some((h_min, h_max)) = lon_min_max(hole_lons) else {
+        return;
+    };
+    let ext_mid = 0.5 * (ext_min_x + ext_max_x);
+    let h_mid = 0.5 * (h_min + h_max);
+    let k0 = ((ext_mid - h_mid) / 360.0).round() as i64;
+
+    let mut best_k = k0;
+    let mut best_overlap = f64::NEG_INFINITY;
+    let mut best_contained = false;
+    let mut best_mid_dist = f64::INFINITY;
+
+    for k in (k0 - 1)..=(k0 + 1) {
+        let shift = (k as f64) * 360.0;
+        let s_min = h_min + shift;
+        let s_max = h_max + shift;
+        let overlap = (s_max.min(ext_max_x) - s_min.max(ext_min_x)).max(0.0);
+        let contained = s_min >= ext_min_x - 1e-9 && s_max <= ext_max_x + 1e-9;
+        let mid_dist = ((h_mid + shift) - ext_mid).abs();
+        let better = if (overlap - best_overlap).abs() > 1e-9 {
+            overlap > best_overlap
+        } else if contained != best_contained {
+            contained
+        } else {
+            mid_dist < best_mid_dist
+        };
+        if better {
+            best_k = k;
+            best_overlap = overlap;
+            best_contained = contained;
+            best_mid_dist = mid_dist;
+        }
+    }
+
+    if best_k != 0 {
+        let shift = (best_k as f64) * 360.0;
+        for x in hole_lons.iter_mut() {
+            *x += shift;
+        }
+    }
 }
 
 /// Computes the axis-aligned bounding box of coordinate slices.
@@ -1450,28 +1538,31 @@ pub fn repair_polygon_ring(lons: &[f64], lats: &[f64]) -> Vec<(Vec<f64>, Vec<f64
     // polygons (e.g. [350, 370]) are never misclassified as projected coordinates.
     if had_antimeridian {
         for (xs, _) in &mut all_simple {
-            let mut min_x = f64::INFINITY;
-            let mut max_x = f64::NEG_INFINITY;
-            for &x in xs.iter() {
-                if x < min_x {
-                    min_x = x;
-                }
-                if x > max_x {
-                    max_x = x;
-                }
-            }
-            if max_x > 360.0 || min_x < -360.0 {
-                let shift = -360.0 * (0.5 * (min_x + max_x) / 360.0).round();
-                if shift != 0.0 {
-                    for x in xs.iter_mut() {
-                        *x += shift;
-                    }
-                }
-            }
+            clamp_geo_lons_to_360_range(xs);
         }
     }
 
     all_simple
+}
+
+#[inline]
+fn is_nonpolar_geo_ring(xs: &[f64], ys: &[f64]) -> bool {
+    compute_bbox(xs, ys).is_some_and(|b| {
+        b.min_lon >= -360.001
+            && b.max_lon <= 360.001
+            && b.min_lat >= -90.001
+            && b.max_lat <= 90.001
+            && infer_pole_mode(xs, ys) == PoleMode::None
+    })
+}
+
+#[inline]
+fn unwrap_geo_ring_for_branch(xs: &[f64], ys: &[f64]) -> Vec<f64> {
+    if ring_crosses_antimeridian(xs) {
+        unwrap_nonpolar_ring_lons(xs, ys)
+    } else {
+        xs.to_vec()
+    }
 }
 
 /// Repairs an exterior ring and its holes into one or more valid [`RepairedPart`] instances.
@@ -1494,31 +1585,16 @@ pub fn repair_polygon_part(
 
     if ext_rings.len() == 1 {
         if let Some(exterior) = ext_rings.pop() {
-            // Keep non-polar hole rings in the same 360° longitude branch as a repaired exterior.
-            if !repaired_holes.is_empty() {
-                if let Some(ext_bbox) = compute_bbox(&exterior.0, &exterior.1) {
-                    let ext_is_geo = ext_bbox.min_lon >= -360.001
-                        && ext_bbox.max_lon <= 360.001
-                        && ext_bbox.min_lat >= -90.001
-                        && ext_bbox.max_lat <= 90.001;
-                    if ext_is_geo
-                        && infer_pole_mode(&exterior.0, &exterior.1) == PoleMode::None
-                        && !ring_crosses_antimeridian(&exterior.0)
-                    {
-                        let ext_mid = 0.5 * (ext_bbox.min_lon + ext_bbox.max_lon);
-                        for (hxs, hys) in &mut repaired_holes {
-                            if let Some(h_bbox) = compute_bbox(hxs, hys) {
-                                let h_mid = 0.5 * (h_bbox.min_lon + h_bbox.max_lon);
-                                if (h_mid - ext_mid).abs() > 180.0 {
-                                    let shift = -360.0 * ((h_mid - ext_mid) / 360.0).round();
-                                    if shift != 0.0 {
-                                        for x in hxs.iter_mut() {
-                                            *x += shift;
-                                        }
-                                    }
-                                }
-                            }
-                        }
+            // Keep non-polar hole rings aligned in unwrapped longitude space with their exterior,
+            // while keeping stored raw geographic coordinates cleanly within [-360°, 360°].
+            if !repaired_holes.is_empty() && is_nonpolar_geo_ring(&exterior.0, &exterior.1) {
+                let ext_unwrapped = unwrap_geo_ring_for_branch(&exterior.0, &exterior.1);
+                if let Some((ext_min_x, ext_max_x)) = lon_min_max(&ext_unwrapped) {
+                    for (hxs, hys) in &mut repaired_holes {
+                        let mut aligned = unwrap_geo_ring_for_branch(hxs, hys);
+                        align_hole_lons_to_exterior_branch(&mut aligned, ext_min_x, ext_max_x);
+                        clamp_geo_lons_to_360_range(&mut aligned);
+                        *hxs = aligned;
                     }
                 }
             }
@@ -1571,16 +1647,56 @@ pub fn repair_polygon_part(
         return Vec::new();
     }
 
-    for (hxs, hys) in repaired_holes {
-        if let Some((px, py)) = ring_interior_point(&hxs, &hys) {
-            let mut target: Option<usize> = None;
-            for (p_idx, part) in parts.iter().enumerate() {
-                if point_in_simple_ring(px, py, &part.exterior.0, &part.exterior.1) {
-                    target = Some(p_idx);
+    if !repaired_holes.is_empty() {
+        struct PartBranchMeta {
+            is_geo: bool,
+            ext_xs: Vec<f64>,
+            lon_bounds: Option<(f64, f64)>,
+        }
+
+        let part_ext_meta: Vec<PartBranchMeta> = parts
+            .iter()
+            .map(|part| {
+                let is_geo = is_nonpolar_geo_ring(&part.exterior.0, &part.exterior.1);
+                let ext_xs = if is_geo {
+                    unwrap_geo_ring_for_branch(&part.exterior.0, &part.exterior.1)
+                } else {
+                    part.exterior.0.clone()
+                };
+                let lon_bounds = lon_min_max(&ext_xs);
+                PartBranchMeta {
+                    is_geo,
+                    ext_xs,
+                    lon_bounds,
+                }
+            })
+            .collect();
+
+        for (hxs, hys) in repaired_holes {
+            let base_geo_hxs = unwrap_geo_ring_for_branch(&hxs, &hys);
+            let mut target: Option<(usize, Vec<f64>, bool)> = None;
+            for (p_idx, (part, meta)) in parts.iter().zip(part_ext_meta.iter()).enumerate() {
+                let mut cand_hxs = if meta.is_geo {
+                    base_geo_hxs.clone()
+                } else {
+                    hxs.clone()
+                };
+                if meta.is_geo {
+                    if let Some((ext_min_x, ext_max_x)) = meta.lon_bounds {
+                        align_hole_lons_to_exterior_branch(&mut cand_hxs, ext_min_x, ext_max_x);
+                    }
+                }
+                if let Some((px, py)) = ring_interior_point(&cand_hxs, &hys) {
+                    if point_in_simple_ring(px, py, &meta.ext_xs, &part.exterior.1) {
+                        target = Some((p_idx, cand_hxs, meta.is_geo));
+                    }
                 }
             }
-            if let Some(p_idx) = target {
-                parts[p_idx].holes.push((hxs, hys));
+            if let Some((p_idx, mut final_hxs, is_geo)) = target {
+                if is_geo {
+                    clamp_geo_lons_to_360_range(&mut final_hxs);
+                }
+                parts[p_idx].holes.push((final_hxs, hys));
             }
         }
     }

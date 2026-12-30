@@ -1,8 +1,8 @@
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 use regionmaskx_core::geometry::{
-    infer_cell_edges, infer_pole_mode, ring_signed_area, ring_spherical_signed_area, union_bboxes,
-    unwrap_nonpolar_ring_lons,
+    align_hole_lons_to_exterior_branch, infer_cell_edges, infer_pole_mode, ring_signed_area,
+    ring_spherical_signed_area, union_bboxes, unwrap_nonpolar_ring_lons,
 };
 use regionmaskx_core::healpix::{
     healpix_centers, max_pixel_radius_deg, nest2ring, npix, pix2ang_nest, pix2ang_ring,
@@ -6090,4 +6090,364 @@ fn test_full_circle_nonpolar_zonal_band_mask_frac_spherical_distance_and_overlap
         )
         .unwrap();
     assert!(PreparedRegions::new(b_hit.build()).unwrap().has_overlap());
+}
+
+#[test]
+fn test_align_hole_lons_to_exterior_branch_unit_cases() {
+    // East-branch antimeridian exterior [170, 190] with west-branch hole [-178, -172].
+    let mut h1 = vec![-178.0, -178.0, -172.0, -172.0];
+    align_hole_lons_to_exterior_branch(&mut h1, 170.0, 190.0);
+    assert_eq!(h1, vec![182.0, 182.0, 188.0, 188.0]);
+
+    // West-branch antimeridian exterior [-190, -170] with east-branch hole [172, 178].
+    let mut h2 = vec![172.0, 178.0, 178.0, 172.0];
+    align_hole_lons_to_exterior_branch(&mut h2, -190.0, -170.0);
+    assert_eq!(h2, vec![-188.0, -182.0, -182.0, -188.0]);
+
+    // Prime-meridian [350, 370] exterior with [2, 8] and [-8, -2] holes.
+    let mut h3 = vec![2.0, 8.0, 8.0, 2.0];
+    align_hole_lons_to_exterior_branch(&mut h3, 350.0, 370.0);
+    assert_eq!(h3, vec![362.0, 368.0, 368.0, 362.0]);
+
+    let mut h4 = vec![-8.0, -2.0, -2.0, -8.0];
+    align_hole_lons_to_exterior_branch(&mut h4, 350.0, 370.0);
+    assert_eq!(h4, vec![352.0, 358.0, 358.0, 352.0]);
+
+    // Asymmetric wide exterior [-10, 290] with hole [352, 358] shifts by -360 -> [-8, -2].
+    let mut h5 = vec![352.0, 358.0, 358.0, 352.0];
+    align_hole_lons_to_exterior_branch(&mut h5, -10.0, 290.0);
+    assert_eq!(h5, vec![-8.0, -2.0, -2.0, -8.0]);
+}
+
+#[test]
+fn test_antimeridian_and_prime_meridian_interior_hole_branch_alignment() {
+    let opts = MaskOptions {
+        wrap_lon: true,
+        parallel: false,
+        ..Default::default()
+    };
+
+    // 1. [-180, 180] antimeridian exteriors starting at +170° and -170° with east, west,
+    //    and seam-crossing holes.
+    let ext_plus_x = [170.0, -170.0, -170.0, 170.0];
+    let ext_plus_y = [-20.0, -20.0, 20.0, 20.0];
+    let ext_minus_x = [-170.0, 170.0, 170.0, -170.0];
+    let ext_minus_y = [-20.0, -20.0, 20.0, 20.0];
+
+    struct HoleCase {
+        label: &'static str,
+        hx: [f64; 4],
+        hy: [f64; 4],
+        hole_lon: f64,
+        shell_lon: f64,
+        width: f64,
+        isl_in_x: [f64; 4],
+        isl_hit_x: [f64; 4],
+    }
+
+    let am_holes = [
+        HoleCase {
+            label: "west_hole",
+            hx: [-178.0, -178.0, -172.0, -172.0],
+            hy: [-5.0, 5.0, 5.0, -5.0],
+            hole_lon: -175.0,
+            shell_lon: 175.0,
+            width: 6.0,
+            isl_in_x: [-177.0, -173.0, -173.0, -177.0],
+            isl_hit_x: [-177.0, -165.0, -165.0, -177.0],
+        },
+        HoleCase {
+            label: "east_hole",
+            hx: [172.0, 172.0, 178.0, 178.0],
+            hy: [-5.0, 5.0, 5.0, -5.0],
+            hole_lon: 175.0,
+            shell_lon: -175.0,
+            width: 6.0,
+            isl_in_x: [173.0, 177.0, 177.0, 173.0],
+            isl_hit_x: [165.0, 177.0, 177.0, 165.0],
+        },
+        HoleCase {
+            label: "seam_hole",
+            hx: [175.0, -175.0, -175.0, 175.0],
+            hy: [-5.0, -5.0, 5.0, 5.0],
+            hole_lon: 180.0,
+            shell_lon: 172.0,
+            width: 10.0,
+            isl_in_x: [177.0, -177.0, -177.0, 177.0],
+            isl_hit_x: [172.0, -177.0, -177.0, 172.0],
+        },
+    ];
+
+    let deg2rad = PI / 180.0;
+    let ext_planar_area = 20.0 * 40.0;
+    let ext_sph_area = (20.0 * deg2rad) * ((20.0 * deg2rad).sin() - (-20.0 * deg2rad).sin());
+    let lon_f: Vec<f64> = (0..16).map(|i| 165.0 + (i as f64) * 2.0).collect();
+    let lat_f: Vec<f64> = (-25..=25).step_by(5).map(|v| v as f64).collect();
+    let lon_edges = infer_cell_edges(&lon_f, None).unwrap();
+    let lat_edges = infer_cell_edges(&lat_f, Some((-90.0, 90.0))).unwrap();
+
+    for &(ext_label, ext_x, ext_y) in &[
+        ("ext_start_plus170", &ext_plus_x, &ext_plus_y),
+        ("ext_start_minus170", &ext_minus_x, &ext_minus_y),
+    ] {
+        for case in &am_holes {
+            let h_label = case.label;
+            let hx = case.hx;
+            let hy = case.hy;
+            let hole_lon = case.hole_lon;
+            let shell_lon = case.shell_lon;
+            let h_width = case.width;
+            let isl_in_x = case.isl_in_x;
+            let isl_hit_x = case.isl_hit_x;
+            let mut b = RegionArenaBuilder::new();
+            b.push_region(0, "Donut", "DN", None, &[(ext_x, ext_y, vec![(&hx, &hy)])])
+                .unwrap();
+            let reg = PreparedRegions::new(b.build()).unwrap();
+
+            let gb = reg.spatial_index().global_bbox().unwrap();
+            assert!(
+                ((gb.max_lon - gb.min_lon) - 20.0).abs() < 1e-9,
+                "{ext_label}/{h_label} global_bbox ballooned: {gb:?}"
+            );
+            let rbs = reg.spatial_index().region_bboxes(reg.arena());
+            assert!(
+                ((rbs[0].max_lon - rbs[0].min_lon) - 20.0).abs() < 1e-9,
+                "{ext_label}/{h_label} region_bbox ballooned: {:?}",
+                rbs[0]
+            );
+
+            // Mask & 3D mask: hole point excluded (-1 / 0), shell point included (0 / 1).
+            let m = reg
+                .mask_rectilinear_i32(&[hole_lon, hole_lon + 360.0, shell_lon], &[0.0], opts)
+                .unwrap();
+            assert_eq!(m, vec![-1, -1, 0], "{ext_label}/{h_label} mask");
+            let m3d = reg
+                .mask_rectilinear_3d_bool(&[hole_lon, shell_lon], &[0.0], opts)
+                .unwrap();
+            assert_eq!(m3d, vec![0, 1], "{ext_label}/{h_label} mask3d");
+
+            // Exact planar and spherical fractional area conservation within rtol=1e-11, atol=1e-12.
+            let hole_planar = h_width * 10.0;
+            let hole_sph = (h_width * deg2rad) * ((5.0 * deg2rad).sin() - (-5.0 * deg2rad).sin());
+            let fp = reg
+                .mask_rectilinear_3d_frac_f64(
+                    &lon_f,
+                    &lat_f,
+                    MaskOptions {
+                        area_mode: AreaMode::Planar,
+                        parallel: false,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let fs = reg
+                .mask_rectilinear_3d_frac_f64(
+                    &lon_f,
+                    &lat_f,
+                    MaskOptions {
+                        area_mode: AreaMode::Spherical,
+                        parallel: false,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let mut sum_p = 0.0;
+            let mut sum_s = 0.0;
+            for (r, &(cy0, cy1)) in lat_edges.iter().enumerate() {
+                let dsin = (cy1 * deg2rad).sin() - (cy0 * deg2rad).sin();
+                for (c, &(cx0, cx1)) in lon_edges.iter().enumerate() {
+                    let idx = r * lon_f.len() + c;
+                    sum_p += fp[idx] * (cx1 - cx0) * (cy1 - cy0);
+                    sum_s += fs[idx] * ((cx1 - cx0) * deg2rad * dsin);
+                }
+            }
+            let exp_p = ext_planar_area - hole_planar;
+            let exp_s = ext_sph_area - hole_sph;
+            assert!(
+                (sum_p - exp_p).abs() <= 1e-12 + 1e-11 * exp_p.abs(),
+                "{ext_label}/{h_label} planar area: {sum_p} vs {exp_p}"
+            );
+            assert!(
+                (sum_s - exp_s).abs() <= 1e-12 + 1e-11 * exp_s.abs(),
+                "{ext_label}/{h_label} spherical area: {sum_s} vs {exp_s}"
+            );
+
+            // Overlap: island strictly inside hole -> false; crossing hole wall -> true.
+            let isl_y = [-3.0, -3.0, 3.0, 3.0];
+            let mut b_in = RegionArenaBuilder::new();
+            b_in.push_region(0, "Donut", "DN", None, &[(ext_x, ext_y, vec![(&hx, &hy)])])
+                .unwrap();
+            b_in.push_region(1, "In", "IN", None, &[(&isl_in_x, &isl_y, vec![])])
+                .unwrap();
+            assert!(
+                !PreparedRegions::new(b_in.build()).unwrap().has_overlap(),
+                "{ext_label}/{h_label} island inside hole must not overlap"
+            );
+
+            let mut b_hit = RegionArenaBuilder::new();
+            b_hit
+                .push_region(0, "Donut", "DN", None, &[(ext_x, ext_y, vec![(&hx, &hy)])])
+                .unwrap();
+            b_hit
+                .push_region(1, "Hit", "HT", None, &[(&isl_hit_x, &isl_y, vec![])])
+                .unwrap();
+            assert!(
+                PreparedRegions::new(b_hit.build()).unwrap().has_overlap(),
+                "{ext_label}/{h_label} island crossing hole wall must overlap"
+            );
+        }
+    }
+
+    // 2. [0, 360] Prime-Meridian exterior [350, 10] with holes in [2, 8], [352, 358],
+    //    [-8, -2], and [355, 5].
+    let pm_ext_x = [350.0, 10.0, 10.0, 350.0];
+    let pm_ext_y = [-20.0, -20.0, 20.0, 20.0];
+    let pm_holes = [
+        HoleCase {
+            label: "pm_east_2_8",
+            hx: [2.0, 8.0, 8.0, 2.0],
+            hy: [-5.0, -5.0, 5.0, 5.0],
+            hole_lon: 5.0,
+            shell_lon: 355.0,
+            width: 6.0,
+            isl_in_x: [3.0, 7.0, 7.0, 3.0],
+            isl_hit_x: [3.0, 12.0, 12.0, 3.0],
+        },
+        HoleCase {
+            label: "pm_west_352_358",
+            hx: [352.0, 358.0, 358.0, 352.0],
+            hy: [-5.0, -5.0, 5.0, 5.0],
+            hole_lon: 355.0,
+            shell_lon: 5.0,
+            width: 6.0,
+            isl_in_x: [353.0, 357.0, 357.0, 353.0],
+            isl_hit_x: [348.0, 357.0, 357.0, 348.0],
+        },
+        HoleCase {
+            label: "pm_neg_8_2",
+            hx: [-8.0, -2.0, -2.0, -8.0],
+            hy: [-5.0, -5.0, 5.0, 5.0],
+            hole_lon: -5.0,
+            shell_lon: 5.0,
+            width: 6.0,
+            isl_in_x: [-7.0, -3.0, -3.0, -7.0],
+            isl_hit_x: [-12.0, -3.0, -3.0, -12.0],
+        },
+        HoleCase {
+            label: "pm_seam_355_5",
+            hx: [355.0, 5.0, 5.0, 355.0],
+            hy: [-5.0, -5.0, 5.0, 5.0],
+            hole_lon: 0.0,
+            shell_lon: 352.0,
+            width: 10.0,
+            isl_in_x: [357.0, 3.0, 3.0, 357.0],
+            isl_hit_x: [352.0, 3.0, 3.0, 352.0],
+        },
+    ];
+
+    for case in &pm_holes {
+        let h_label = case.label;
+        let hx = case.hx;
+        let hy = case.hy;
+        let hole_lon = case.hole_lon;
+        let shell_lon = case.shell_lon;
+        let _ = case.width;
+        let isl_in_x = case.isl_in_x;
+        let isl_hit_x = case.isl_hit_x;
+        let mut b = RegionArenaBuilder::new();
+        b.push_region(
+            0,
+            "PMDonut",
+            "PM",
+            None,
+            &[(&pm_ext_x, &pm_ext_y, vec![(&hx, &hy)])],
+        )
+        .unwrap();
+        let reg = PreparedRegions::new(b.build()).unwrap();
+        let rbs = reg.spatial_index().region_bboxes(reg.arena());
+        assert!(
+            ((rbs[0].max_lon - rbs[0].min_lon) - 20.0).abs() < 1e-9
+                && rbs[0].min_lon >= -360.0
+                && rbs[0].max_lon <= 360.0,
+            "{h_label} region_bbox invalid: {:?}",
+            rbs[0]
+        );
+        let m = reg
+            .mask_rectilinear_i32(&[hole_lon, shell_lon], &[0.0], opts)
+            .unwrap();
+        assert_eq!(m, vec![-1, 0], "{h_label} mask");
+
+        let isl_y = [-3.0, -3.0, 3.0, 3.0];
+        let mut b_in = RegionArenaBuilder::new();
+        b_in.push_region(
+            0,
+            "PMDonut",
+            "PM",
+            None,
+            &[(&pm_ext_x, &pm_ext_y, vec![(&hx, &hy)])],
+        )
+        .unwrap();
+        b_in.push_region(1, "In", "IN", None, &[(&isl_in_x, &isl_y, vec![])])
+            .unwrap();
+        assert!(
+            !PreparedRegions::new(b_in.build()).unwrap().has_overlap(),
+            "{h_label} island inside hole must not overlap"
+        );
+
+        let mut b_hit = RegionArenaBuilder::new();
+        b_hit
+            .push_region(
+                0,
+                "PMDonut",
+                "PM",
+                None,
+                &[(&pm_ext_x, &pm_ext_y, vec![(&hx, &hy)])],
+            )
+            .unwrap();
+        b_hit
+            .push_region(1, "Hit", "HT", None, &[(&isl_hit_x, &isl_y, vec![])])
+            .unwrap();
+        assert!(
+            PreparedRegions::new(b_hit.build()).unwrap().has_overlap(),
+            "{h_label} island crossing hole wall must overlap"
+        );
+    }
+
+    // 3. Figure-8 split antimeridian exterior with opposite-branch hole must retain the hole
+    //    inside the matching lobe and keep coordinates within [-360°, 360°].
+    let fig8_x = [
+        180.0, 170.0, 170.0, -170.0, -170.0, 180.0, -170.0, -170.0, 170.0, 170.0,
+    ];
+    let fig8_y = [0.0, -5.0, -20.0, -20.0, -5.0, 0.0, 5.0, 20.0, 20.0, 5.0];
+    let north_hole_x = [-178.0, -178.0, -172.0, -172.0];
+    let north_hole_y = [8.0, 16.0, 16.0, 8.0];
+    let repaired =
+        regionmaskx_core::repair_polygon_part(&fig8_x, &fig8_y, &[(&north_hole_x, &north_hole_y)]);
+    assert_eq!(repaired.len(), 2, "figure-8 should split into 2 lobes");
+    let total_holes: usize = repaired.iter().map(|p| p.holes.len()).sum();
+    assert_eq!(
+        total_holes, 1,
+        "opposite-branch hole must be assigned to northern lobe"
+    );
+    for p in &repaired {
+        for (hxs, _) in &p.holes {
+            assert!(hxs.iter().all(|&x| (-360.0..=360.0).contains(&x)));
+        }
+    }
+    let mut b_fig8 = RegionArenaBuilder::new();
+    b_fig8
+        .push_region(
+            0,
+            "Fig8",
+            "F8",
+            None,
+            &[(&fig8_x, &fig8_y, vec![(&north_hole_x, &north_hole_y)])],
+        )
+        .unwrap();
+    let reg_fig8 = PreparedRegions::new(b_fig8.build()).unwrap();
+    let m_fig8 = reg_fig8
+        .mask_rectilinear_i32(&[-175.0, 175.0], &[-12.0, 12.0], opts)
+        .unwrap();
+    // lat=-12: both inside southern lobe (0, 0); lat=+12: -175 in hole (-1), 175 in shell (0).
+    assert_eq!(m_fig8, vec![0, 0, -1, 0]);
 }
