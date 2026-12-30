@@ -7,6 +7,9 @@ updates:
       day: "monday"
       time: "06:00"
       timezone: "UTC"
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
     groups:
       cargo-dependencies:
         update-types:
@@ -29,6 +32,12 @@ updates:
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
+      - dependency-name: "mkdocs*"
+      - dependency-name: "griffe"
+    groups:
+      python-dependencies:
+        patterns:
+          - "*"
     commit-message:
       prefix: "chore(deps)"
     labels:
@@ -46,6 +55,10 @@ updates:
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
+    groups:
+      docs-dependencies:
+        patterns:
+          - "*"
     commit-message:
       prefix: "chore(deps)"
     labels:
