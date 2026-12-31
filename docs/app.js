@@ -489,6 +489,7 @@
     document.documentElement.setAttribute('data-theme', state.theme);
     try {
       localStorage.setItem('regionmaskx-theme', state.theme);
+      localStorage.setItem('regionmaskx-atlas-theme', state.theme);
     } catch (e) {}
 
     var benchPlate = document.getElementById('bench-plate');

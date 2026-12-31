@@ -17,7 +17,7 @@
   <script>
     (function () {
       try {
-        var saved = localStorage.getItem('regionmaskx-theme');
+        var saved = localStorage.getItem('regionmaskx-theme') || localStorage.getItem('regionmaskx-atlas-theme');
         var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
         document.documentElement.setAttribute('data-theme', saved || (prefersDark ? 'dark' : 'light'));
         var savedContrast = localStorage.getItem('regionmaskx-contrast');
