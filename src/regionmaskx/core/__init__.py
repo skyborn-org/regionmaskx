@@ -155,6 +155,79 @@ def _format_disambiguation_error(
     return "\n".join(lines)
 
 
+def _format_unknown_number_error(
+    number: int,
+    region_name: str,
+    numbers: Sequence[int],
+    *,
+    max_samples: int = 8,
+) -> str:
+    if not numbers:
+        return (
+            f"Region number {number!r} not found in {region_name!r} (catalog is empty). "
+            "Inspect .numbers, .abbrevs, or .names to see available keys."
+        )
+    sample = ", ".join(str(n) for n in numbers[:max_samples])
+    if len(numbers) > max_samples:
+        sample = f"{sample}, ... ({len(numbers)} total)"
+    return (
+        f"Region number {number!r} not found in {region_name!r}. "
+        f"Available numbers: {sample}. "
+        "Inspect .numbers, .abbrevs, or .names to see available keys."
+    )
+
+
+def _format_unknown_key_error(
+    key: str,
+    region_name: str,
+    abbrevs: Sequence[str],
+    names: Sequence[str],
+    iso_a3s: Sequence[str | None],
+    *,
+    max_suggestions: int = 5,
+    max_samples: int = 8,
+) -> str:
+    canonical_by_lower: dict[str, str] = {}
+    for seq in (abbrevs, names, iso_a3s):
+        for item in seq:
+            if not item:
+                continue
+            low = item.lower()
+            if low not in canonical_by_lower:
+                canonical_by_lower[low] = item
+
+    if not canonical_by_lower:
+        return (
+            f"Region key {key!r} not found in {region_name!r} (catalog is empty). "
+            "Inspect .abbrevs, .names, or .numbers to see available keys."
+        )
+
+    suggestions: list[str] = []
+    if key:
+        import difflib
+
+        raw_matches = difflib.get_close_matches(
+            key.lower(),
+            list(canonical_by_lower),
+            n=max_suggestions,
+            cutoff=0.6,
+        )
+        suggestions = [canonical_by_lower[m] for m in raw_matches]
+
+    parts = [f"Region key {key!r} not found in {region_name!r}."]
+    if suggestions:
+        parts.append(f"Did you mean: {', '.join(repr(s) for s in suggestions)}?")
+    else:
+        source_vals = [a for a in abbrevs if a] or [n for n in names if n]
+        if source_vals:
+            sample = ", ".join(repr(v) for v in source_vals[:max_samples])
+            if len(source_vals) > max_samples:
+                sample = f"{sample}, ... ({len(source_vals)} total)"
+            parts.append(f"Sample keys: {sample}.")
+    parts.append("Inspect .abbrevs, .names, or .numbers to see available keys.")
+    return " ".join(parts)
+
+
 def set_region_indexes(obj: Any) -> Any:
     """Attach xarray coordinate indexes on ``abbrevs`` and ``names`` when present and unique."""
     if not is_xarray_object(obj) or not hasattr(obj, "set_xindex"):
@@ -4365,6 +4438,14 @@ class Regions:
             yield _OneRegion(self, idx)
 
     def __contains__(self, key: Any) -> bool:
+        if isinstance(key, (int, np.integer)) and not isinstance(key, bool):
+            return int(key) in self._key_index
+        if isinstance(key, str):
+            if key in self._key_index:
+                return True
+            if key in self._ambiguous_keys:
+                return False
+            return key.lower() in self._key_index
         try:
             self.map_keys(key)
             return True
@@ -4380,7 +4461,7 @@ class Regions:
             idx = self._key_index.get(int(key))
             if idx is not None:
                 return idx
-            raise KeyError(f"Region number {int(key)!r} not found in {self._name!r}")
+            raise KeyError(_format_unknown_number_error(int(key), self._name, self._numbers))
         if isinstance(key, str):
             idx = self._key_index.get(key)
             if idx is not None:
@@ -4403,7 +4484,9 @@ class Regions:
                         key, amb, self._numbers, self._abbrevs, self._names, self._iso_a3s
                     )
                 )
-            raise KeyError(f"Region key {key!r} not found in {self._name!r}")
+            raise KeyError(
+                _format_unknown_key_error(key, self._name, self._abbrevs, self._names, self._iso_a3s)
+            )
         raise TypeError(f"Region key must be int, str, slice, or sequence; got {type(key).__name__}")
 
     def map_keys(self, key: int | str | Iterable[int | str]) -> int | list[int]:

@@ -316,6 +316,54 @@ class _NaturalEarthVersionNamespace:
         return f"<regionmaskx.defined_regions.natural_earth_{self._version}>"
 
 
+_BUILTIN_ENTRIES: tuple[tuple[str, str, str], ...] = (
+    ("giorgi", "dataset", "Giorgi reference regions"),
+    ("srex", "dataset", "SREX reference regions"),
+    ("prudence", "dataset", "PRUDENCE European regions"),
+    ("climate_indices", "dataset", "NOAA/WMO Climate Indices"),
+    ("continents", "dataset", "World Continents (Natural Earth 110m)"),
+    ("htap", "dataset", "HTAP Tier-1 receptor regions"),
+    ("ar6", "namespace", "IPCC AR6 reference regions (all, land, ocean)"),
+    ("natural_earth", "namespace", "Natural Earth v5.1.2 (alias)"),
+    ("natural_earth_v5_1_2", "namespace", "Natural Earth v5.1.2 datasets"),
+    ("natural_earth_v5_0_0", "namespace", "Natural Earth v5.0.0 datasets"),
+    ("natural_earth_v4_1_0", "namespace", "Natural Earth v4.1.0 datasets"),
+)
+_BUILTIN_NAMES: tuple[str, ...] = tuple(entry[0] for entry in _BUILTIN_ENTRIES)
+
+
+def _format_unknown_defined_region_error(
+    name: str,
+    providers: Sequence[str],
+    *,
+    max_suggestions: int = 5,
+) -> str:
+    canonical_by_lower: dict[str, str] = {}
+    for cand in (*_BUILTIN_NAMES, *providers):
+        low = cand.lower()
+        if low not in canonical_by_lower:
+            canonical_by_lower[low] = cand
+
+    suggestions: list[str] = []
+    if name and canonical_by_lower:
+        import difflib
+
+        raw_matches = difflib.get_close_matches(
+            name.lower(),
+            list(canonical_by_lower),
+            n=max_suggestions,
+            cutoff=0.6,
+        )
+        suggestions = [canonical_by_lower[m] for m in raw_matches]
+
+    parts = [f"'defined_regions' has no dataset or provider {name!r}."]
+    if suggestions:
+        parts.append(f"Did you mean: {', '.join(repr(s) for s in suggestions)}?")
+    parts.append(f"Built-in datasets/namespaces: {', '.join(_BUILTIN_NAMES)}.")
+    parts.append(f"Registered providers: {list(providers)}.")
+    return " ".join(parts)
+
+
 class _DefinedRegions:
     """Offline-first built-in climate/Natural Earth regions and extensible provider registry."""
 
@@ -383,6 +431,8 @@ class _DefinedRegions:
         )
 
     def __getattr__(self, name: str) -> Any:
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(f"'{type(self).__name__}' object has no attribute {name!r}")
         _discover_entry_points()
         loader = _CUSTOM_PROVIDERS.get(name)
         if loader is not None:
@@ -404,35 +454,17 @@ class _DefinedRegions:
                     return Regions.from_pack(overlay, dataset_id=name, name=name)
                 except KeyError:
                     pass
-        raise AttributeError(
-            f"'defined_regions' has no dataset or provider {name!r}; registered providers: {list_providers()}"
-        )
+        raise AttributeError(_format_unknown_defined_region_error(name, list_providers()))
 
     def __repr__(self) -> str:
         providers = list_providers()
         extra = f", providers={providers}" if providers else ""
-        return (
-            "<regionmaskx.defined_regions: giorgi, srex, prudence, climate_indices, "
-            "continents, htap, ar6, natural_earth, natural_earth_v5_1_2, "
-            f"natural_earth_v5_0_0, natural_earth_v4_1_0{extra}>"
-        )
+        return f"<regionmaskx.defined_regions: {', '.join(_BUILTIN_NAMES)}{extra}>"
 
     def _repr_html_(self) -> str:
         from ._repr import render_html_card
 
-        builtin_rows = [
-            (("giorgi", True), ("dataset", False), ("Giorgi reference regions", False)),
-            (("srex", True), ("dataset", False), ("SREX reference regions", False)),
-            (("prudence", True), ("dataset", False), ("PRUDENCE European regions", False)),
-            (("climate_indices", True), ("dataset", False), ("NOAA/WMO Climate Indices", False)),
-            (("continents", True), ("dataset", False), ("World Continents (Natural Earth 110m)", False)),
-            (("htap", True), ("dataset", False), ("HTAP Tier-1 receptor regions", False)),
-            (("ar6", True), ("namespace", False), ("IPCC AR6 reference regions (all, land, ocean)", False)),
-            (("natural_earth", True), ("namespace", False), ("Natural Earth v5.1.2 (alias)", False)),
-            (("natural_earth_v5_1_2", True), ("namespace", False), ("Natural Earth v5.1.2 datasets", False)),
-            (("natural_earth_v5_0_0", True), ("namespace", False), ("Natural Earth v5.0.0 datasets", False)),
-            (("natural_earth_v4_1_0", True), ("namespace", False), ("Natural Earth v4.1.0 datasets", False)),
-        ]
+        builtin_rows = [((name, True), (kind, False), (desc, False)) for name, kind, desc in _BUILTIN_ENTRIES]
         providers = list_providers()
         badges = [f"{len(builtin_rows)} built-in"]
         sections: list[tuple[str, Sequence[str], Sequence[Sequence[tuple[Any, bool]]], int, str]] = [
