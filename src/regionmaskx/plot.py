@@ -507,6 +507,89 @@ def plot_3D_mask(mask_3D: Any, *, ax: Any = None, **kwargs: Any) -> Any:
     return ax.imshow(flat, origin="lower", **kwargs)
 
 
+def _finite_float(value: Any, name: str) -> float:
+    """Convert *value* to a finite float, rejecting booleans."""
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{name} must be a finite number, not bool")
+    try:
+        fval = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite number, got {value!r}") from exc
+    if not math.isfinite(fval):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    return fval
+
+
+def _validate_four_floats(value: Any, name: str) -> tuple[float, float, float, float]:
+    """Validate that *value* is a 4-element sequence of finite non-bool floats."""
+    if isinstance(value, (str, bytes, bytearray)):
+        raise ValueError(f"{name} must be a 4-tuple of finite numbers, got {value!r}")
+    if isinstance(value, np.ndarray):
+        if value.ndim != 1 or value.size != 4:
+            raise ValueError(f"{name} must be a 4-tuple of finite numbers, got {value!r}")
+        items: Sequence[Any] = tuple(value.tolist())
+    elif isinstance(value, Sequence):
+        if len(value) != 4:
+            raise ValueError(f"{name} must be a 4-tuple of finite numbers, got {value!r}")
+        items = value
+    else:
+        raise ValueError(f"{name} must be a 4-tuple of finite numbers, got {value!r}")
+    return (
+        _finite_float(items[0], f"{name}[0]"),
+        _finite_float(items[1], f"{name}[1]"),
+        _finite_float(items[2], f"{name}[2]"),
+        _finite_float(items[3], f"{name}[3]"),
+    )
+
+
+def _resolve_parent_position(parent: Any, renderer: Any = None) -> Any:
+    """Resolve *parent*'s rendered position after locator and aspect adjustments."""
+    locator = parent.get_axes_locator() if hasattr(parent, "get_axes_locator") else None
+    pos = locator(parent, renderer) if (locator is not None and renderer is not None) else None
+    apply_aspect = getattr(parent, "apply_aspect", None)
+    if callable(apply_aspect):
+        apply_aspect(pos)
+    elif pos is not None:
+        return pos.frozen()
+    return parent.get_position(original=False).frozen()
+
+
+class _InsetAxesLocator:
+    """Draw-time axes locator anchoring an inset axes inside its parent's rendered box."""
+
+    def __init__(
+        self,
+        parent: Any,
+        bounds: tuple[float, float, float, float],
+        initial_bounds: tuple[float, float, float, float],
+    ) -> None:
+        self._parent = parent
+        self._bounds = bounds
+        self._initial_bounds = tuple(float(v) for v in initial_bounds)
+        self._resolving = False
+
+    def __call__(self, axes: Any, renderer: Any) -> Any:
+        original = axes.get_position(original=True)
+        if not np.allclose(original.bounds, self._initial_bounds, rtol=0.0, atol=1e-12):
+            return original.frozen()
+        if self._resolving:
+            return axes.get_position(original=False).frozen()
+        self._resolving = True
+        try:
+            from matplotlib.transforms import Bbox
+
+            pos = _resolve_parent_position(self._parent, renderer)
+            bx, by, bw, bh = self._bounds
+            return Bbox.from_bounds(
+                pos.x0 + bx * pos.width,
+                pos.y0 + by * pos.height,
+                bw * pos.width,
+                bh * pos.height,
+            )
+        finally:
+            self._resolving = False
+
+
 def add_mini_axes(
     ax: Any,
     bounds: tuple[float, float, float, float] = (0.76, 0.03, 0.22, 0.28),
@@ -516,13 +599,30 @@ def add_mini_axes(
     frame_lw: float = 0.8,
 ) -> Any:
     """Add a South China Sea / regional inset axes inside *ax* (plotting-only helper)."""
+    if not hasattr(ax, "get_position") or not hasattr(ax, "figure"):
+        raise TypeError("ax must be a matplotlib.axes.Axes instance")
     fig = ax.figure
-    pos = ax.get_position()
+    if fig is None:
+        raise ValueError("ax must be attached to a figure")
+
+    bx, by, bw, bh = _validate_four_floats(bounds, "bounds")
+    if bw <= 0.0 or bh <= 0.0:
+        raise ValueError(f"bounds width and height must be positive, got ({bw!r}, {bh!r})")
+
+    xmin, xmax, ymin, ymax = _validate_four_floats(extent, "extent")
+    if xmin >= xmax or ymin >= ymax:
+        raise ValueError(f"extent must satisfy xmin < xmax and ymin < ymax, got {(xmin, xmax, ymin, ymax)!r}")
+
+    lw = _finite_float(frame_lw, "frame_lw")
+    if lw < 0.0:
+        raise ValueError(f"frame_lw must be non-negative, got {frame_lw!r}")
+
+    pos = _resolve_parent_position(ax)
     rect = [
-        pos.x0 + bounds[0] * pos.width,
-        pos.y0 + bounds[1] * pos.height,
-        bounds[2] * pos.width,
-        bounds[3] * pos.height,
+        pos.x0 + bx * pos.width,
+        pos.y0 + by * pos.height,
+        bw * pos.width,
+        bh * pos.height,
     ]
     if projection is None and hasattr(ax, "projection"):
         projection = ax.projection
@@ -531,15 +631,27 @@ def add_mini_axes(
         ccrs = import_optional_dependency("cartopy.crs", feature="add_mini_axes()", extra="plot")
 
         mini = fig.add_axes(rect, projection=projection)
-        mini.set_extent(list(extent), crs=ccrs.PlateCarree())
+        mini.set_extent([xmin, xmax, ymin, ymax], crs=ccrs.PlateCarree())
     else:
         mini = fig.add_axes(rect)
-        mini.set_xlim(extent[0], extent[1])
-        mini.set_ylim(extent[2], extent[3])
+        mini.set_xlim(xmin, xmax)
+        mini.set_ylim(ymin, ymax)
+
+    mini.set_axes_locator(
+        _InsetAxesLocator(
+            ax,
+            (bx, by, bw, bh),
+            initial_bounds=mini.get_position(original=True).bounds,
+        )
+    )
+    apply_aspect = getattr(mini, "apply_aspect", None)
+    if callable(apply_aspect):
+        apply_aspect()
+
     mini.set_xticks([])
     mini.set_yticks([])
     for spine in mini.spines.values():
-        spine.set_linewidth(frame_lw)
+        spine.set_linewidth(lw)
     return mini
 
 
