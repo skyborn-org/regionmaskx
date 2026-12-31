@@ -542,7 +542,10 @@ impl PreparedRegions {
     }
 
     /// Computes `f32` fractional overlap subset directly into `out` with optional explicit 1D bounds.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PreparedRegions f32 rectilinear fractional subset method preserves flat grid, bounds, active indices, and output slice"
+    )]
     pub fn mask_rectilinear_3d_frac_subset_into_with_bounds(
         &self,
         lon: &[f64],
@@ -566,7 +569,6 @@ impl PreparedRegions {
     }
 
     /// Computes dense `f64` rectilinear fractional overlap weights directly into `out` with optional explicit 1D bounds.
-    #[allow(clippy::too_many_arguments)]
     pub fn mask_rectilinear_3d_frac_f64_into_with_bounds(
         &self,
         lon: &[f64],
@@ -596,7 +598,10 @@ impl PreparedRegions {
     }
 
     /// Computes `f64` fractional overlap subset directly into `out` with optional explicit 1D bounds.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PreparedRegions f64 rectilinear fractional subset method preserves flat grid, bounds, active indices, and output slice"
+    )]
     pub fn mask_rectilinear_3d_frac_f64_subset_into_with_bounds(
         &self,
         lon: &[f64],
@@ -1035,7 +1040,10 @@ impl PreparedRegions {
     }
 
     /// Rasterizes `min_frac`-filtered masks ONLY for `active_indices` directly into `out`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PreparedRegions curvilinear min-fraction subset method preserves flat corner bounds, shape, threshold, active indices, and output slice"
+    )]
     pub fn mask_curvilinear_3d_bool_min_frac_subset_into(
         &self,
         lon_b: &[f64],
@@ -1140,7 +1148,10 @@ impl PreparedRegions {
     }
 
     /// Executes a fused regional weighted reduction directly from raw `(leading, lat, lon)` data.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PreparedRegions f64 rectilinear reduction method preserves flat data, grid, weight, and reduction parameters"
+    )]
     pub fn reduce_rectilinear_f64(
         &self,
         data: &[f64],
@@ -1155,7 +1166,10 @@ impl PreparedRegions {
     }
 
     /// Executes a fused regional weighted reduction from raw `(leading, lat, lon)` `f32` data.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PreparedRegions f32 rectilinear reduction method preserves flat data, grid, weight, and reduction parameters"
+    )]
     pub fn reduce_rectilinear_f32(
         &self,
         data: &[f32],
@@ -1183,7 +1197,10 @@ impl PreparedRegions {
     }
 
     /// Builds a reusable sparse reduction plan over a 1D rectilinear grid with optional explicit bounds.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PreparedRegions rectilinear reduction plan builder preserves flat grid, optional bounds, weights, and mask options"
+    )]
     pub fn build_rectilinear_reduction_plan_with_bounds(
         &self,
         lon: &[f64],
@@ -1227,7 +1244,10 @@ impl PreparedRegions {
 
     /// Builds a reusable sparse analytical fractional reduction plan over 2D curvilinear
     /// `(nlat + 1, nlon + 1)` cell bounds `(lon_b, lat_b)`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PreparedRegions curvilinear fractional reduction plan builder preserves flat corner bounds, shape, weights, and mask options"
+    )]
     pub fn build_curvilinear_frac_reduction_plan(
         &self,
         lon_b: &[f64],
@@ -1346,7 +1366,6 @@ impl PreparedRegions {
     }
 
     /// Computes dense bitpacked mask over 2D curvilinear grids.
-    #[allow(clippy::too_many_arguments)]
     pub fn mask_curvilinear_3d_bitpacked(
         &self,
         lon: &[f64],
@@ -1360,7 +1379,6 @@ impl PreparedRegions {
     }
 
     /// Computes active-only (`drop=True`) bitpacked mask over 2D curvilinear grids.
-    #[allow(clippy::too_many_arguments)]
     pub fn mask_curvilinear_3d_bitpacked_active(
         &self,
         lon: &[f64],

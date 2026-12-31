@@ -449,7 +449,10 @@ fn clipped_poly_area(pts: &[(f64, f64)], mode: AreaMode) -> f64 {
 
 /// Evaluates fractional overlap of a single `part` across all columns of row `row_idx`
 /// (`[cy0, cy1]`), adding into `scratch.region_frac[0..n_lon]`. Zero heap allocations.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "rectilinear fractional row kernel passes explicit part, row bounds, cell edges, periodic shifts, and scratch buffers"
+)]
 fn eval_part_row_frac(
     regions: &PreparedRegions,
     part: &PreparedPart,
@@ -669,7 +672,6 @@ fn eval_part_row_frac(
 }
 
 /// Computes dense 3D `(region, lat, lon)` analytical fractional overlap weights (`f32`) with optional 1D bounds.
-#[allow(clippy::too_many_arguments)]
 pub fn mask_rectilinear_3d_frac_with_bounds(
     regions: &PreparedRegions,
     lon: &[f64],
@@ -682,7 +684,6 @@ pub fn mask_rectilinear_3d_frac_with_bounds(
 }
 
 /// Computes `f32` fractional overlap weights directly into `out` with optional explicit 1D bounds.
-#[allow(clippy::too_many_arguments)]
 pub fn mask_rectilinear_3d_frac_into_with_bounds(
     regions: &PreparedRegions,
     lon: &[f64],
@@ -698,7 +699,10 @@ pub fn mask_rectilinear_3d_frac_into_with_bounds(
 }
 
 /// Computes `f32` fractional overlap weights ONLY for `active_indices` with optional explicit 1D bounds.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public f32 rectilinear fractional subset API preserves flat grid, optional bounds, active indices, and output slice"
+)]
 pub fn mask_rectilinear_3d_frac_subset_into_with_bounds(
     regions: &PreparedRegions,
     lon: &[f64],
@@ -746,7 +750,6 @@ pub fn active_rectilinear_frac_f64_regions_with_bounds(
 }
 
 /// Computes dense `f64` fractional overlap weights with optional explicit 1D bounds.
-#[allow(clippy::too_many_arguments)]
 pub fn mask_rectilinear_3d_frac_f64_with_bounds(
     regions: &PreparedRegions,
     lon: &[f64],
@@ -759,7 +762,6 @@ pub fn mask_rectilinear_3d_frac_f64_with_bounds(
 }
 
 /// Computes `f64` fractional overlap weights directly into `out` with optional explicit 1D bounds.
-#[allow(clippy::too_many_arguments)]
 pub fn mask_rectilinear_3d_frac_f64_into_with_bounds(
     regions: &PreparedRegions,
     lon: &[f64],
@@ -775,7 +777,10 @@ pub fn mask_rectilinear_3d_frac_f64_into_with_bounds(
 }
 
 /// Computes `f64` fractional overlap weights ONLY for `active_indices` with optional explicit 1D bounds.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public f64 rectilinear fractional subset API preserves flat grid, optional bounds, active indices, and output slice"
+)]
 pub fn mask_rectilinear_3d_frac_f64_subset_into_with_bounds(
     regions: &PreparedRegions,
     lon: &[f64],
@@ -1242,7 +1247,10 @@ fn mask_rectilinear_3d_frac_planes_into_generic<T: FracFloat>(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "generic rectilinear fractional dispatcher forwards grid coordinates, optional bounds, active subset, and output buffer"
+)]
 fn mask_rectilinear_3d_frac_planes_into_generic_bounds<T: FracFloat>(
     regions: &PreparedRegions,
     lon: &[f64],
@@ -1266,7 +1274,10 @@ fn mask_rectilinear_3d_frac_planes_into_generic_bounds<T: FracFloat>(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "rectilinear fractional target writer accepts grid coordinates, optional bounds, options, active subset, and output slice"
+)]
 fn mask_rectilinear_3d_frac_planes_into_target<Out, Target>(
     regions: &PreparedRegions,
     lon: &[f64],
@@ -2610,7 +2621,10 @@ fn quad_is_valid_non_straddling(v: [(f64, f64); 4]) -> bool {
 }
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "curvilinear fractional tile evaluator passes flat corner bounds, tile coordinates, scratch buffers, and output strip"
+)]
 fn eval_curvilinear_frac_tile_for_parts_target<Out, Target>(
     regions: &PreparedRegions,
     tile_parts: &[u32],
@@ -2720,7 +2734,10 @@ fn eval_curvilinear_frac_tile_for_parts_target<Out, Target>(
 }
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "curvilinear fractional tile hit probe passes flat corner bounds, tile indices, options, and scratch buffers"
+)]
 fn curvilinear_frac_tile_any_hit_target<Out, Target>(
     regions: &PreparedRegions,
     tile_parts: &[u32],
@@ -2920,7 +2937,10 @@ fn mask_curvilinear_3d_frac_planes_into_generic<T: FracFloat>(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "curvilinear fractional plane writer takes corner bounds, grid shape, options, active subset, and output slice"
+)]
 fn mask_curvilinear_3d_frac_planes_into_target<Out, Target>(
     regions: &PreparedRegions,
     lon_b: &[f64],
@@ -3867,7 +3887,10 @@ pub fn active_curvilinear_min_frac_regions(
 }
 
 /// Computes `0`/`1` `u8` `min_frac`-filtered masks ONLY for `active_indices` directly into `out`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public curvilinear min-fraction boolean subset API preserves flat corner bounds, shape, threshold, active indices, and output slice"
+)]
 pub fn mask_curvilinear_3d_bool_min_frac_subset_into(
     regions: &PreparedRegions,
     lon_b: &[f64],

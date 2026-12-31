@@ -116,18 +116,49 @@ def test_fast_verify_python_only_and_full_ci_escalation():
     assert plan_dispatch.docs_build
 
 
-def test_guardrails_repo_clean_and_rules_enforced():
+def test_guardrails_repo_clean_and_rules_enforced(tmp_path: pathlib.Path):
     assert guardrails.scan_privacy_and_local_paths(REPO_ROOT) == []
     assert guardrails.scan_lazy_imports(REPO_ROOT) == []
     assert guardrails.scan_internal_lib_helper_names(REPO_ROOT) == []
+    assert guardrails.scan_rust_allow_attributes(REPO_ROOT) == []
 
     lazy_errs = guardrails.check_lazy_imports_source("import xarray as xr\n", "src/regionmaskx/demo.py")
     assert len(lazy_errs) == 1
+
+    allow_src = (
+        "// Do not use #[allow(clippy::too_many_arguments)] in comments\n"
+        '#[expect(clippy::too_many_arguments, reason = "public API")]\n'
+        "#[allow(clippy::too_many_arguments)]\n"
+        "#![allow(unused_variables)]\n"
+    )
+    allow_errs = guardrails.check_rust_allow_attributes_source(allow_src, "rust/demo/src/lib.rs")
+    assert len(allow_errs) == 2
+    assert all('#[expect(..., reason = "...")]' in err for err in allow_errs)
+
+    fake_rs = tmp_path / "rust" / "demo" / "src" / "lib.rs"
+    fake_rs.parent.mkdir(parents=True)
+    fake_rs.write_text("#[allow(clippy::type_complexity)]\npub fn f() {}\n", encoding="utf-8")
+    ws_errs = guardrails.scan_rust_allow_attributes(tmp_path)
+    assert len(ws_errs) == 1
+    assert "rust/demo/src/lib.rs:1:" in ws_errs[0]
 
     diff_allow_err = guardrails.check_diff_added_line(
         "rust/regionmaskx-core/src/lib.rs", "10", "#[allow(clippy::unwrap_used)]"
     )
     assert diff_allow_err is not None
+    diff_bare_allow_err = guardrails.check_diff_added_line(
+        "rust/regionmaskx-core/src/lib.rs", "11", "#[allow(clippy::too_many_arguments)]"
+    )
+    assert diff_bare_allow_err is not None
+    assert '#[expect(..., reason = "...")]' in diff_bare_allow_err
+    assert (
+        guardrails.check_diff_added_line(
+            "rust/regionmaskx-core/src/lib.rs",
+            "11",
+            '#[expect(clippy::too_many_arguments, reason = "flat grid parameters")]',
+        )
+        is None
+    )
     diff_dead_err = guardrails.check_diff_added_line(
         "rust/regionmaskx-core/src/lib.rs", "12", "#[allow(dead_code)]"
     )

@@ -603,7 +603,10 @@ fn eval_leaf_i32(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive HEALPix NEST i32 descent carries spatial index, candidate stack, cell coordinates, and output slice on the hot path"
+)]
 fn descend_nest_i32(
     spatial: &RegionSpatialIndex,
     ranked_stack: &mut Vec<(u32, u32)>,
@@ -688,7 +691,10 @@ fn descend_nest_i32(
     ranked_stack.truncate(local_start);
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive HEALPix NEST 3D region descent carries part range, subdivision state, options, and region output plane"
+)]
 fn descend_nest_3d_region(
     spatial: &RegionSpatialIndex,
     p_start: usize,
@@ -813,7 +819,10 @@ fn chunk_lon_bounds(j0: usize, j1: usize, nr: i64, kshift: i64) -> (f64, f64, bo
     (min_x, max_x, straddles)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "HEALPix RING i32 row evaluator passes spatial index, ranks, ring geometry, options, and output slice"
+)]
 fn eval_ring_row_i32(
     spatial: &RegionSpatialIndex,
     ranks: &[u32],
@@ -991,7 +1000,10 @@ pub(crate) fn validate_cell_ids(nside: u64, cell_ids: &[u64]) -> Result<u64, Cor
 }
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "HEALPix subset chunk evaluator passes spatial index, ranks, pixel indices, ordering flags, and output slice"
+)]
 fn eval_subset_chunk_i32(
     spatial: &RegionSpatialIndex,
     ranks: &[u32],
@@ -1660,7 +1672,10 @@ fn mask_healpix_3d_bool_planes_into(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "lazy HEALPix NEST 3D descent carries part range, tile coordinates, options, and hit callback"
+)]
 fn descend_nest_3d_lazy(
     spatial: &RegionSpatialIndex,
     p_start: usize,
@@ -1754,7 +1769,10 @@ fn descend_nest_3d_lazy(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "lazy HEALPix RING 3D row evaluator passes part range, ring bounds, options, and hit callback"
+)]
 fn eval_ring_row_3d_lazy(
     spatial: &RegionSpatialIndex,
     p_start: usize,
@@ -2537,7 +2555,10 @@ fn cell_weight_healpix(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "HEALPix NEST tile hit collector carries part range, depth/pixel state, options, and hit buffer"
+)]
 fn collect_nest_tile_hits(
     spatial: &RegionSpatialIndex,
     p_start: usize,

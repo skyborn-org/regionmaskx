@@ -494,7 +494,10 @@ where
     1.0 - prev_t > SPLIT_PARAM_EPS && test_midpoint(0.5 * (prev_t + 1.0))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "scanline interior witness probe passes explicit part pair, periodic shifts, overlap bbox, and scratch crossings buffer"
+)]
 fn has_nonpolar_interior_witness(
     spatial: &RegionSpatialIndex,
     src: &PreparedPart,

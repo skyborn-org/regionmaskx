@@ -531,7 +531,10 @@ pub fn mask_curvilinear_i32(
 
 /// Evaluates a single `8x8` tile into `strip_out` (relative row base `0..rows_in_strip`)
 /// for pre-filtered `tile_parts`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "8x8 curvilinear tile evaluator passes flat coordinate slices, tile bounds, scratch buffer, and output strip"
+)]
 fn eval_curvilinear_3d_tile_for_parts(
     spatial: &RegionSpatialIndex,
     tile_parts: &[u32],
@@ -967,7 +970,10 @@ pub(crate) fn precompute_curvilinear_center_tiles(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "curvilinear tile hit probe passes flat coordinate slices, tile bounds, options, and scratch buffer"
+)]
 fn curvilinear_tile_any_hit(
     spatial: &RegionSpatialIndex,
     tile_parts: &[u32],

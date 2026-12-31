@@ -1584,7 +1584,10 @@ fn build_packed_rtree_bytes(
 
 /// Writes polygon/multipolygon features with string properties to a valid FlatGeobuf v3 byte buffer,
 /// optionally constructing a Packed Hilbert R-Tree spatial index (`index_node_size >= 2`, or `0` to disable).
-#[allow(clippy::type_complexity)]
+#[expect(
+    clippy::type_complexity,
+    reason = "FlatGeobuf feature tuple mirrors nested polygon rings and string property pairs for the public writer API"
+)]
 pub fn write_fgb_polygons(
     features: &[(Vec<Vec<Vec<(f64, f64)>>>, Vec<(String, String)>)],
     crs_epsg: Option<i32>,

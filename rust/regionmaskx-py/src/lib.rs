@@ -694,7 +694,10 @@ struct PreparedRectilinearFracInput<'a> {
     lat_b: Option<Vec<f64>>,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "rectilinear fractional FFI prep helper takes lon/lat arrays, optional bounds, wrap, area mode, and grid options"
+)]
 fn prepare_rectilinear_frac_input<'a>(
     lon: &'a PyReadonlyArray1<'_, f64>,
     lat: &'a PyReadonlyArray1<'_, f64>,
@@ -738,7 +741,10 @@ struct PreparedReductionInput<'a> {
     lat: Cow<'a, [f64]>,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "reduction FFI prep helper validates data, optional weights, kind, ddof, quantiles, min_valid_frac, and parallel flag"
+)]
 fn prepare_reduction_input<'a>(
     lon: &'a PyReadonlyArray1<'_, f64>,
     lat: &'a PyReadonlyArray1<'_, f64>,
@@ -1027,7 +1033,10 @@ pub struct PyReductionPlan {
 impl PyReductionPlan {
     #[classmethod]
     #[pyo3(signature = (mask, spatial_shape, region_numbers, fill_value=-1, lat=None, weights=None, cos_lat=false))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 classmethod mirrors Python from_dense_mask_i32 signature for reduction plan construction"
+    )]
     fn from_dense_mask_i32(
         _cls: &Bound<'_, pyo3::types::PyType>,
         py: Python<'_>,
@@ -1072,7 +1081,6 @@ impl PyReductionPlan {
 
     #[classmethod]
     #[pyo3(signature = (mask, spatial_shape, lat=None, weights=None, cos_lat=false))]
-    #[allow(clippy::too_many_arguments)]
     fn from_dense_mask_3d_bool(
         _cls: &Bound<'_, pyo3::types::PyType>,
         py: Python<'_>,
@@ -1126,7 +1134,6 @@ impl PyReductionPlan {
 
     #[classmethod]
     #[pyo3(signature = (mask, spatial_shape, lat=None, weights=None, cos_lat=false))]
-    #[allow(clippy::too_many_arguments)]
     fn from_dense_mask_3d_f64(
         _cls: &Bound<'_, pyo3::types::PyType>,
         py: Python<'_>,
@@ -1174,7 +1181,10 @@ impl PyReductionPlan {
 
     #[classmethod]
     #[pyo3(signature = (packed, n_regions, grid_kind="rectilinear", lat=None, weights=None, cos_lat=false))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 classmethod mirrors Python from_bitpacked_mask signature for reduction plan construction"
+    )]
     fn from_bitpacked_mask(
         _cls: &Bound<'_, pyo3::types::PyType>,
         py: Python<'_>,
@@ -1399,7 +1409,10 @@ impl PyReductionPlan {
     }
 
     #[pyo3(signature = (data, kind="mean", ddof=0, q=None, min_valid_frac=None, parallel=true))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 ReductionPlan.reduce method mirrors Python signature with data, kind, ddof, quantiles, min_valid_frac, and parallel"
+    )]
     fn reduce<'py>(
         &self,
         py: Python<'py>,
@@ -2029,7 +2042,10 @@ impl PySparseMask3D {
     }
 
     #[pyo3(signature = (data, weights=None, kind="mean", ddof=0, q=None, parallel=true))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 FastReductionPlan.reduce method mirrors Python signature with data, weights, kind, ddof, quantiles, and parallel"
+    )]
     fn reduce<'py>(
         &self,
         py: Python<'py>,
@@ -2297,7 +2313,10 @@ impl PyPreparedRegions {
 
     #[classmethod]
     #[pyo3(signature = (geojson_str, number_col=None, name_col=None, abbrev_col=None, iso_col=None, gcj02=false))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 classmethod mirrors Python from_geojson signature with metadata column overrides and GCJ-02 flag"
+    )]
     fn from_geojson<'py>(
         _cls: &Bound<'py, pyo3::types::PyType>,
         py: Python<'py>,
@@ -2324,7 +2343,10 @@ impl PyPreparedRegions {
 
     #[classmethod]
     #[pyo3(signature = (path, number_col=None, name_col=None, abbrev_col=None, iso_col=None, gcj02=false))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 classmethod mirrors Python from_shapefile signature with metadata column overrides and GCJ-02 flag"
+    )]
     fn from_shapefile<'py>(
         _cls: &Bound<'py, pyo3::types::PyType>,
         py: Python<'py>,
@@ -2346,7 +2368,10 @@ impl PyPreparedRegions {
 
     #[classmethod]
     #[pyo3(signature = (path, bbox=None, number_col=None, name_col=None, abbrev_col=None, iso_col=None, gcj02=false))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 classmethod mirrors Python from_fgb signature with metadata column overrides and GCJ-02 flag"
+    )]
     fn from_fgb<'py>(
         _cls: &Bound<'py, pyo3::types::PyType>,
         py: Python<'py>,
@@ -2383,7 +2408,10 @@ impl PyPreparedRegions {
 
     #[classmethod]
     #[pyo3(signature = (obj, geom_col=None, number_col=None, name_col=None, abbrev_col=None, iso_col=None, gcj02=false))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 classmethod mirrors Python from_geoarrow signature with metadata column overrides and GCJ-02 flag"
+    )]
     fn from_geoarrow<'py>(
         _cls: &Bound<'py, pyo3::types::PyType>,
         py: Python<'py>,
@@ -2416,7 +2444,10 @@ impl PyPreparedRegions {
 
     #[classmethod]
     #[pyo3(signature = (mask, lon, lat, lon_b=None, lat_b=None, fill_value=-1, simplify_tol=None))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 classmethod mirrors Python from_mask_2d signature for polygonizing raster masks into regions"
+    )]
     fn from_mask_2d(
         _cls: &Bound<'_, pyo3::types::PyType>,
         py: Python<'_>,
@@ -2477,7 +2508,10 @@ impl PyPreparedRegions {
     // -----------------------------------------------------------------------
 
     #[pyo3(signature = (lon, lat, map_numbers=true, fill_value=-1, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, min_frac=None))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python rectilinear i16 masking signature with wrap, overlap, and parallel options"
+    )]
     fn mask_rectilinear_i16<'py>(
         &self,
         py: Python<'py>,
@@ -2538,7 +2572,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (lon, lat, map_numbers=true, fill_value=-1, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, min_frac=None))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python rectilinear i32 masking signature with wrap, overlap, and parallel options"
+    )]
     fn mask_rectilinear_i32<'py>(
         &self,
         py: Python<'py>,
@@ -2593,7 +2630,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (lon, lat, map_numbers=true, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, min_frac=None))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python rectilinear f64 masking signature with wrap, overlap, and parallel options"
+    )]
     fn mask_rectilinear_f64<'py>(
         &self,
         py: Python<'py>,
@@ -2653,7 +2693,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (lon, lat, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, min_frac=None))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python rectilinear 3D boolean masking signature with optional bounds and min_frac"
+    )]
     fn mask_rectilinear_3d_bool<'py>(
         &self,
         py: Python<'py>,
@@ -2712,7 +2755,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (lon, lat, area_mode="spherical", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, lon_b=None, lat_b=None))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python rectilinear 3D f32 fractional masking signature with optional bounds and area mode"
+    )]
     fn mask_rectilinear_3d_frac<'py>(
         &self,
         py: Python<'py>,
@@ -2774,7 +2820,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (lon, lat, fractional=false, area_mode="spherical", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, min_frac=None, lon_b=None, lat_b=None))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python rectilinear 3D sparse masking signature with optional bounds and min_frac"
+    )]
     fn mask_rectilinear_3d_sparse(
         &self,
         py: Python<'_>,
@@ -2837,7 +2886,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (lon, lat, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, min_frac=None))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python active rectilinear region discovery signature with wrap and edge options"
+    )]
     fn active_rectilinear_regions<'py>(
         &self,
         py: Python<'py>,
@@ -2871,7 +2923,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (lon, lat, area_mode="spherical", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, lon_b=None, lat_b=None, f64=false))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python active rectilinear fractional region discovery signature with optional bounds"
+    )]
     fn active_rectilinear_frac_regions<'py>(
         &self,
         py: Python<'py>,
@@ -2919,7 +2974,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (lon, lat, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, min_frac=None))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python active curvilinear region discovery signature with optional bounds and min_frac"
+    )]
     fn active_curvilinear_regions<'py>(
         &self,
         py: Python<'py>,
@@ -2960,7 +3018,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (lon=None, lat=None, lon_b=None, lat_b=None, area_mode="spherical", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, f64=false))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python active curvilinear fractional region discovery signature with corner bounds"
+    )]
     fn active_curvilinear_frac_regions<'py>(
         &self,
         py: Python<'py>,
@@ -2996,7 +3057,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (lon, lat, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python active unstructured point region discovery signature with wrap and parallel flags"
+    )]
     fn active_unstructured_regions<'py>(
         &self,
         py: Python<'py>,
@@ -3029,7 +3093,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (nside, nest=true, cell_ids=None, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python active HEALPix region discovery signature with nside, nest, and subset options"
+    )]
     fn active_healpix_regions<'py>(
         &self,
         py: Python<'py>,
@@ -3060,7 +3127,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (lon, lat, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, min_frac=None))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python active-only rectilinear 3D boolean masking signature"
+    )]
     fn mask_rectilinear_3d_bool_active<'py>(
         &self,
         py: Python<'py>,
@@ -3137,7 +3207,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (lon, lat, area_mode="spherical", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, lon_b=None, lat_b=None))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python active-only rectilinear 3D f32 fractional masking signature"
+    )]
     fn mask_rectilinear_3d_frac_active<'py>(
         &self,
         py: Python<'py>,
@@ -3218,7 +3291,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (lon, lat, area_mode="spherical", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, lon_b=None, lat_b=None))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python rectilinear 3D f64 fractional masking signature with optional bounds"
+    )]
     fn mask_rectilinear_3d_frac_f64<'py>(
         &self,
         py: Python<'py>,
@@ -3286,7 +3362,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (lon, lat, area_mode="spherical", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, lon_b=None, lat_b=None))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python active-only rectilinear 3D f64 fractional masking signature"
+    )]
     fn mask_rectilinear_3d_frac_f64_active<'py>(
         &self,
         py: Python<'py>,
@@ -3367,7 +3446,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (lon=None, lat=None, lon_b=None, lat_b=None, area_mode="spherical", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python curvilinear 3D f32 fractional masking signature with corner bounds and area mode"
+    )]
     fn mask_curvilinear_3d_frac<'py>(
         &self,
         py: Python<'py>,
@@ -3408,7 +3490,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (lon=None, lat=None, lon_b=None, lat_b=None, area_mode="spherical", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python curvilinear 3D f64 fractional masking signature with corner bounds and area mode"
+    )]
     fn mask_curvilinear_3d_frac_f64<'py>(
         &self,
         py: Python<'py>,
@@ -3449,7 +3534,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (lon=None, lat=None, lon_b=None, lat_b=None, area_mode="spherical", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python active-only curvilinear 3D f32 fractional masking signature"
+    )]
     fn mask_curvilinear_3d_frac_active<'py>(
         &self,
         py: Python<'py>,
@@ -3496,7 +3584,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (lon=None, lat=None, lon_b=None, lat_b=None, area_mode="spherical", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python active-only curvilinear 3D f64 fractional masking signature"
+    )]
     fn mask_curvilinear_3d_frac_f64_active<'py>(
         &self,
         py: Python<'py>,
@@ -3554,7 +3645,10 @@ impl PyPreparedRegions {
     // -----------------------------------------------------------------------
 
     #[pyo3(signature = (lon, lat, map_numbers=true, fill_value=-1, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, min_frac=None))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python curvilinear i16 masking signature with wrap, overlap, and parallel options"
+    )]
     fn mask_curvilinear_i16<'py>(
         &self,
         py: Python<'py>,
@@ -3609,7 +3703,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (lon, lat, map_numbers=true, fill_value=-1, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, min_frac=None))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python curvilinear i32 masking signature with wrap, overlap, and parallel options"
+    )]
     fn mask_curvilinear_i32<'py>(
         &self,
         py: Python<'py>,
@@ -3657,7 +3754,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (lon, lat, map_numbers=true, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, min_frac=None))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python curvilinear f64 masking signature with wrap, overlap, and parallel options"
+    )]
     fn mask_curvilinear_f64<'py>(
         &self,
         py: Python<'py>,
@@ -3710,7 +3810,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (lon, lat, map_numbers=true, fill_value=-1, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python unstructured i16 masking signature with wrap, overlap, and parallel options"
+    )]
     fn mask_unstructured_i16<'py>(
         &self,
         py: Python<'py>,
@@ -3771,7 +3874,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (lon, lat, map_numbers=true, fill_value=-1, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python unstructured i32 masking signature with wrap, overlap, and parallel options"
+    )]
     fn mask_unstructured_i32<'py>(
         &self,
         py: Python<'py>,
@@ -3812,7 +3918,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (lon, lat, map_numbers=true, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python unstructured f64 masking signature with wrap, overlap, and parallel options"
+    )]
     fn mask_unstructured_f64<'py>(
         &self,
         py: Python<'py>,
@@ -3871,7 +3980,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (lon, lat, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, min_frac=None))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python curvilinear 3D boolean masking signature with optional bounds and min_frac"
+    )]
     fn mask_curvilinear_3d_bool<'py>(
         &self,
         py: Python<'py>,
@@ -3934,7 +4046,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (lon, lat, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python unstructured 3D boolean masking signature with wrap and parallel options"
+    )]
     fn mask_unstructured_3d_bool<'py>(
         &self,
         py: Python<'py>,
@@ -3977,7 +4092,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (lon, lat, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, min_frac=None))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python active-only curvilinear 3D boolean masking signature"
+    )]
     fn mask_curvilinear_3d_bool_active<'py>(
         &self,
         py: Python<'py>,
@@ -4070,7 +4188,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (lon, lat, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python active-only unstructured 3D boolean masking signature"
+    )]
     fn mask_unstructured_3d_bool_active<'py>(
         &self,
         py: Python<'py>,
@@ -4119,7 +4240,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (nside, nest=true, cell_ids=None, map_numbers=true, fill_value=-1, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python HEALPix i16 masking signature with nside, nest, subset, and overlap options"
+    )]
     fn mask_healpix_i16<'py>(
         &self,
         py: Python<'py>,
@@ -4163,7 +4287,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (nside, nest=true, cell_ids=None, map_numbers=true, fill_value=-1, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python HEALPix i32 masking signature with nside, nest, subset, and overlap options"
+    )]
     fn mask_healpix_i32<'py>(
         &self,
         py: Python<'py>,
@@ -4206,7 +4333,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (nside, nest=true, cell_ids=None, map_numbers=true, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python HEALPix f64 masking signature with nside, nest, subset, and overlap options"
+    )]
     fn mask_healpix_f64<'py>(
         &self,
         py: Python<'py>,
@@ -4248,7 +4378,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (nside, nest=true, cell_ids=None, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python HEALPix 3D boolean masking signature with nside, nest, and subset options"
+    )]
     fn mask_healpix_3d_bool<'py>(
         &self,
         py: Python<'py>,
@@ -4288,7 +4421,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (nside, nest=true, cell_ids=None, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python active-only HEALPix 3D boolean masking signature"
+    )]
     fn mask_healpix_3d_bool_active<'py>(
         &self,
         py: Python<'py>,
@@ -4338,7 +4474,10 @@ impl PyPreparedRegions {
     // -----------------------------------------------------------------------
 
     #[pyo3(signature = (data, lon, lat, weights=None, kind="mean", fractional=false, area_mode="spherical", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, ddof=0, q=None, min_valid_frac=None, parallel=true))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python rectilinear regional reduction signature with data, coords, weights, and stat options"
+    )]
     fn reduce_rectilinear<'py>(
         &self,
         py: Python<'py>,
@@ -4418,7 +4557,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (data, lon, lat, weights=None, kind="mean", area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, ddof=0, q=None, min_valid_frac=None, parallel=true))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python unstructured regional reduction signature with data, coords, weights, and stat options"
+    )]
     fn reduce_unstructured<'py>(
         &self,
         py: Python<'py>,
@@ -4497,7 +4639,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (data, lon, lat, weights=None, kind="mean", area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, ddof=0, q=None, min_valid_frac=None, parallel=true))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python curvilinear regional reduction signature with data, coords, weights, and stat options"
+    )]
     fn reduce_curvilinear<'py>(
         &self,
         py: Python<'py>,
@@ -4586,7 +4731,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (lon, lat, weights=None, fractional=false, cos_lat=false, area_mode="spherical", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, lon_b=None, lat_b=None))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python rectilinear reduction plan compilation signature with bounds, weights, and mask options"
+    )]
     fn compile_rectilinear_plan(
         &self,
         py: Python<'_>,
@@ -4663,7 +4811,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (lon, lat, weights=None, cos_lat=false, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python curvilinear reduction plan compilation signature with bounds, weights, and mask options"
+    )]
     fn compile_curvilinear_plan(
         &self,
         py: Python<'_>,
@@ -4712,7 +4863,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (lon, lat, weights=None, cos_lat=false, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python unstructured reduction plan compilation signature with coords, weights, and mask options"
+    )]
     fn compile_unstructured_plan(
         &self,
         py: Python<'_>,
@@ -4774,7 +4928,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (lon=None, lat=None, lon_b=None, lat_b=None, weights=None, cos_lat=false, use_cell_area=true, area_mode="spherical", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python curvilinear fractional reduction plan compilation signature"
+    )]
     fn compile_curvilinear_frac_plan(
         &self,
         py: Python<'_>,
@@ -4823,7 +4980,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (nside, nest=true, cell_ids=None, weights=None, cos_lat=false, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python HEALPix reduction plan compilation signature with nside, nest, subset, and weights"
+    )]
     fn compile_healpix_plan(
         &self,
         py: Python<'_>,
@@ -4869,7 +5029,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (data, nside, nest=true, cell_ids=None, weights=None, kind="mean", edge_rule="regionmask", use_overlap_resolution=true, ddof=0, q=None, min_valid_frac=None, parallel=true))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python HEALPix regional reduction signature with data, nside, nest, weights, and stat options"
+    )]
     fn reduce_healpix<'py>(
         &self,
         py: Python<'py>,
@@ -4919,7 +5082,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (lon, lat, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, min_frac=None))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python rectilinear 3D bitpacked masking signature"
+    )]
     fn mask_rectilinear_3d_bitpacked<'py>(
         &self,
         py: Python<'py>,
@@ -4966,7 +5132,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (lon, lat, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, min_frac=None))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python active-only rectilinear 3D bitpacked masking signature"
+    )]
     fn mask_rectilinear_3d_bitpacked_active<'py>(
         &self,
         py: Python<'py>,
@@ -5014,7 +5183,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (lon, lat, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, min_frac=None))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python curvilinear 3D bitpacked masking signature"
+    )]
     fn mask_curvilinear_3d_bitpacked<'py>(
         &self,
         py: Python<'py>,
@@ -5070,7 +5242,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (lon, lat, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true, min_frac=None))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python active-only curvilinear 3D bitpacked masking signature"
+    )]
     fn mask_curvilinear_3d_bitpacked_active<'py>(
         &self,
         py: Python<'py>,
@@ -5127,7 +5302,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (lon, lat, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python unstructured 3D bitpacked masking signature"
+    )]
     fn mask_unstructured_3d_bitpacked<'py>(
         &self,
         py: Python<'py>,
@@ -5163,7 +5341,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (lon, lat, area_mode="planar", edge_rule="regionmask", wrap_lon=true, use_overlap_resolution=true, parallel=true))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python active-only unstructured 3D bitpacked masking signature"
+    )]
     fn mask_unstructured_3d_bitpacked_active<'py>(
         &self,
         py: Python<'py>,
@@ -5199,7 +5380,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (nside, nest=true, cell_ids=None, edge_rule="regionmask", use_overlap_resolution=true, parallel=true))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python HEALPix 3D bitpacked masking signature"
+    )]
     fn mask_healpix_3d_bitpacked<'py>(
         &self,
         py: Python<'py>,
@@ -5224,7 +5408,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (nside, nest=true, cell_ids=None, edge_rule="regionmask", use_overlap_resolution=true, parallel=true))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python active-only HEALPix 3D bitpacked masking signature"
+    )]
     fn mask_healpix_3d_bitpacked_active<'py>(
         &self,
         py: Python<'py>,
@@ -5249,7 +5436,10 @@ impl PyPreparedRegions {
     }
 
     #[pyo3(signature = (lons, lats, nearest=false, max_distance_km=None, planar_metric=false, wrap_lon=true, edge_rule="regionmask", use_overlap_resolution=true, map_numbers=true, fill_value=-1, parallel=true))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 method mirrors Python point-in-region and nearest-distance query signature"
+    )]
     fn mask_points_with_distance<'py>(
         &self,
         py: Python<'py>,
@@ -5315,7 +5505,10 @@ impl PyPreparedRegions {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal rectilinear reduction dispatcher forwards prepared inputs, bounds, weights, and statistic flags"
+)]
 fn dispatch_rectilinear_reduce<'py, T: PySampleFloat + numpy::Element>(
     py: Python<'py>,
     prep: &Arc<PreparedRegions>,
@@ -5451,7 +5644,10 @@ fn dispatch_rectilinear_reduce<'py, T: PySampleFloat + numpy::Element>(
     PyArray1::from_vec(py, out_vec).reshape(out_shape)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal unstructured reduction dispatcher forwards prepared inputs, coordinates, weights, and statistic flags"
+)]
 fn dispatch_unstructured_reduce<'py, T: PySampleFloat + numpy::Element>(
     py: Python<'py>,
     prep: &Arc<PreparedRegions>,
@@ -5539,7 +5735,10 @@ fn dispatch_unstructured_reduce<'py, T: PySampleFloat + numpy::Element>(
     PyArray1::from_vec(py, out_vec).reshape(out_shape)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal curvilinear reduction dispatcher forwards prepared inputs, coordinates, bounds, weights, and statistic flags"
+)]
 fn dispatch_curvilinear_reduce<'py, T: PySampleFloat + numpy::Element>(
     py: Python<'py>,
     prep: &Arc<PreparedRegions>,
@@ -5793,7 +5992,10 @@ fn write_arena_as_rmxr_v2(
 
 #[pyfunction]
 #[pyo3(signature = (source_path, output_path, dataset_id, upstream_version="1.0", gcj02_to_wgs84=false, number_col=None, name_col=None, abbrev_col=None, iso_col=None))]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "PyO3 function mirrors Python RMXR pack compiler signature with input path, column overrides, and metadata"
+)]
 fn compile_rmx_pack_from_file(
     py: Python<'_>,
     source_path: &str,
@@ -6245,7 +6447,10 @@ fn arena_from_fgb_path(
 }
 
 trait HaloPyFloat: numpy::Element + Copy + Send + Sync {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "HaloPyFloat trait method mirrors core coastal halo signature across f32 and f64 implementations"
+    )]
     fn fill_halo_core(
         data: &[Self],
         leading_len: usize,
@@ -6259,7 +6464,6 @@ trait HaloPyFloat: numpy::Element + Copy + Send + Sync {
 }
 
 impl HaloPyFloat for f64 {
-    #[allow(clippy::too_many_arguments)]
     fn fill_halo_core(
         data: &[Self],
         leading_len: usize,
@@ -6284,7 +6488,6 @@ impl HaloPyFloat for f64 {
 }
 
 impl HaloPyFloat for f32 {
-    #[allow(clippy::too_many_arguments)]
     fn fill_halo_core(
         data: &[Self],
         leading_len: usize,
