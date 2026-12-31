@@ -542,6 +542,12 @@ def _validate_four_floats(value: Any, name: str) -> tuple[float, float, float, f
     )
 
 
+def _freeze_bbox(bbox: Any) -> Any:
+    """Return a frozen snapshot of *bbox* when supported, else *bbox* as-is."""
+    frozen = getattr(bbox, "frozen", None)
+    return frozen() if callable(frozen) else bbox
+
+
 def _resolve_parent_position(parent: Any, renderer: Any = None) -> Any:
     """Resolve *parent*'s rendered position after locator and aspect adjustments."""
     locator = parent.get_axes_locator() if hasattr(parent, "get_axes_locator") else None
@@ -550,8 +556,12 @@ def _resolve_parent_position(parent: Any, renderer: Any = None) -> Any:
     if callable(apply_aspect):
         apply_aspect(pos)
     elif pos is not None:
-        return pos.frozen()
-    return parent.get_position(original=False).frozen()
+        return _freeze_bbox(pos)
+    try:
+        resolved = parent.get_position(original=False)
+    except TypeError:
+        resolved = parent.get_position()
+    return _freeze_bbox(resolved)
 
 
 class _InsetAxesLocator:
