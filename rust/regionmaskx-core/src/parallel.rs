@@ -3,7 +3,7 @@
 //! All coarse-grained Rayon parallelism across workspace crates routes through the
 //! single `#[inline(never)]` `rayon::join` dispatcher in [`par_for_each_worker`] to avoid
 //! per-caller Rayon iterator monomorphization bloat while maintaining lock-free
-//! `AtomicUsize` work stealing and `O(num_threads)` per-worker scratch buffers.
+//! contiguous binary-split locality and `O(num_threads)` per-worker scratch buffers.
 
 use std::cell::UnsafeCell;
 use std::mem::{self, MaybeUninit};
@@ -196,7 +196,7 @@ impl<T: Send> SendMutPtr<T> {
     #[inline]
     #[expect(
         clippy::mut_from_ref,
-        reason = "each worker exclusively claims a disjoint index range via AtomicUsize"
+        reason = "par_for_each_worker dispatches pairwise-disjoint index ranges across workers"
     )]
     unsafe fn range_mut(&self, start: usize, end: usize) -> &mut [T] {
         debug_assert!(start <= end && end <= self.len);
@@ -280,7 +280,7 @@ struct SlotGuard<T> {
 }
 
 // SAFETY: Each slot `idx` is written strictly once by the single worker that claimed `idx`.
-// `rayon::scope` joins all workers before `into_vec` or `Drop` runs.
+// `rayon::join` joins all workers before `into_vec` or `Drop` runs.
 unsafe impl<T: Send> Sync for SlotGuard<T> {}
 // SAFETY: Owns the `Vec` backing memory exclusively; elements are `Send`.
 unsafe impl<T: Send> Send for SlotGuard<T> {}
