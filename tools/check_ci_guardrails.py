@@ -56,6 +56,7 @@ ALLOW_SAFETY_CLIPPY_RE = re.compile(
     r"cast_sign_loss|cast_possible_wrap"
     r")\b"
 )
+BARE_ALLOW_ATTR_RE = re.compile(r"#!?\[allow\(")
 RUST_MILESTONE_TEST_RE = re.compile(r"\bfn\s+test_(?:phase|audit)")
 PY_MILESTONE_TEST_RE = re.compile(r"\bdef\s+test_(?:phase|audit)")
 INTERNAL_LIB_NAME_RE = re.compile(r"(?:^|_)(?:numpy|np|xarray|xr|dask)(?:_|$)", re.IGNORECASE)
@@ -279,19 +280,52 @@ def scan_roadmap_stage_filenames(root: pathlib.Path) -> list[str]:
     return errors
 
 
+def check_rust_allow_attributes_source(source: str, label: str) -> list[str]:
+    """Reject bare #[allow(...)] attributes in Rust source files."""
+    errors: list[str] = []
+    for lineno, raw_line in enumerate(source.splitlines(), 1):
+        code_part = raw_line.split("//", 1)[0]
+        if BARE_ALLOW_ATTR_RE.search(code_part):
+            errors.append(
+                f"bare #[allow(...)] attribute forbidden in Rust "
+                f'(use #[expect(..., reason = "...")] or fix the site): '
+                f"{label}:{lineno}: {raw_line.strip()}"
+            )
+    return errors
+
+
+def scan_rust_allow_attributes(root: pathlib.Path) -> list[str]:
+    """Enforce #[expect(..., reason = "...")] instead of bare #[allow(...)] across rust/**/*.rs."""
+    errors: list[str] = []
+    for path in _iter_tracked_files(root, ("rust",)):
+        if path.suffix != ".rs":
+            continue
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        rel = path.relative_to(root).as_posix()
+        errors.extend(check_rust_allow_attributes_source(text, rel))
+    return errors
+
+
 def check_diff_added_line(path_str: str, lineno: str, line: str) -> str | None:
-    """Validate one newly added PR-diff line against dead_code, privacy, and milestone rules."""
+    """Validate one newly added PR-diff line against dead_code, bare allow, privacy, and milestone rules."""
     if not path_str.endswith("with_ramdisk.sh") and not path_str.endswith("update_region_packs.py"):
         for prefix in LOCAL_PATH_PREFIXES:
             if prefix in line:
                 return f"local path leak in PR diff: {path_str}:{lineno}: {line.strip()}"
     if path_str.startswith("rust/") and path_str.endswith(".rs"):
-        if DEAD_CODE_RE.search(line):
+        code_part = line.split("//", 1)[0]
+        if DEAD_CODE_RE.search(code_part):
             return f"new #[allow(dead_code)] in PR diff: {path_str}:{lineno}: {line.strip()}"
-        if ALLOW_SAFETY_CLIPPY_RE.search(line):
+        if ALLOW_SAFETY_CLIPPY_RE.search(code_part):
             return (
                 f"new bare #[allow(clippy::...)] safety suppression in PR diff "
                 f'(fix the site or use #[expect(clippy::..., reason = "...")]): '
+                f"{path_str}:{lineno}: {line.strip()}"
+            )
+        if BARE_ALLOW_ATTR_RE.search(code_part):
+            return (
+                f"new bare #[allow(...)] attribute in PR diff "
+                f'(fix the site or use #[expect(..., reason = "...")]): '
                 f"{path_str}:{lineno}: {line.strip()}"
             )
         if RUST_MILESTONE_TEST_RE.search(line):
@@ -1292,6 +1326,7 @@ def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     errors.extend(scan_internal_lib_helper_names(root))
     errors.extend(scan_test_filename_issue_suffixes(root))
     errors.extend(scan_roadmap_stage_filenames(root))
+    errors.extend(scan_rust_allow_attributes(root))
     errors.extend(scan_workflow_pinning(root))
     errors.extend(scan_pyproject_sdist(root))
     errors.extend(scan_sdist_workflow(root))

@@ -1265,7 +1265,10 @@ fn pick_row_str(row_vals: &HashMap<&str, Option<String>>, keys: &[&str]) -> Opti
     None
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Arrow C Data batch ingestion passes explicit metadata column overrides and mutable output accumulators"
+)]
 fn ingest_arrow_batch(
     schema: &ArrowSchema,
     array: &ArrowArray,
@@ -1408,21 +1411,12 @@ fn ingest_arrow_batch(
 // Public PyO3 entry points
 // ---------------------------------------------------------------------------
 
-/// Ingests a Python GeoArrow / Arrow object (`__arrow_c_array__`, `__arrow_c_stream__`,
-/// `(arrow_schema, arrow_array)` capsule tuple, or `arrow_array_stream` capsule) into a
-/// [`RegionArena`], returning `(arena, crs, metadata_columns)`.
-#[allow(dead_code)]
-pub fn arena_from_geoarrow_py(
-    py: Python<'_>,
-    obj: &Bound<'_, PyAny>,
-    geom_col: Option<&str>,
-) -> PyResult<(RegionArena, Option<String>, MetadataColumns)> {
-    arena_from_geoarrow_py_with_cols(py, obj, geom_col, None, None, None, None, false)
-}
-
 /// Ingests a Python GeoArrow / Arrow object with explicit metadata column overrides and
 /// optional GCJ-02 to WGS-84 coordinate conversion.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "PyO3 GeoArrow ingestion entry point mirrors Python metadata column override and GCJ-02 parameters"
+)]
 pub fn arena_from_geoarrow_py_with_cols(
     _py: Python<'_>,
     obj: &Bound<'_, PyAny>,

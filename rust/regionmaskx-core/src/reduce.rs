@@ -305,7 +305,10 @@ impl MultiAccum {
 }
 
 /// Evaluates all requested `kinds` from a finished single-pass `MultiAccum` (and pre-sorted samples if any).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "multi-stat slice finalizer takes accumulator, sorted samples, quantile specs, ddof, and output slices"
+)]
 pub fn finalize_multi_slice(
     acc: &MultiAccum,
     sorted_samples: &[(f64, f64)],
@@ -1168,7 +1171,10 @@ impl ReductionPlan {
     }
 
     /// Builds a sparse reduction plan over a 1D rectilinear grid with optional explicit bounds.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "ReductionPlan rectilinear builder preserves flat grid coordinates, optional bounds, weights, and mask options"
+    )]
     pub fn build_rectilinear_with_bounds(
         regions: &PreparedRegions,
         lon: &[f64],
@@ -1499,7 +1505,10 @@ impl ReductionPlan {
     ///   (`frac * quad_area` in `opts.area_mode`), multiplied by optional user `weights`.
     /// - When `use_cell_area` is `false`, cell weights use `frac * user_w * cos(center_lat)`
     ///   (if `cos_lat` is `true`) or `frac * user_w`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "ReductionPlan curvilinear fractional builder preserves flat corner bounds, shape, weights, and mask options"
+    )]
     pub fn build_curvilinear_frac(
         regions: &PreparedRegions,
         lon_b: &[f64],
@@ -3581,7 +3590,10 @@ pub fn healpix_cell_area_km2(nside: u64) -> Result<f64, CoreError> {
 }
 
 /// Computes `(leading_len, n_regions)` regional reduction values directly from raw `(leading, lat, lon)` `f64` data.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public f64 rectilinear reduction API preserves flat data, grid coordinates, weights, and reduction flags"
+)]
 pub fn reduce_rectilinear_f64(
     regions: &PreparedRegions,
     data: &[f64],
@@ -3598,7 +3610,10 @@ pub fn reduce_rectilinear_f64(
 }
 
 /// Computes `(leading_len, n_regions)` regional reduction values directly from raw `(leading, lat, lon)` `f32` data.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public f32 rectilinear reduction API preserves flat data, grid coordinates, weights, and reduction flags"
+)]
 pub fn reduce_rectilinear_f32(
     regions: &PreparedRegions,
     data: &[f32],

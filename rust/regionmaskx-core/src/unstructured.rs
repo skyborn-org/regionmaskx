@@ -531,7 +531,10 @@ pub fn mask_curvilinear_i32(
 
 /// Evaluates a single `8x8` tile into `strip_out` (relative row base `0..rows_in_strip`)
 /// for pre-filtered `tile_parts`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "8x8 curvilinear tile evaluator passes flat coordinate slices, tile bounds, scratch buffer, and output strip"
+)]
 fn eval_curvilinear_3d_tile_for_parts(
     spatial: &RegionSpatialIndex,
     tile_parts: &[u32],
@@ -685,7 +688,10 @@ pub(crate) struct CurvilinearTileGrid<'a> {
 
 /// Shared 3D curvilinear strip scheduling and Rayon/serial dispatch for both boolean and
 /// fractional masks.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "curvilinear 3D strip dispatcher passes regions, tile grid, mask options, subset, output buffer, zero fill, parallel threshold, and closures"
+)]
 pub(crate) fn dispatch_curvilinear_3d_strips<Out, Scratch, InitScratch, EvalTile>(
     regions: &PreparedRegions,
     grid: &CurvilinearTileGrid<'_>,
@@ -1236,7 +1242,10 @@ pub(crate) fn precompute_curvilinear_center_tiles(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "curvilinear tile hit probe passes flat coordinate slices, tile bounds, options, and scratch buffer"
+)]
 fn curvilinear_tile_any_hit(
     spatial: &RegionSpatialIndex,
     tile_parts: &[u32],

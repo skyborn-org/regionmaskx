@@ -124,7 +124,6 @@ fn union_bbox(a: Option<BBox>, b: BBox) -> BBox {
 
 /// Appends one logical region (with one or more `RawPart`s) into `arena`,
 /// automatically repairing messy real-world ring topology unless disabled for pre-validated archives.
-#[allow(clippy::too_many_arguments)]
 pub fn push_region_parts(
     arena: &mut RegionArena,
     number: i32,
@@ -146,7 +145,10 @@ pub fn push_region_parts(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal region arena builder takes flat metadata fields, parts, and coordinate/topology flags"
+)]
 fn push_region_parts_inner(
     arena: &mut RegionArena,
     number: i32,

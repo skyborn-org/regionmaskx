@@ -118,7 +118,10 @@ fn fill_halo_cell<T: HaloFloat>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "2D coastal halo fill kernel takes explicit src/dst slices, grid dimensions, and boundary flags"
+)]
 fn fill_halo_slice<T: HaloFloat>(
     src: &[T],
     dst: &mut [T],
@@ -162,7 +165,10 @@ fn fill_halo_slice<T: HaloFloat>(
     dst.copy_from_slice(final_buf);
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "generic coastal halo implementation takes explicit grid dimensions, iteration count, and connectivity flags"
+)]
 fn fill_coastal_halo_impl<T: HaloFloat>(
     data: &[T],
     leading_len: usize,
@@ -235,7 +241,10 @@ fn fill_coastal_halo_impl<T: HaloFloat>(
 
 /// Extrapolates finite coastal grid values outward by `iterations` grid-cell rings into `NaN`
 /// cells using 4- or 8-connected inverse-distance neighbor averaging (`f64`).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public f64 coastal halo API preserves flat data, grid dimensions, and halo fill parameters"
+)]
 pub fn fill_coastal_halo_f64(
     data: &[f64],
     leading_len: usize,
@@ -260,7 +269,10 @@ pub fn fill_coastal_halo_f64(
 
 /// Extrapolates finite coastal grid values outward by `iterations` grid-cell rings into `NaN`
 /// cells using 4- or 8-connected inverse-distance neighbor averaging (`f32`).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public f32 coastal halo API preserves flat data, grid dimensions, and halo fill parameters"
+)]
 pub fn fill_coastal_halo_f32(
     data: &[f32],
     leading_len: usize,

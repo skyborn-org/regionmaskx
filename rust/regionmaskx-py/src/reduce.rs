@@ -243,7 +243,10 @@ fn finalize_reduction(
 }
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "strided argmin/argmax kernel passes raw data pointer, layout strides, region indices, and min_valid_fraction parameters"
+)]
 fn reduce_region_arg_extrema_strided<T: SampleFloat>(
     plan: &ReductionPlan,
     base_ptr: SendConstPtr<T>,
@@ -295,7 +298,10 @@ fn reduce_region_arg_extrema_strided<T: SampleFloat>(
 }
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "parallel strided argmin/argmax kernel passes raw data pointer, layout strides, region indices, and output slices"
+)]
 fn reduce_region_arg_extrema_strided_par<T: SampleFloat>(
     plan: &ReductionPlan,
     base_ptr: SendConstPtr<T>,
@@ -407,7 +413,10 @@ fn reduce_region_raw_strided<T: SampleFloat>(
 }
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "strided weighted reduction kernel passes raw data pointer, layout strides, plan weights, statistic kind, and ddof/quantile config"
+)]
 fn reduce_region_kind_strided<T: SampleFloat>(
     plan: &ReductionPlan,
     base_ptr: SendConstPtr<T>,
@@ -612,7 +621,10 @@ fn reduce_region_raw_strided_par<T: SampleFloat>(
 }
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "parallel strided weighted reduction kernel passes raw data pointer, layout strides, plan weights, statistic kind, and output buffer"
+)]
 fn reduce_region_kind_strided_par<T: SampleFloat>(
     plan: &ReductionPlan,
     base_ptr: SendConstPtr<T>,
@@ -1430,7 +1442,10 @@ pub fn unstructured_spatial_offsets(plan: &ReductionPlan, s_cell: isize) -> Vec<
 }
 
 /// Reduces contiguous `f64` `data` of shape `(leading_len, n_lat, n_lon)` over rectilinear grids.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "f64 rectilinear reduction slice wrapper forwards regions, data, grid coordinates, weights, and reduction flags to core"
+)]
 pub fn reduce_rectilinear_f64_slice(
     regions: &PreparedRegions,
     data: &[f64],
@@ -1455,7 +1470,10 @@ pub fn reduce_rectilinear_f64_slice(
 }
 
 /// Computes `min_valid_frac`-gated rectilinear reductions on `f64` input.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "f64 rectilinear reduction slice wrapper forwards regions, data, grid coordinates, weights, min_valid_fraction, and flags to core"
+)]
 pub fn reduce_rectilinear_f64_slice_mvf(
     regions: &PreparedRegions,
     data: &[f64],
@@ -1476,7 +1494,10 @@ pub fn reduce_rectilinear_f64_slice_mvf(
 }
 
 /// Computes `min_valid_frac`-gated rectilinear reductions on `f32` input.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "f32 rectilinear reduction slice wrapper forwards regions, data, grid coordinates, weights, min_valid_fraction, and flags to core"
+)]
 pub fn reduce_rectilinear_f32_slice_mvf(
     regions: &PreparedRegions,
     data: &[f32],
@@ -1497,7 +1518,10 @@ pub fn reduce_rectilinear_f32_slice_mvf(
 }
 
 /// Reduces contiguous `f32` `data` of shape `(leading_len, n_lat, n_lon)` directly using `f64` accumulators.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "f32 rectilinear reduction slice wrapper forwards regions, data, grid coordinates, weights, and reduction flags to core"
+)]
 pub fn reduce_rectilinear_f32_slice(
     regions: &PreparedRegions,
     data: &[f32],

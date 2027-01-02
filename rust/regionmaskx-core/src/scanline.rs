@@ -179,7 +179,10 @@ fn sort_and_dedup_tail(vec: &mut Vec<u32>, start: usize) {
 
 /// Exact Liang–Barsky segment-AABB intersection test against closed box `[x0, x1] × [y0, y1]`.
 #[inline]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Liang-Barsky segment/AABB intersection predicate takes scalar endpoints and box bounds directly on the hot path"
+)]
 pub(crate) fn segment_intersects_aabb(
     ax: f64,
     ay: f64,
@@ -536,7 +539,10 @@ pub(crate) fn compute_region_ranks(regions: &PreparedRegions, opts: MaskOptions)
 
 /// Evaluates scanline hits for a single `part` on latitude row `y`, invoking `mark_col(col)`
 /// for every matching column on `lon_axis`. Uses zero heap allocations inside the call.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "rectilinear scanline row kernel passes explicit part, row latitude, grid longitudes, periodic shifts, and scratch crossings"
+)]
 fn scanline_row_part<F: FnMut(usize)>(
     spatial: &RegionSpatialIndex,
     part: &PreparedPart,
@@ -681,7 +687,10 @@ fn scanline_row_part<F: FnMut(usize)>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "polar exterior bit-fill helper passes part, ring range, grid longitudes, shifts, crossings, and output bitset"
+)]
 fn fill_polar_exterior_bits(
     spatial: &RegionSpatialIndex,
     part: &PreparedPart,
@@ -829,7 +838,10 @@ fn mark_polar_exterior_inclusive_bits(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "periodic scanline ring kernel passes part, ring range, latitude, grid longitudes, shifts, crossings, and output bitset"
+)]
 fn apply_periodic_rings_scanline(
     spatial: &RegionSpatialIndex,
     part: &PreparedPart,
@@ -893,7 +905,10 @@ fn apply_periodic_rings_scanline(
 /// Visits every `(row, col)` cell whose inferred AABB intersects any physical edge of `part`,
 /// skipping paired artificial vertical cut-seam edges, polar closure edges, and sloped polar
 /// seam jumps. Stops early and returns `true` when `visit` returns `true`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "all-touched cell visitor passes spatial index, part, cell edges, ordering flags, options, and hit callback"
+)]
 fn visit_all_touched_part_cells<F: FnMut(usize, usize) -> bool>(
     spatial: &RegionSpatialIndex,
     part: &PreparedPart,
@@ -944,7 +959,10 @@ fn visit_all_touched_part_cells<F: FnMut(usize, usize) -> bool>(
 }
 
 /// Marks cells touched by any physical edge of `part` for `EdgeRule::AllTouched` on a rectilinear grid.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "all-touched edge rasterizer passes spatial index, part, cell edges, ordering flags, periodic shift, and emit callback"
+)]
 fn mark_all_touched_part_edges<F: FnMut(usize, usize)>(
     spatial: &RegionSpatialIndex,
     part: &PreparedPart,
@@ -1533,7 +1551,10 @@ struct AllTouchedGrid {
     lat_asc: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "scanline row hit probe passes spatial index, part, row latitude, grid longitudes, shifts, options, and scratch crossings"
+)]
 fn scanline_row_part_hits_any(
     spatial: &RegionSpatialIndex,
     part: &PreparedPart,
@@ -1642,7 +1663,6 @@ fn scanline_row_part_hits_any(
     hit
 }
 
-#[allow(clippy::too_many_arguments)]
 fn all_touched_part_hits_any(
     spatial: &RegionSpatialIndex,
     part: &PreparedPart,
