@@ -194,6 +194,7 @@ def test_fast_verify_hygiene_and_rust_quality_match_ci():
     assert any(
         "tools/check_ci_guardrails.py" in cmd and "--cpd --cpd-threshold 2.0" in cmd for cmd in hygiene_cmds
     )
+    assert all("--base-ref" not in cmd for cmd in hygiene_cmds)
 
     rust_cmds = [spec.format_display() for spec in fast_verify.build_rust_quality_commands()]
     assert any(cmd == "cargo fmt --all -- --check" for cmd in rust_cmds)
@@ -204,6 +205,26 @@ def test_fast_verify_hygiene_and_rust_quality_match_ci():
     )
     assert any("--all-features --all-targets" in cmd for cmd in rust_cmds)
     assert any("--no-default-features --lib --bins" in cmd for cmd in rust_cmds)
+
+
+def test_hygiene_base_ref_forwarding_and_ci_non_pr_fallback():
+    def _guardrail_argv(base_ref: str) -> tuple[str, ...]:
+        specs = fast_verify.build_hygiene_commands(base_ref=base_ref, include_actionlint=False)
+        return next(spec.argv for spec in specs if "tools/check_ci_guardrails.py" in spec.argv)
+
+    head_argv = _guardrail_argv("HEAD")
+    assert head_argv[head_argv.index("--base-ref") + 1] == "HEAD"
+    assert "--base-ref" not in _guardrail_argv("")
+    assert "--base-ref" not in _guardrail_argv("refs/heads/nonexistent-base-ref-check")
+
+    ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    hygiene_block = ci_text.split("\n  hygiene-check:\n", 1)[1].split("\n  docs-build:\n", 1)[0]
+    assert "BEFORE_SHA: ${{ github.event.before }}" in hygiene_block
+    assert 'BASE="origin/${BASE_REF}"' in hygiene_block
+    assert 'BASE="${BEFORE_SHA}"' in hygiene_block
+    assert 'BASE="HEAD~1"' in hygiene_block
+    assert 'git rev-parse --verify --quiet "${BASE}"' in hygiene_block
+    assert 'ARGS+=(--base-ref "${BASE}")' in hygiene_block
 
 
 def test_workflow_hardening_guardrails():

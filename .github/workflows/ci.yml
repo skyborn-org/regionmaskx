@@ -488,11 +488,23 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
         run: |
           set -euo pipefail
+          ZERO_SHA="0000000000000000000000000000000000000000"
+          if [ "${EVENT_NAME}" = "pull_request" ] && [ -n "${BASE_REF}" ]; then
+            BASE="origin/${BASE_REF}"
+          elif [ "${EVENT_NAME}" = "push" ] \
+            && [ -n "${BEFORE_SHA}" ] \
+            && [ "${BEFORE_SHA}" != "${ZERO_SHA}" ] \
+            && git rev-parse --verify --quiet "${BEFORE_SHA}^{commit}" >/dev/null; then
+            BASE="${BEFORE_SHA}"
+          else
+            BASE="HEAD~1"
+          fi
           ARGS=(--hygiene --require-actionlint --cpd-summary "$GITHUB_STEP_SUMMARY")
-          if [ "${EVENT_NAME}" = "pull_request" ] && [ -n "${BASE_REF}" ] && git rev-parse --verify "origin/${BASE_REF}" >/dev/null 2>&1; then
-            ARGS+=(--base-ref "origin/${BASE_REF}")
+          if git rev-parse --verify --quiet "${BASE}" >/dev/null; then
+            ARGS+=(--base-ref "${BASE}")
           else
             ARGS+=(--base-ref "")
           fi
