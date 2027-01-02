@@ -28,7 +28,7 @@
 
   <!-- Stage 2: Scanline / Sutherland-Hodgman / HEALPix Quadtree -->
   <rect x="260" y="64" width="204" height="148" rx="8" fill="#0D4F8B" stroke="#0D4F8B" stroke-width="1.4"/>
-  <text x="362" y="92" text-anchor="middle" font-family="Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#F4A82C">STAGE 02</text>
+  <text x="362" y="92" text-anchor="middle" font-family="Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#F9C34E">STAGE 02</text>
   <text x="362" y="122" text-anchor="middle" font-family="'Helvetica Neue', Arial, sans-serif" font-size="15.5" font-weight="600" fill="#F8FAFC">Spatial Engines</text>
   <text x="362" y="150" text-anchor="middle" font-family="Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#BAE6FD">Scanline · Suth–Hodgman</text>
   <text x="362" y="170" text-anchor="middle" font-family="Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#BAE6FD">HEALPix Quadtree · 8×8 Tile</text>
