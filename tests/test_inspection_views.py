@@ -127,3 +127,33 @@ def test_defined_regions_repr_html() -> None:
     assert "giorgi" in html_out
     assert "ar6" in html_out
     assert "natural_earth" in html_out
+
+
+def test_repr_html_contrast_tokens_and_scroll_wrapper() -> None:
+    from regionmaskx._repr import render_html_card
+
+    html_out = render_html_card(
+        "regionmaskx.Regions",
+        fields=[("crs", "EPSG:4326")],
+        sections=[
+            (
+                "Regions (1)",
+                ("#", "abbrev", "name"),
+                [[(0, True), ("R0", True), ("Region 0", False)]],
+                1,
+                "regions",
+            )
+        ],
+    )
+    assert "color-scheme: light dark;" in html_out
+    assert "rgba(128, 128, 128, 0.9)" not in html_out
+    assert "rgba(128, 128, 128, 0.85)" not in html_out
+    assert "light-dark(#525252, #b8b8b8)" in html_out
+    assert "@media (prefers-color-scheme: dark)" in html_out
+    assert ".rmx-table-wrap:focus-visible" in html_out
+    assert (
+        "<div class='rmx-table-wrap' tabindex='0' role='region' aria-label='Regions (1)'>"
+        "<table class='rmx-table'><thead><tr>"
+        "<th scope='col'>#</th><th scope='col'>abbrev</th><th scope='col'>name</th>"
+        "</tr></thead>"
+    ) in html_out

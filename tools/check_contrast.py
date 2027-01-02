@@ -11,6 +11,7 @@ Checks:
   interactive button/badge fill pairs (``--app``, ``--teal``, ``--st-candidate``).
 - Scoped CSS guardrails in ``docs/styles.css`` and ``docs/atlas.html`` (no
   duplicated theme blocks, no hardcoded white button text over adaptive fills,
+  no ``opacity < 1`` on ``.ruler-anchor`` or contrast-checked text token rules,
   ``#contrast-toggle`` active/hover specificity, ``.wing-tab.is-active
   .wing-tab__code``, ``.pill-btn .pill-cnt``) and cross-page ``localStorage``
   contrast key consistency.
@@ -22,6 +23,7 @@ import argparse
 import pathlib
 import re
 import sys
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -29,6 +31,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 NORMAL_TEXT_MIN_RATIO = 4.5
 HIGH_CONTRAST_MIN_RATIO = 7.0
 FOCUS_RING_MIN_RATIO = 3.0
+NON_TEXT_MIN_RATIO = 3.0
 
 RGBA = tuple[float, float, float, float]
 RGB = tuple[float, float, float]
@@ -39,6 +42,9 @@ TOKEN_RE = re.compile(r"(--[a-zA-Z0-9_-]+)\s*:\s*([^;]+);")
 PROP_RE = re.compile(r"([a-zA-Z0-9_-]+)\s*:\s*([^;]+);")
 COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 CSS_RULE_RE = re.compile(r"([^{}]+)\{([^{}]*)\}")
+RULER_ANCHOR_SEL_RE = re.compile(r"\.ruler-anchor(?![a-zA-Z0-9_-])")
+OPACITY_DECL_RE = re.compile(r"(?:^|[\s;])opacity\s*:\s*([^;]+)", re.IGNORECASE)
+COLOR_TOKEN_RE = re.compile(r"(?:^|[\s;])color\s*:\s*var\(\s*(--[a-zA-Z0-9_-]+)\b")
 CONTRAST_STORAGE_KEY_RE = re.compile(
     r"localStorage\.(?:getItem|setItem)\(\s*['\"]([^'\"]*contrast[^'\"]*)['\"]"
 )
@@ -546,6 +552,67 @@ def _check_hardcoded_white_on_adaptive_fills(source: str, text: str) -> list[Con
     return failures
 
 
+def _parse_opacity_value(raw_value: str) -> float | None:
+    """Parse a CSS opacity declaration value into a float in [0, 1+], or None."""
+    cleaned = re.sub(r"\s*!important\s*$", "", raw_value.strip(), flags=re.IGNORECASE).strip()
+    if not cleaned:
+        return None
+    try:
+        if cleaned.endswith("%"):
+            return float(cleaned[:-1].strip()) / 100.0
+        return float(cleaned)
+    except ValueError:
+        return None
+
+
+def _check_text_opacity_guardrails(source: str, text: str) -> list[ContrastFailure]:
+    """Reject opacity < 1 on .ruler-anchor and contrast-checked text token rules."""
+    failures: list[ContrastFailure] = []
+    clean = COMMENT_RE.sub("", text)
+    surface_tokens = frozenset(SURFACE_TEXT_TOKENS)
+
+    for match in CSS_RULE_RE.finditer(clean):
+        selector = " ".join(match.group(1).split())
+        body = match.group(2)
+        opacity_val: float | None = None
+        for op_match in OPACITY_DECL_RE.finditer(body):
+            parsed = _parse_opacity_value(op_match.group(1))
+            if parsed is not None:
+                opacity_val = parsed
+        if opacity_val is None or opacity_val >= 1.0:
+            continue
+
+        if RULER_ANCHOR_SEL_RE.search(selector):
+            failures.append(
+                ContrastFailure(
+                    source=source,
+                    label=selector[:60],
+                    ratio=0.0,
+                    minimum=NORMAL_TEXT_MIN_RATIO,
+                    detail=f"Opacity {opacity_val:g} < 1 on .ruler-anchor reduces text contrast; remove opacity reduction",
+                )
+            )
+            continue
+
+        if opacity_val <= 0.0:
+            continue
+
+        color_match = COLOR_TOKEN_RE.search(body)
+        if color_match is not None and color_match.group(1) in surface_tokens:
+            token = color_match.group(1)
+            failures.append(
+                ContrastFailure(
+                    source=source,
+                    label=selector[:60],
+                    ratio=0.0,
+                    minimum=NORMAL_TEXT_MIN_RATIO,
+                    detail=f"Opacity {opacity_val:g} < 1 paired with color: var({token}) reduces effective contrast",
+                )
+            )
+
+    return failures
+
+
 def check_css_text(
     source: str,
     text: str,
@@ -722,6 +789,7 @@ def _check_docs_integration(repo_root: pathlib.Path) -> tuple[int, list[Contrast
                 )
             )
         failures.extend(_check_hardcoded_white_on_adaptive_fills(rel_str, css_text))
+        failures.extend(_check_text_opacity_guardrails(rel_str, css_text))
         if rel == "atlas.html":
             failures.extend(_check_atlas_selectors(rel_str, css_text))
 
@@ -1072,10 +1140,291 @@ def check_reference_a11y_css(source: str, css_text: str) -> list[ContrastFailure
     return failures
 
 
-def run_repo_checks(repo_root: pathlib.Path) -> tuple[int, list[ContrastFailure]]:
-    """Run all applicable documentation CSS contrast checks for a repository."""
+SVG_SKIP_CONTAINERS = frozenset({"defs", "clipPath", "mask", "pattern", "marker"})
+
+
+@dataclass(frozen=True)
+class _SvgRect:
+    x: float
+    y: float
+    width: float
+    height: float
+    fill_raw: str
+    rgba: RGBA
+    rgb: RGB
+
+    def contains(self, px: float, py: float) -> bool:
+        return self.x <= px <= self.x + self.width and self.y <= py <= self.y + self.height
+
+
+def _svg_local_tag(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1] if "}" in tag else tag
+
+
+def _parse_svg_number(value: str | None, default: float = 0.0) -> float:
+    if value is None:
+        return default
+    cleaned = value.strip()
+    if cleaned.endswith("px"):
+        cleaned = cleaned[:-2].strip()
+    try:
+        return float(cleaned)
+    except ValueError:
+        return default
+
+
+def _parse_svg_dimensions(root: ET.Element) -> tuple[float, float]:
+    view_box = root.attrib.get("viewBox")
+    if view_box:
+        parts = [p for p in re.split(r"[\s,]+", view_box.strip()) if p]
+        if len(parts) == 4:
+            return (_parse_svg_number(parts[2]), _parse_svg_number(parts[3]))
+    return (
+        _parse_svg_number(root.attrib.get("width")),
+        _parse_svg_number(root.attrib.get("height")),
+    )
+
+
+def _resolve_svg_fill_rgba(
+    elem: ET.Element,
+    *,
+    inherited_fill: str | None = None,
+    inherited_fill_opacity: float = 1.0,
+    inherited_opacity: float = 1.0,
+) -> tuple[str, RGBA] | None:
+    fill_raw = elem.attrib.get("fill")
+    if fill_raw is None:
+        fill_raw = inherited_fill
+    if not fill_raw:
+        return None
+    cleaned = fill_raw.strip()
+    if cleaned.lower() == "none" or cleaned.lower().startswith("url("):
+        return None
+    parsed = parse_color(cleaned)
+    if parsed is None:
+        return None
+    fill_opacity = (
+        _parse_svg_number(elem.attrib["fill-opacity"], 1.0)
+        if "fill-opacity" in elem.attrib
+        else inherited_fill_opacity
+    )
+    elem_opacity = _parse_svg_number(elem.attrib.get("opacity"), 1.0) * inherited_opacity
+    alpha = max(0.0, min(1.0, parsed[3] * fill_opacity * elem_opacity))
+    return (cleaned, (parsed[0], parsed[1], parsed[2], alpha))
+
+
+def _walk_svg_elements(
+    elem: ET.Element,
+    rects_out: list[tuple[int, ET.Element]],
+    texts_out: list[tuple[int, ET.Element]],
+    counter: list[int],
+) -> None:
+    tag = _svg_local_tag(elem.tag)
+    if tag in SVG_SKIP_CONTAINERS:
+        return
+    idx = counter[0]
+    counter[0] += 1
+    if tag == "rect":
+        rects_out.append((idx, elem))
+    elif tag == "text":
+        texts_out.append((idx, elem))
+        return
+    for child in elem:
+        _walk_svg_elements(child, rects_out, texts_out, counter)
+
+
+def check_svg_text(source: str, svg_text: str) -> list[ContrastFailure]:
+    """Audit WCAG 2.2 SC 1.4.3 text (>= 4.5:1) and SC 1.4.11 bar/swatch (>= 3.0:1) contrast in an SVG."""
+    try:
+        root = ET.fromstring(svg_text)
+    except ET.ParseError as exc:
+        return [
+            ContrastFailure(
+                source=source,
+                label="svg-xml",
+                ratio=0.0,
+                minimum=NORMAL_TEXT_MIN_RATIO,
+                detail=f"Invalid SVG XML: {exc}",
+            )
+        ]
+
+    vb_w, vb_h = _parse_svg_dimensions(root)
+    raw_rects: list[tuple[int, ET.Element]] = []
+    raw_texts: list[tuple[int, ET.Element]] = []
+    _walk_svg_elements(root, raw_rects, raw_texts, [0])
+
+    # Identify the opaque canvas plate <rect> covering >= 90% of the SVG viewBox.
+    canvas_rect: _SvgRect | None = None
+    canvas_idx: int = -1
+    for idx, rect_el in raw_rects:
+        rw = _parse_svg_number(rect_el.attrib.get("width"))
+        rh = _parse_svg_number(rect_el.attrib.get("height"))
+        if vb_w > 0 and vb_h > 0 and rw >= 0.9 * vb_w and rh >= 0.9 * vb_h:
+            resolved = _resolve_svg_fill_rgba(rect_el)
+            if resolved is not None:
+                fill_raw, rgba = resolved
+                rgb: RGB = (rgba[0], rgba[1], rgba[2])
+                canvas_rect = _SvgRect(
+                    x=_parse_svg_number(rect_el.attrib.get("x")),
+                    y=_parse_svg_number(rect_el.attrib.get("y")),
+                    width=rw,
+                    height=rh,
+                    fill_raw=fill_raw,
+                    rgba=rgba,
+                    rgb=rgb,
+                )
+                canvas_idx = idx
+                break
+
+    if canvas_rect is None:
+        # Transparent logos/wordmarks have no self-contained canvas plate.
+        return []
+
+    # Build painter-ordered list of all solid-fill <rect> elements.
+    rects: list[tuple[int, _SvgRect]] = []
+    for idx, rect_el in raw_rects:
+        resolved = _resolve_svg_fill_rgba(rect_el)
+        if resolved is None:
+            continue
+        fill_raw, rgba = resolved
+        rx = _parse_svg_number(rect_el.attrib.get("x"))
+        ry = _parse_svg_number(rect_el.attrib.get("y"))
+        rw = _parse_svg_number(rect_el.attrib.get("width"))
+        rh = _parse_svg_number(rect_el.attrib.get("height"))
+        cx = rx + rw / 2.0
+        cy = ry + rh / 2.0
+        parent_bg = canvas_rect.rgb
+        for prev_idx, prev_rect in rects:
+            if prev_idx < idx and prev_rect.contains(cx, cy):
+                parent_bg = prev_rect.rgb
+        effective_rgb = composite(rgba, parent_bg)
+        rects.append(
+            (
+                idx,
+                _SvgRect(
+                    x=rx,
+                    y=ry,
+                    width=rw,
+                    height=rh,
+                    fill_raw=fill_raw,
+                    rgba=rgba,
+                    rgb=effective_rgb,
+                ),
+            )
+        )
+
+    failures: list[ContrastFailure] = []
+    text_points: list[tuple[float, float]] = []
+
+    # 1. Audit all <text> and <tspan> elements against their containing <rect> surface (SC 1.4.3 >= 4.5:1).
+    for text_idx, text_el in raw_texts:
+        tx = _parse_svg_number(text_el.attrib.get("x"))
+        ty = _parse_svg_number(text_el.attrib.get("y"))
+        text_points.append((tx, ty))
+
+        surface = canvas_rect
+        for rect_idx, rect_obj in rects:
+            if rect_idx < text_idx and rect_obj.contains(tx, ty):
+                surface = rect_obj
+
+        parent_fill = text_el.attrib.get("fill")
+        parent_fill_opacity = _parse_svg_number(text_el.attrib.get("fill-opacity"), 1.0)
+        parent_opacity = _parse_svg_number(text_el.attrib.get("opacity"), 1.0)
+
+        direct_chunks = [text_el.text or ""]
+        tspans = [child for child in text_el if _svg_local_tag(child.tag) == "tspan"]
+        for child in tspans:
+            if child.tail:
+                direct_chunks.append(child.tail)
+        direct_text = " ".join("".join(direct_chunks).split())
+
+        if direct_text:
+            resolved = _resolve_svg_fill_rgba(text_el)
+            if resolved is not None:
+                fill_raw, rgba = resolved
+                ratio = contrast_ratio(composite(rgba, surface.rgb), surface.rgb)
+                if ratio < NORMAL_TEXT_MIN_RATIO:
+                    snippet = direct_text[:40]
+                    failures.append(
+                        ContrastFailure(
+                            source=source,
+                            label=f"[svg/text] {snippet!r}",
+                            ratio=ratio,
+                            minimum=NORMAL_TEXT_MIN_RATIO,
+                            detail=f"fill={fill_raw} alpha={rgba[3]:.2f} on {surface.fill_raw}",
+                        )
+                    )
+
+        for tspan in tspans:
+            tspan_text = " ".join("".join(tspan.itertext()).split())
+            if not tspan_text:
+                continue
+            resolved_ts = _resolve_svg_fill_rgba(
+                tspan,
+                inherited_fill=parent_fill,
+                inherited_fill_opacity=parent_fill_opacity,
+                inherited_opacity=parent_opacity,
+            )
+            if resolved_ts is not None:
+                ts_fill_raw, ts_rgba = resolved_ts
+                ratio = contrast_ratio(composite(ts_rgba, surface.rgb), surface.rgb)
+                if ratio < NORMAL_TEXT_MIN_RATIO:
+                    snippet = tspan_text[:40]
+                    failures.append(
+                        ContrastFailure(
+                            source=source,
+                            label=f"[svg/tspan] {snippet!r}",
+                            ratio=ratio,
+                            minimum=NORMAL_TEXT_MIN_RATIO,
+                            detail=f"fill={ts_fill_raw} alpha={ts_rgba[3]:.2f} on {surface.fill_raw}",
+                        )
+                    )
+
+    # 2. Audit data-bar and legend-swatch <rect> elements against canvas fill (SC 1.4.11 >= 3.0:1).
+    for rect_idx, rect_obj in rects:
+        if rect_idx == canvas_idx:
+            continue
+        if vb_w > 0 and rect_obj.width >= 0.9 * vb_w:
+            continue
+        if any(rect_obj.contains(tx, ty) for tx, ty in text_points):
+            continue
+        ratio = contrast_ratio(composite(rect_obj.rgba, canvas_rect.rgb), canvas_rect.rgb)
+        if ratio < NON_TEXT_MIN_RATIO:
+            failures.append(
+                ContrastFailure(
+                    source=source,
+                    label=f"[svg/rect] ({rect_obj.x:g},{rect_obj.y:g} {rect_obj.width:g}x{rect_obj.height:g})",
+                    ratio=ratio,
+                    minimum=NON_TEXT_MIN_RATIO,
+                    detail=f"fill={rect_obj.fill_raw} alpha={rect_obj.rgba[3]:.2f} on {canvas_rect.fill_raw}",
+                )
+            )
+
+    return failures
+
+
+def _check_svg_assets(repo_root: pathlib.Path) -> tuple[int, list[ContrastFailure]]:
+    """Audit all SVG files under docs/assets/*.svg."""
+    assets_dir = repo_root / "docs" / "assets"
+    if not assets_dir.is_dir():
+        return 0, []
     checked = 0
     failures: list[ContrastFailure] = []
+    for svg_path in sorted(assets_dir.glob("*.svg")):
+        checked += 1
+        rel_str = str(svg_path.relative_to(repo_root))
+        failures.extend(check_svg_text(rel_str, svg_path.read_text(encoding="utf-8")))
+    return checked, failures
+
+
+def run_repo_checks(repo_root: pathlib.Path) -> tuple[int, list[ContrastFailure]]:
+    """Run all applicable documentation CSS and SVG contrast checks for a repository."""
+    checked = 0
+    failures: list[ContrastFailure] = []
+
+    svg_checked, svg_failures = _check_svg_assets(repo_root)
+    checked += svg_checked
+    failures.extend(svg_failures)
 
     reference_a11y_css = repo_root / "docs" / "reference-a11y.css"
     if reference_a11y_css.is_file():
@@ -1253,6 +1602,22 @@ def run_self_test() -> int:
         )
         return 1
 
+    bad_opacity_css = """
+    .ruler-anchor { color: var(--muted); opacity: 0.78; }
+    html[data-ruler-scrub="on"] .ruler-anchor { opacity: 0.85; }
+    .hint-text { color: var(--faint); opacity: 0.8; }
+    html.js-reveal [data-reveal] { opacity: 0; }
+    .edge-path { opacity: 0.28; }
+    .ruler-anchor:hover { color: var(--ink-strong); opacity: 1; }
+    """
+    opacity_failures = _check_text_opacity_guardrails("synthetic-styles.css", bad_opacity_css)
+    if len(opacity_failures) != 3 or not any(f.label == ".ruler-anchor" for f in opacity_failures):
+        print(
+            f"SELF-TEST FAIL: expected 3 opacity guardrail failures including .ruler-anchor, got {len(opacity_failures)}",
+            file=sys.stderr,
+        )
+        return 1
+
     good_css = bad_hc_button.replace(
         "--on-app: #ffffff;\n      --invert-bg: #ffffff;", "--on-app: #000000;\n      --invert-bg: #ffffff;"
     ).replace(
@@ -1318,6 +1683,41 @@ def run_self_test() -> int:
     """
     if check_reference_a11y_css("synthetic-ref-good.css", good_ref_css):
         print("SELF-TEST FAIL: expected compliant reference-a11y.css to pass", file=sys.stderr)
+        return 1
+
+    bad_svg = """<?xml version="1.0" encoding="UTF-8"?>
+    <svg xmlns="http://www.w3.org/2000/svg" width="900" height="310" viewBox="0 0 900 310">
+      <rect x="0.5" y="0.5" width="899" height="309" fill="#faf9f7"/>
+      <line x1="28" y1="52" x2="28" y2="236" stroke="#101014" stroke-opacity="0.08"/>
+      <rect x="28" y="86" width="200" height="10" fill="#b8b6b0"/>
+      <text x="28" y="250" fill="#101014" fill-opacity="0.45">0</text>
+      <rect x="478" y="244" width="394" height="58" fill="#f2f1ee"/>
+      <text x="492" y="287" fill="#101014">12.58M cells · <tspan fill="#b45309">0 lon/lat alloc</tspan></text>
+    </svg>
+    """
+    svg_bad_failures = check_svg_text("synthetic-bad.svg", bad_svg)
+    if not any("[svg/rect]" in f.label for f in svg_bad_failures):
+        print("SELF-TEST FAIL: expected sub-3.0:1 bar <rect> to fail", file=sys.stderr)
+        return 1
+    if not any("[svg/text]" in f.label for f in svg_bad_failures):
+        print("SELF-TEST FAIL: expected sub-4.5:1 low-opacity <text> to fail", file=sys.stderr)
+        return 1
+    if not any("[svg/tspan]" in f.label for f in svg_bad_failures):
+        print("SELF-TEST FAIL: expected sub-4.5:1 <tspan> inside callout box to fail", file=sys.stderr)
+        return 1
+
+    good_svg = """<?xml version="1.0" encoding="UTF-8"?>
+    <svg xmlns="http://www.w3.org/2000/svg" width="900" height="310" viewBox="0 0 900 310">
+      <rect x="0.5" y="0.5" width="899" height="309" fill="#faf9f7"/>
+      <line x1="28" y1="52" x2="28" y2="236" stroke="#101014" stroke-opacity="0.08"/>
+      <rect x="28" y="86" width="200" height="10" fill="#76746e"/>
+      <text x="28" y="250" fill="#101014" fill-opacity="0.60">0</text>
+      <rect x="478" y="244" width="394" height="58" fill="#f2f1ee"/>
+      <text x="492" y="287" fill="#101014">12.58M cells · <tspan fill="#92400e">0 lon/lat alloc</tspan></text>
+    </svg>
+    """
+    if check_svg_text("synthetic-good.svg", good_svg):
+        print("SELF-TEST FAIL: expected compliant SVG to pass", file=sys.stderr)
         return 1
 
     print("CONTRAST_SELF_TEST_OK")
