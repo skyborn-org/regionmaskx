@@ -6824,3 +6824,184 @@ fn test_artificial_cut_seam_hole_edge_rules_and_active_parity() {
         vec![0]
     );
 }
+
+#[test]
+fn test_yslab_fractional_parity_and_reduction_plan_high_vertex() {
+    let make_circle = |cx: f64, cy: f64, r: f64, n: usize, cw: bool| -> (Vec<f64>, Vec<f64>) {
+        let mut xs = Vec::with_capacity(n);
+        let mut ys = Vec::with_capacity(n);
+        for i in 0..n {
+            let frac = (i as f64) / (n as f64);
+            let theta = if cw {
+                -2.0 * PI * frac
+            } else {
+                2.0 * PI * frac
+            };
+            xs.push(cx + r * theta.cos());
+            ys.push(cy + r * theta.sin());
+        }
+        (xs, ys)
+    };
+
+    // Small box (slab_count == 0) + high-vertex CCW ring with CW hole + high-vertex CW ring
+    // + antimeridian ring + polar cap.
+    let mut builder = RegionArenaBuilder::new();
+    let box_x = [0.0, 10.0, 10.0, 0.0];
+    let box_y = [0.0, 0.0, 10.0, 10.0];
+    builder
+        .push_region(0, "SmallBox", "SB", None, &[(&box_x, &box_y, vec![])])
+        .unwrap();
+
+    let (c1_x, c1_y) = make_circle(30.0, 20.0, 12.0, 256, false);
+    let (h1_x, h1_y) = make_circle(30.0, 20.0, 5.0, 128, true);
+    builder
+        .push_region(
+            1,
+            "AnnulusCCW",
+            "AC",
+            None,
+            &[(&c1_x, &c1_y, vec![(&h1_x[..], &h1_y[..])])],
+        )
+        .unwrap();
+
+    let (c2_x, c2_y) = make_circle(-40.0, -15.0, 10.0, 256, true);
+    builder
+        .push_region(2, "DiskCW", "DC", None, &[(&c2_x, &c2_y, vec![])])
+        .unwrap();
+
+    let (c3_x, c3_y) = make_circle(178.0, 5.0, 8.0, 192, false);
+    let c3_x_wrap: Vec<f64> = c3_x
+        .iter()
+        .map(|&x| if x > 180.0 { x - 360.0 } else { x })
+        .collect();
+    builder
+        .push_region(
+            3,
+            "Antimeridian",
+            "AM",
+            None,
+            &[(&c3_x_wrap, &c3_y, vec![])],
+        )
+        .unwrap();
+
+    let regions = PreparedRegions::new(builder.build()).unwrap();
+    let spatial = regions.spatial_index();
+    let parts = spatial.parts();
+
+    // Verify slab_range_for_lat_band contract.
+    assert_eq!(spatial.slab_range_for_lat_band(&parts[0], 0.0, 10.0), None);
+    let r1 = spatial
+        .slab_range_for_lat_band(&parts[1], 15.0, 25.0)
+        .expect("high-vertex part must have Y-slabs");
+    assert!(*r1.start() <= *r1.end());
+    assert!(*r1.end() < parts[1].slab_count as usize);
+    // Clamping and reversed argument order.
+    let r_clamped = spatial
+        .slab_range_for_lat_band(&parts[1], 90.0, -90.0)
+        .unwrap();
+    assert_eq!(r_clamped, 0..=((parts[1].slab_count - 1) as usize));
+
+    let lon: Vec<f64> = (0..180).map(|i| -179.0 + (i as f64) * 2.0).collect();
+    let lat: Vec<f64> = (0..90).map(|j| -89.0 + (j as f64) * 2.0).collect();
+    let cell_w = 2.0;
+    let cell_h = 2.0;
+
+    for area_mode in [AreaMode::Planar, AreaMode::Spherical] {
+        let opts = MaskOptions {
+            area_mode,
+            wrap_lon: true,
+            ..Default::default()
+        };
+        let frac64 = regions
+            .mask_rectilinear_3d_frac_f64(&lon, &lat, opts)
+            .unwrap();
+        let frac32 = regions.mask_rectilinear_3d_frac(&lon, &lat, opts).unwrap();
+        let sparse = regionmaskx_core::fractional::mask_rectilinear_3d_sparse_frac(
+            &regions, &lon, &lat, opts,
+        )
+        .unwrap();
+
+        let plane = lat.len() * lon.len();
+        // Verify exact f32 vs f64 parity.
+        for (&v64, &v32) in frac64.iter().zip(frac32.iter()) {
+            assert!((v64 - (v32 as f64)).abs() <= 1e-6);
+        }
+
+        // Verify planar area conservation for the annulus (region 1) and CW disk (region 2).
+        if area_mode == AreaMode::Planar {
+            let sum_annulus: f64 = frac64[plane..2 * plane].iter().sum::<f64>() * cell_w * cell_h;
+            let expected_annulus =
+                ring_signed_area(&c1_x, &c1_y).abs() - ring_signed_area(&h1_x, &h1_y).abs();
+            assert!(
+                (sum_annulus - expected_annulus).abs() <= 1e-9,
+                "planar annulus area mismatch: got={sum_annulus}, expected={expected_annulus}"
+            );
+
+            let sum_disk: f64 = frac64[2 * plane..3 * plane].iter().sum::<f64>() * cell_w * cell_h;
+            let expected_disk = ring_signed_area(&c2_x, &c2_y).abs();
+            assert!(
+                (sum_disk - expected_disk).abs() <= 1e-9,
+                "planar CW disk area mismatch: got={sum_disk}, expected={expected_disk}"
+            );
+
+            let sum_anti: f64 = frac64[3 * plane..4 * plane].iter().sum::<f64>() * cell_w * cell_h;
+            let expected_anti = ring_signed_area(&c3_x, &c3_y).abs();
+            assert!(
+                (sum_anti - expected_anti).abs() <= 1e-9,
+                "planar antimeridian area mismatch: got={sum_anti}, expected={expected_anti}"
+            );
+        } else {
+            // Spherical area conservation via exact spherical cell areas.
+            let mut sph_annulus = 0.0_f64;
+            let deg2rad = PI / 180.0;
+            for (r, &y) in lat.iter().enumerate() {
+                let s0 = ((y - 1.0).clamp(-90.0, 90.0) * deg2rad).sin();
+                let s1 = ((y + 1.0).clamp(-90.0, 90.0) * deg2rad).sin();
+                let ca = (cell_w * deg2rad) * (s1 - s0);
+                for c in 0..lon.len() {
+                    sph_annulus += frac64[plane + r * lon.len() + c] * ca;
+                }
+            }
+            let expected_sph = ring_spherical_signed_area(&c1_x, &c1_y).abs()
+                - ring_spherical_signed_area(&h1_x, &h1_y).abs();
+            assert!(
+                (sph_annulus - expected_sph).abs() <= 1e-10,
+                "spherical annulus area mismatch: got={sph_annulus}, expected={expected_sph}"
+            );
+        }
+
+        // Verify ReductionPlan::build_rectilinear_with_bounds matches sparse fractional weights.
+        let plan = ReductionPlan::build_rectilinear_with_bounds(
+            &regions, &lon, &lat, None, None, None, true, false, opts,
+        )
+        .unwrap();
+        let data: Vec<f64> = (0..plane).map(|i| ((i % 97) as f64) * 0.25 + 1.0).collect();
+        let reduced_plan = plan
+            .reduce_f64(&data, 1, ReductionKind::Mean, false)
+            .unwrap();
+        let reduced_sparse = ReductionPlan::from_sparse_mask(&sparse, Some(&lat), None, false)
+            .unwrap()
+            .reduce_f64(&data, 1, ReductionKind::Mean, false)
+            .unwrap();
+        for (reg_idx, (&a, &b)) in reduced_plan.iter().zip(reduced_sparse.iter()).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-12,
+                "reg={reg_idx} plan={a} vs sparse={b}"
+            );
+            let mut num = 0.0_f64;
+            let mut den = 0.0_f64;
+            for cell in 0..plane {
+                let w = frac64[reg_idx * plane + cell];
+                if w > 0.0 {
+                    num += w * data[cell];
+                    den += w;
+                }
+            }
+            let expected = num / den;
+            assert!(
+                (a - expected).abs() <= 1e-6,
+                "reg={reg_idx} plan={a} vs dense_frac64={expected}"
+            );
+        }
+    }
+}
