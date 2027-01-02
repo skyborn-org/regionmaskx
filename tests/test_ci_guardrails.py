@@ -255,3 +255,69 @@ def test_workflow_hardening_guardrails():
         "    timeout-minutes: 45\n"
     )
     assert guardrails.check_workflow_pinning_source(valid_block, ".github/workflows/build-wheels.yml") == []
+
+
+def test_pyproject_sdist_readme_exclusion_guardrail() -> None:
+    assert guardrails.scan_pyproject_sdist(REPO_ROOT) == []
+
+    wildcard_conflict = (
+        '[project]\nname = "regionmaskx"\nreadme = "README.md"\n'
+        '[tool.maturin]\nexclude = ["docs/**", "*.md"]\n'
+    )
+    errs = guardrails.check_pyproject_sdist_source(wildcard_conflict)
+    assert len(errs) == 1 and "*.md" in errs[0] and "README.md" in errs[0]
+
+    direct_conflict = (
+        '[project]\nname = "regionmaskx"\nreadme = { file = "README.md", content-type = "text/markdown" }\n'
+        '[tool.maturin]\nexclude = ["README.md", "**/*.md"]\n'
+    )
+    errs_direct = guardrails.check_pyproject_sdist_source(direct_conflict)
+    assert len(errs_direct) == 2
+
+    clean = (
+        '[project]\nname = "regionmaskx"\nreadme = "README.md"\n'
+        '[tool.maturin]\nexclude = ["docs/**", "AGENTS.md", "CHANGELOG.md"]\n'
+    )
+    assert guardrails.check_pyproject_sdist_source(clean) == []
+
+
+def test_build_wheels_sdist_workflow_guardrail() -> None:
+    assert guardrails.scan_sdist_workflow(REPO_ROOT) == []
+
+    missing_sdist = (
+        "jobs:\n"
+        "  publish:\n"
+        "    needs: [preflight, build_linux]\n"
+        "    steps:\n"
+        "      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8\n"
+        "        with:\n"
+        "          subject-path: |\n"
+        "            artifacts/*.whl\n"
+        "            SHA256SUMS.txt\n"
+    )
+    errs = guardrails.check_sdist_workflow_source(missing_sdist)
+    assert any("missing required 'build_sdist' job" in e for e in errs)
+    assert any("include 'build_sdist' in 'needs'" in e for e in errs)
+    assert any("artifacts/*.tar.gz" in e for e in errs)
+
+    valid_wf = (
+        "jobs:\n"
+        "  build_sdist:\n"
+        "    needs: [preflight]\n"
+        "    steps:\n"
+        "      - run: maturin sdist --out dist\n"
+        "      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9\n"
+        "        with:\n"
+        "          name: sdist\n"
+        "          path: dist/*.tar.gz\n"
+        "  publish:\n"
+        "    needs: [preflight, build_linux, build_sdist]\n"
+        "    steps:\n"
+        "      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8\n"
+        "        with:\n"
+        "          subject-path: |\n"
+        "            artifacts/*.whl\n"
+        "            artifacts/*.tar.gz\n"
+        "            SHA256SUMS.txt\n"
+    )
+    assert guardrails.check_sdist_workflow_source(valid_wf) == []
