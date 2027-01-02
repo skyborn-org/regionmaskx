@@ -559,3 +559,164 @@ def test_python_matrix_and_ci_install_geospatial_extras() -> None:
             assert spec in py_section, f"Expected pinned constraint {spec!r} in python-test"
     for mod in ("cartopy", "geopandas", "pyproj", "shapely"):
         assert f"import {mod}" in py_section or re.search(rf"import\s+[^\n]*\b{re.escape(mod)}\b", py_section)
+
+
+def test_upstream_checksums_guardrail_and_workflow_refresh_ban() -> None:
+    assert guardrails.scan_upstream_checksums(REPO_ROOT) == []
+
+    valid_digest = "a" * 64
+    valid_src = (
+        "UPSTREAM_SOURCES: dict[str, dict[str, str]] = {\n"
+        f'    "ar6_v4": {{"url": "https://example.test/a.zip", "sha256": "{valid_digest}"}},\n'
+        "}\n"
+        "TIER2_SOURCES = {\n"
+        f'    "ne_10": {{"url": "https://example.test/b.zip", "sha256": "{valid_digest}"}},\n'
+        "}\n"
+    )
+    assert guardrails.check_upstream_checksums_source(valid_src) == []
+
+    invalid_src = (
+        "UPSTREAM_SOURCES = {\n"
+        '    "unpinned_none": {"url": "https://example.test/a.zip", "sha256": None},\n'
+        '    "missing_key": {"url": "https://example.test/b.zip"},\n'
+        '    "bad_upper": {"url": "https://example.test/c.zip", "sha256": "' + ("A" * 64) + '"},\n'
+        '    "bad_short": {"url": "https://example.test/d.zip", "sha256": "deadbeef"},\n'
+        "}\n"
+        "TIER2_SOURCES = {\n"
+        '    "tier2_none": {"url": "https://example.test/e.zip", "sha256": None},\n'
+        "}\n"
+    )
+    errs = guardrails.check_upstream_checksums_source(invalid_src)
+    assert len(errs) == 5
+    assert any("unpinned_none" in e for e in errs)
+    assert any("missing_key" in e and "missing a 'sha256'" in e for e in errs)
+    assert any("bad_upper" in e for e in errs)
+    assert any("bad_short" in e for e in errs)
+    assert any("tier2_none" in e for e in errs)
+
+    missing_catalog_errs = guardrails.check_upstream_checksums_source("UPSTREAM_SOURCES = {}\n")
+    assert any("UPSTREAM_SOURCES" in e for e in missing_catalog_errs)
+    assert any("TIER2_SOURCES" in e for e in missing_catalog_errs)
+
+    refresh_wf = (
+        "jobs:\n"
+        "  sync:\n"
+        "    runs-on: ubuntu-24.04\n"
+        "    timeout-minutes: 25\n"
+        "    steps:\n"
+        "      - run: python3 -B tools/update_region_packs.py --refresh-checksums\n"
+    )
+    wf_errs = guardrails.check_workflow_pinning_source(refresh_wf, ".github/workflows/upstream-sync.yml")
+    assert any("--refresh-checksums" in e for e in wf_errs)
+
+    refresh_array_wf = (
+        "jobs:\n"
+        "  sync:\n"
+        "    runs-on: ubuntu-24.04\n"
+        "    timeout-minutes: 25\n"
+        "    steps:\n"
+        "      - run: |\n"
+        "          EXTRA_ARGS+=(--refresh-checksums)\n"
+    )
+    wf_arr_errs = guardrails.check_workflow_pinning_source(
+        refresh_array_wf, ".github/workflows/upstream-sync.yml"
+    )
+    assert any("--refresh-checksums" in e for e in wf_arr_errs)
+
+    comment_only_wf = (
+        "jobs:\n"
+        "  sync:\n"
+        "    runs-on: ubuntu-24.04\n"
+        "    timeout-minutes: 25\n"
+        "    steps:\n"
+        "      # Never pass --refresh-checksums in CI\n"
+        "      - run: python3 -B tools/update_region_packs.py --dry-run\n"
+    )
+    assert (
+        guardrails.check_workflow_pinning_source(comment_only_wf, ".github/workflows/upstream-sync.yml") == []
+    )
+
+
+def test_download_direct_fail_closed_and_refresh_mode(
+    tmp_path: pathlib.Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    import hashlib
+    import io
+    import urllib.request
+
+    import pytest
+    import update_region_packs as updater
+
+    payload = b"natural-earth-boundary-bytes"
+    valid_sha = hashlib.sha256(payload).hexdigest()
+    wrong_sha = "0" * 64
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            self.close()
+
+    class _FakeOpener:
+        def __init__(self, body: bytes) -> None:
+            self.body = body
+            self.calls = 0
+
+        def open(self, req: object, timeout: int = 120) -> _FakeResp:
+            self.calls += 1
+            return _FakeResp(self.body)
+
+    opener = _FakeOpener(payload)
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *a, **kw: opener)
+
+    dst = tmp_path / "archive.zip"
+
+    # Missing or malformed digests must fail closed before network or disk writes.
+    for bad_digest in (None, "", "not-hex", "A" * 64, "a" * 63):
+        with pytest.raises(ValueError, match="SHA-256"):
+            updater.download_direct("https://example.test/a.zip", dst, bad_digest)
+        assert not dst.exists()
+    assert opener.calls == 0
+
+    # Fresh download with mismatched digest must raise RuntimeError without writing dst.
+    with pytest.raises(RuntimeError, match="SHA256 mismatch"):
+        updater.download_direct("https://example.test/a.zip", dst, wrong_sha)
+    assert not dst.exists()
+    assert opener.calls == 1
+
+    # Fresh download with matching digest writes dst atomically.
+    out = updater.download_direct("https://example.test/a.zip", dst, valid_sha)
+    assert out == dst
+    assert dst.read_bytes() == payload
+    assert opener.calls == 2
+
+    # Cached file with matching digest returns without network call.
+    out_cached = updater.download_direct("https://example.test/a.zip", dst, valid_sha)
+    assert out_cached == dst
+    assert opener.calls == 2
+
+    # Cached file with mismatched digest fails closed without overwriting dst.
+    with pytest.raises(RuntimeError, match="SHA256 mismatch for cached"):
+        updater.download_direct("https://example.test/a.zip", dst, wrong_sha)
+    assert dst.read_bytes() == payload
+    assert opener.calls == 2
+
+    # Explicit refresh_checksums=True downloads fresh bytes, prints digest, and writes dst.
+    new_payload = b"updated-upstream-bytes"
+    new_sha = hashlib.sha256(new_payload).hexdigest()
+    opener.body = new_payload
+    refreshed = updater.download_direct(
+        "https://example.test/a.zip",
+        dst,
+        None,
+        refresh_checksums=True,
+    )
+    assert refreshed == dst
+    assert dst.read_bytes() == new_payload
+    assert opener.calls == 3
+    captured = capsys.readouterr().out
+    assert new_sha in captured
+    assert "[refresh-checksums]" in captured

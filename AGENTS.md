@@ -36,6 +36,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B -m pytest -p no:cacheprovider -v tests/test
 # 2. Full CI-parity hygiene gate (direct Ruff check & format --check on src tests tools, Mypy 3.10 & 3.12
 #    with --cache-dir=/dev/null on src/regionmaskx tools, actionlint, tools/check_contrast.py, guardrails & CPD <= 2.0%)
 PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --hygiene
+PYTHONDONTWRITEBYTECODE=1 python3 -B tools/check_ci_guardrails.py  # standalone guardrail check (includes pinned upstream SHA-256 verification)
 ruff format --check --no-cache src tests tools
 ruff format --no-cache src tests tools  # auto-format Python files
 
@@ -95,6 +96,22 @@ find src tests tools -name "__pycache__" -o -name "*.pyc" -o -name ".pytest_cach
 ```
 
 On macOS, always pass `--ramdisk` to `tools/fast_verify.py` or wrap `cargo`/`maturin` commands with `./tools/with_ramdisk.sh` (building wheels into `$TMPDIR/wheels`, never `/tmp/wheels`; see `CONTRIBUTING.md`), then run `./tools/with_ramdisk.sh --clean` / `--eject`; offload full `pytest` and numerical workloads to Linux CI or a remote compute node.
+
+### Upstream Region Pack Checksum Refresh
+
+Every entry in `UPSTREAM_SOURCES` and `TIER2_SOURCES` (`tools/update_region_packs.py`) must pin a verified 64-character lowercase hex `sha256` digest, and `download_direct()` fails closed by default. `.github/workflows/upstream-sync.yml` runs strictly in fail-closed mode and `tools/check_ci_guardrails.py` forbids `--refresh-checksums` in any workflow file.
+
+During a planned upstream dataset version bump, maintainers refresh digests locally:
+
+```bash
+# 1. Download archives in local maintainer mode and print computed SHA-256 digests + dataset diff
+PYTHONDONTWRITEBYTECODE=1 python3 -B tools/update_region_packs.py --refresh-checksums --dry-run
+# (Optional: include --tier2-dir "$TMPDIR/tier2" --tier2-presets all to refresh Tier-2 digests)
+
+# 2. Review the printed SHA-256 digests and per-dataset BLAKE3 diff, update UPSTREAM_SOURCES / TIER2_SOURCES
+#    in tools/update_region_packs.py, then verify guardrails locally before opening a PR
+PYTHONDONTWRITEBYTECODE=1 python3 -B tools/check_ci_guardrails.py
+```
 
 ## 3. AI & Coding Agent Policy
 

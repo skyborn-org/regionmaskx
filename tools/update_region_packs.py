@@ -43,6 +43,8 @@ PROXY_ENV_KEYS = (
     "FTP_PROXY",
 )
 
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
 UPSTREAM_SOURCES: dict[str, dict[str, Any]] = {
     "ar6_v4": {
         "url": "https://github.com/regionmask/regionmask/raw/main/data/IPCC-WGI-reference-regions-v4.zip",
@@ -52,37 +54,37 @@ UPSTREAM_SOURCES: dict[str, dict[str, Any]] = {
     "ne_512_countries_110": {
         "url": "https://naturalearth.s3.amazonaws.com/5.1.2/110m_cultural/ne_110m_admin_0_countries.zip",
         "fname": "ne_5.1.2_110m_admin_0_countries.zip",
-        "sha256": None,
+        "sha256": "0f243aeac8ac6cf26f0417285b0bd33ac47f1b5bdb719fd3e0df37d03ea37110",
     },
     "ne_512_land_110": {
         "url": "https://naturalearth.s3.amazonaws.com/5.1.2/110m_physical/ne_110m_land.zip",
         "fname": "ne_5.1.2_110m_land.zip",
-        "sha256": None,
+        "sha256": "1926c621afd6ac67c3f36639bb1236134a48d82226dc675d3e3df53d02d2a3de",
     },
     "ne_512_countries_50": {
         "url": "https://naturalearth.s3.amazonaws.com/5.1.2/50m_cultural/ne_50m_admin_0_countries.zip",
         "fname": "ne_5.1.2_50m_admin_0_countries.zip",
-        "sha256": None,
+        "sha256": "5fed433373581fa648920435f937d95f2d3c0200e067409c6478dcdf1b853139",
     },
     "ne_512_land_50": {
         "url": "https://naturalearth.s3.amazonaws.com/5.1.2/50m_physical/ne_50m_land.zip",
         "fname": "ne_5.1.2_50m_land.zip",
-        "sha256": None,
+        "sha256": "0b8e670cf80dce9cbebe2a193bc44ba5602758c22e1fa603980553646d7ff162",
     },
     "ne_512_ocean_basins_50": {
         "url": "https://naturalearth.s3.amazonaws.com/5.1.2/50m_physical/ne_50m_geography_marine_polys.zip",
         "fname": "ne_5.1.2_50m_geography_marine_polys.zip",
-        "sha256": None,
+        "sha256": "9e460b9fe2566d3f466d69096348953f5348bab63ce1328c94c3072b9f48eef1",
     },
     "ne_512_us_states_50": {
         "url": "https://naturalearth.s3.amazonaws.com/5.1.2/50m_cultural/ne_50m_admin_1_states_provinces_lakes.zip",
         "fname": "ne_5.1.2_50m_admin_1_states_provinces_lakes.zip",
-        "sha256": None,
+        "sha256": "2506a9fad6b5de40d6fe096e341d32ced112d58ac5dd3eb85b907bb16942e6bc",
     },
     "ne_500_countries_110": {
         "url": "https://naturalearth.s3.amazonaws.com/5.0.0/110m_cultural/ne_110m_admin_0_countries.zip",
         "fname": "ne_5.0.0_110m_admin_0_countries.zip",
-        "sha256": None,
+        "sha256": "c07cff53ff08cd0edbdf428c17e1f1b96306c963ec9fb25c8928b2813a2e0d5d",
     },
 }
 
@@ -90,67 +92,67 @@ TIER2_SOURCES: dict[str, dict[str, Any]] = {
     "ne_512_countries_10": {
         "url": "https://naturalearth.s3.amazonaws.com/5.1.2/10m_cultural/ne_10m_admin_0_countries.zip",
         "fname": "ne_5.1.2_10m_admin_0_countries.zip",
-        "sha256": None,
+        "sha256": "ce1ac7036499a0edd641fbc093cd209a98f96a49d2eca8480aaacad35138a7f6",
         "format": "shapefile",
     },
     "ne_512_land_10": {
         "url": "https://naturalearth.s3.amazonaws.com/5.1.2/10m_physical/ne_10m_land.zip",
         "fname": "ne_5.1.2_10m_land.zip",
-        "sha256": None,
+        "sha256": "e547d749445eaa0964aba76738090ec88f5e63c4585122170f98c67a7ea922dc",
         "format": "shapefile",
     },
     "ne_512_us_states_10": {
         "url": "https://naturalearth.s3.amazonaws.com/5.1.2/10m_cultural/ne_10m_admin_1_states_provinces_lakes.zip",
         "fname": "ne_5.1.2_10m_admin_1_states_provinces_lakes.zip",
-        "sha256": None,
+        "sha256": "7c41f8aa2827c6cfbd458faff584119bb3a628047f0c4b45cff5fa071cc8a11b",
         "format": "shapefile",
     },
     "ne_512_admin_1_states_provinces_50": {
         "url": "https://naturalearth.s3.amazonaws.com/5.1.2/50m_cultural/ne_50m_admin_1_states_provinces.zip",
         "fname": "ne_5.1.2_50m_admin_1_states_provinces.zip",
-        "sha256": None,
+        "sha256": "61f79e6705e62a55d6bcf698394295a589af5e24a4b2684c6519dd35c1300bf6",
         "format": "shapefile",
     },
     "ne_512_admin_1_states_provinces_10": {
         "url": "https://naturalearth.s3.amazonaws.com/5.1.2/10m_cultural/ne_10m_admin_1_states_provinces.zip",
         "fname": "ne_5.1.2_10m_admin_1_states_provinces.zip",
-        "sha256": None,
+        "sha256": "efc59726337323058f9446210adc96673179cd344e053666ee3d28cb58ba2b05",
         "format": "shapefile",
     },
     "eurostat_nuts_2021_10m": {
         "url": "https://gisco-services.ec.europa.eu/distribution/v2/nuts/geojson/NUTS_RG_10M_2021_4326.geojson",
         "fname": "NUTS_RG_10M_2021_4326.geojson",
-        "sha256": None,
+        "sha256": "db37daeeb4f7c1b9a4c25ec986319357a0c7b3bb7634ac612fedbf202e829471",
         "format": "geojson",
     },
     "eurostat_nuts_2021_20m": {
         "url": "https://gisco-services.ec.europa.eu/distribution/v2/nuts/geojson/NUTS_RG_20M_2021_4326.geojson",
         "fname": "NUTS_RG_20M_2021_4326.geojson",
-        "sha256": None,
+        "sha256": "65239ec4bfca335041535b8ad73328fcc47c2b3c1f232561f0f84a169714fcf9",
         "format": "geojson",
     },
     "eurostat_nuts_2021_10m_levl_0": {
         "url": "https://gisco-services.ec.europa.eu/distribution/v2/nuts/geojson/NUTS_RG_10M_2021_4326_LEVL_0.geojson",
         "fname": "NUTS_RG_10M_2021_4326_LEVL_0.geojson",
-        "sha256": None,
+        "sha256": "cde7bebc35803ee455a6e3b6d257582e2f7fbe54dedb93ff4c9ea09b153f5c1c",
         "format": "geojson",
     },
     "eurostat_nuts_2021_10m_levl_1": {
         "url": "https://gisco-services.ec.europa.eu/distribution/v2/nuts/geojson/NUTS_RG_10M_2021_4326_LEVL_1.geojson",
         "fname": "NUTS_RG_10M_2021_4326_LEVL_1.geojson",
-        "sha256": None,
+        "sha256": "ea4743fa8bf802e4da11beb37fb01e79ed84612425e906ed85476cc49ea0a3cd",
         "format": "geojson",
     },
     "eurostat_nuts_2021_10m_levl_2": {
         "url": "https://gisco-services.ec.europa.eu/distribution/v2/nuts/geojson/NUTS_RG_10M_2021_4326_LEVL_2.geojson",
         "fname": "NUTS_RG_10M_2021_4326_LEVL_2.geojson",
-        "sha256": None,
+        "sha256": "e16464047f57ca69eab82042e6590ac14561b0892bd31c893ecc0b30189ce435",
         "format": "geojson",
     },
     "eurostat_nuts_2021_10m_levl_3": {
         "url": "https://gisco-services.ec.europa.eu/distribution/v2/nuts/geojson/NUTS_RG_10M_2021_4326_LEVL_3.geojson",
         "fname": "NUTS_RG_10M_2021_4326_LEVL_3.geojson",
-        "sha256": None,
+        "sha256": "8220cc08f4635c778bfda18a12406176728ebcd9468f4022a15b9a47cbf24b96",
         "format": "geojson",
     },
 }
@@ -299,10 +301,31 @@ def clean_proxy_env() -> dict[str, str]:
     return env
 
 
-def download_direct(url: str, dst: pathlib.Path, expected_sha256: str | None) -> pathlib.Path:
-    if dst.exists() and dst.stat().st_size > 0:
-        data = dst.read_bytes()
-        if expected_sha256 is None or hashlib.sha256(data).hexdigest() == expected_sha256:
+def _validate_sha256_digest(expected_sha256: str | None, url: str) -> str:
+    if not isinstance(expected_sha256, str) or not SHA256_HEX_RE.fullmatch(expected_sha256):
+        raise ValueError(
+            f"Invalid or missing SHA-256 digest for {url}: {expected_sha256!r} "
+            "(expected a 64-character lowercase hex string)"
+        )
+    return expected_sha256
+
+
+def download_direct(
+    url: str,
+    dst: pathlib.Path,
+    expected_sha256: str | None,
+    *,
+    refresh_checksums: bool = False,
+) -> pathlib.Path:
+    if not refresh_checksums:
+        pinned = _validate_sha256_digest(expected_sha256, url)
+        if dst.exists() and dst.stat().st_size > 0:
+            data = dst.read_bytes()
+            actual = hashlib.sha256(data).hexdigest()
+            if actual != pinned:
+                raise RuntimeError(
+                    f"SHA256 mismatch for cached {dst} ({url}): expected {pinned}, got {actual}"
+                )
             return dst
 
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -310,10 +333,14 @@ def download_direct(url: str, dst: pathlib.Path, expected_sha256: str | None) ->
     with opener.open(req, timeout=120) as resp:
         data = resp.read()
 
-    if expected_sha256 is not None:
-        actual = hashlib.sha256(data).hexdigest()
-        if actual != expected_sha256:
-            raise RuntimeError(f"SHA256 mismatch for {url}: expected {expected_sha256}, got {actual}")
+    actual = hashlib.sha256(data).hexdigest()
+    if refresh_checksums:
+        status = "MATCH" if expected_sha256 == actual else "CHANGED"
+        print(f"  [refresh-checksums] {dst.name}: sha256={actual} ({status}, pinned={expected_sha256})")
+    else:
+        pinned = _validate_sha256_digest(expected_sha256, url)
+        if actual != pinned:
+            raise RuntimeError(f"SHA256 mismatch for {url}: expected {pinned}, got {actual}")
 
     tmp = dst.with_suffix(".tmp")
     tmp.write_bytes(data)
@@ -613,6 +640,14 @@ def main() -> int:
     )
     parser.add_argument("--skip-tier1", action="store_true", help="Only build Tier 2 packs")
     parser.add_argument("--dry-run", action="store_true", help="Compile and diff without overwriting --out")
+    parser.add_argument(
+        "--refresh-checksums",
+        action="store_true",
+        help=(
+            "Local maintainer mode: download upstream archives, print computed SHA-256 digests "
+            "for review, and skip strict digest mismatch failures (forbidden in CI workflows)."
+        ),
+    )
     args = parser.parse_args()
 
     env = clean_proxy_env()
@@ -636,7 +671,12 @@ def main() -> int:
                 spec = UPSTREAM_SOURCES[key]
                 zpath = zip_dir / spec["fname"]
                 print(f"Syncing {key} -> {spec['fname']}...")
-                download_direct(spec["url"], zpath, spec["sha256"])
+                download_direct(
+                    spec["url"],
+                    zpath,
+                    spec["sha256"],
+                    refresh_checksums=args.refresh_checksums,
+                )
                 shp_paths[key] = extract_zip_find_shp(zpath, ext_dir / key)
 
             manifest = build_tier1_manifest(
@@ -699,7 +739,12 @@ def main() -> int:
                 spec = TIER2_SOURCES[key]
                 src_path = zip_dir / spec["fname"]
                 print(f"Syncing Tier 2 {preset_name} ({key})...")
-                download_direct(spec["url"], src_path, spec["sha256"])
+                download_direct(
+                    spec["url"],
+                    src_path,
+                    spec["sha256"],
+                    refresh_checksums=args.refresh_checksums,
+                )
                 fmt = spec.get("format", "shapefile")
                 input_path = extract_zip_find_shp(src_path, ext_dir / key) if fmt == "shapefile" else src_path
                 t2_manifest = {
