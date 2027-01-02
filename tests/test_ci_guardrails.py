@@ -204,8 +204,8 @@ def test_hygiene_base_ref_forwarding_and_ci_non_pr_fallback():
         specs = fast_verify.build_hygiene_commands(base_ref=base_ref, include_actionlint=False)
         return next(spec.argv for spec in specs if "tools/check_ci_guardrails.py" in spec.argv)
 
-    head_argv = _guardrail_argv("HEAD~1")
-    assert head_argv[head_argv.index("--base-ref") + 1] == "HEAD~1"
+    head_argv = _guardrail_argv("HEAD")
+    assert head_argv[head_argv.index("--base-ref") + 1] == "HEAD"
     assert "--base-ref" not in _guardrail_argv("")
     assert "--base-ref" not in _guardrail_argv("refs/heads/nonexistent-base-ref-check")
 
