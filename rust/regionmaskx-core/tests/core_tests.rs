@@ -7289,3 +7289,222 @@ fn test_polar_cap_seam_crossing_holes_exact_zero_and_parity() {
         }
     }
 }
+
+#[test]
+fn test_healpix_multipolygon_pruning_bit_exact_parity() {
+    let mut b = RegionArenaBuilder::new();
+
+    // Region 0: 64 disjoint islands across the globe, with holes on every 4th island.
+    let mut arch_ext: Vec<(Vec<f64>, Vec<f64>)> = Vec::with_capacity(64);
+    let mut arch_holes: Vec<Option<(Vec<f64>, Vec<f64>)>> = Vec::with_capacity(64);
+    for row in 0..8 {
+        for col in 0..8 {
+            let lon0 = -170.0 + (col as f64) * 42.0;
+            let lat0 = -68.0 + (row as f64) * 18.0;
+            let xs = vec![lon0, lon0 + 10.0, lon0 + 10.0, lon0];
+            let ys = vec![lat0, lat0, lat0 + 10.0, lat0 + 10.0];
+            arch_ext.push((xs, ys));
+            if (row * 8 + col) % 4 == 0 {
+                let hx = vec![lon0 + 3.0, lon0 + 7.0, lon0 + 7.0, lon0 + 3.0];
+                let hy = vec![lat0 + 3.0, lat0 + 3.0, lat0 + 7.0, lat0 + 7.0];
+                arch_holes.push(Some((hx, hy)));
+            } else {
+                arch_holes.push(None);
+            }
+        }
+    }
+    let arch_parts: Vec<(&[f64], &[f64], Vec<(&[f64], &[f64])>)> = arch_ext
+        .iter()
+        .zip(arch_holes.iter())
+        .map(|((xs, ys), hole)| {
+            let holes = match hole {
+                Some((hx, hy)) => vec![(hx.as_slice(), hy.as_slice())],
+                None => Vec::new(),
+            };
+            (xs.as_slice(), ys.as_slice(), holes)
+        })
+        .collect();
+    b.push_region(0, "Archipelago64", "A64", None, &arch_parts)
+        .unwrap();
+
+    // Region 1: Antimeridian-crossing MultiPolygon (3 disjoint antimeridian boxes + mid-lon box).
+    b.push_region(
+        1,
+        "AntimeridianMulti",
+        "AM",
+        None,
+        &[
+            (
+                &[170.0, -170.0, -170.0, 170.0],
+                &[-30.0, -30.0, -10.0, -10.0],
+                vec![],
+            ),
+            (
+                &[172.0, -168.0, -168.0, 172.0],
+                &[15.0, 15.0, 35.0, 35.0],
+                vec![],
+            ),
+            (
+                &[-10.0, 15.0, 15.0, -10.0],
+                &[-5.0, -5.0, 12.0, 12.0],
+                vec![],
+            ),
+        ],
+    )
+    .unwrap();
+
+    // Region 2: Polar-cap MultiPolygon (North polar cap + South polar cap + mid-lat island).
+    b.push_region(
+        2,
+        "BipolarMulti",
+        "BP",
+        None,
+        &[
+            (
+                &[-180.0, -90.0, 0.0, 90.0, 170.0],
+                &[74.0, 74.0, 74.0, 74.0, 74.0],
+                vec![],
+            ),
+            (
+                &[-180.0, -90.0, 0.0, 90.0, 170.0],
+                &[-74.0, -74.0, -74.0, -74.0, -74.0],
+                vec![],
+            ),
+            (&[40.0, 55.0, 55.0, 40.0], &[20.0, 20.0, 35.0, 35.0], vec![]),
+        ],
+    )
+    .unwrap();
+
+    // Regions 3..10: extra regions (including tiny empty-on-coarse-grid regions) to exercise
+    // the >= 8 region-parallel dispatch branches alongside < 8 single-region branches.
+    for extra in 3..10 {
+        let lon0 = -150.0 + ((extra - 3) as f64) * 40.0;
+        let lat0 = -45.0 + ((extra - 3) as f64) * 12.0;
+        let span = if extra == 8 { 0.01 } else { 8.0 };
+        b.push_region(
+            extra as i32,
+            &format!("Extra{extra}"),
+            &format!("E{extra}"),
+            None,
+            &[(
+                &[lon0, lon0 + span, lon0 + span, lon0],
+                &[lat0, lat0, lat0 + span, lat0 + span],
+                vec![],
+            )],
+        )
+        .unwrap();
+    }
+
+    let regions_many = PreparedRegions::new(b.build()).unwrap();
+
+    // Also build a 1-region PreparedRegions containing just Archipelago64 to hit the
+    // tile-parallel / ring-parallel (< 8 regions) branches when n_cells >= PAR_HEALPIX_THRESHOLD.
+    let mut b1 = RegionArenaBuilder::new();
+    b1.push_region(0, "Archipelago64", "A64", None, &arch_parts)
+        .unwrap();
+    let regions_one = PreparedRegions::new(b1.build()).unwrap();
+
+    for &nside in &[8u64, 32u64] {
+        for nest in [true, false] {
+            let (c_lon, c_lat) = healpix_centers(nside, nest, None).unwrap();
+            let n_cells = c_lon.len();
+            let weights: Vec<f64> = (0..n_cells)
+                .map(|i| {
+                    if i % 11 == 0 {
+                        0.0
+                    } else {
+                        1.0 + (i % 7) as f64
+                    }
+                })
+                .collect();
+
+            for parallel in [false, true] {
+                for wrap_lon in [true, false] {
+                    let opts = MaskOptions {
+                        parallel,
+                        wrap_lon,
+                        edge_rule: EdgeRule::Regionmask,
+                        ..Default::default()
+                    };
+
+                    for regions in [&regions_many, &regions_one] {
+                        let hp_3d = regions
+                            .mask_healpix_3d_bool(nside, nest, None, opts)
+                            .unwrap();
+                        let un_3d = regions
+                            .mask_unstructured_3d_bool(&c_lon, &c_lat, opts)
+                            .unwrap();
+                        assert_eq!(
+                            hp_3d, un_3d,
+                            "3D bool mismatch nside={nside} nest={nest} par={parallel} wrap={wrap_lon} n_reg={}",
+                            regions.len()
+                        );
+
+                        let expected_active: Vec<usize> = (0..regions.len())
+                            .filter(|&r| un_3d[r * n_cells..(r + 1) * n_cells].contains(&1))
+                            .collect();
+                        let active_ids = regions
+                            .active_healpix_regions(nside, nest, None, opts)
+                            .unwrap();
+                        assert_eq!(
+                            active_ids, expected_active,
+                            "active_healpix_regions mismatch nside={nside} nest={nest} par={parallel} wrap={wrap_lon}"
+                        );
+
+                        let (act_idx, act_buf) = regions
+                            .mask_healpix_3d_bool_active(nside, nest, None, opts)
+                            .unwrap();
+                        assert_eq!(act_idx, expected_active);
+                        for (pos, &r) in act_idx.iter().enumerate() {
+                            assert_eq!(
+                                &act_buf[pos * n_cells..(pos + 1) * n_cells],
+                                &un_3d[r * n_cells..(r + 1) * n_cells],
+                                "mask_healpix_3d_bool_active mismatch for region {r}"
+                            );
+                        }
+
+                        for cos_lat in [false, true] {
+                            let plan_hp = ReductionPlan::build_healpix(
+                                regions,
+                                nside,
+                                nest,
+                                None,
+                                Some(&weights),
+                                cos_lat,
+                                opts,
+                            )
+                            .unwrap();
+                            let plan_un = regions
+                                .build_unstructured_reduction_plan(
+                                    &c_lon,
+                                    &c_lat,
+                                    Some(&weights),
+                                    cos_lat,
+                                    opts,
+                                )
+                                .unwrap();
+                            assert_eq!(
+                                plan_hp.indptr,
+                                plan_un.indptr,
+                                "plan indptr mismatch nside={nside} nest={nest} par={parallel} wrap={wrap_lon} cos={cos_lat}"
+                            );
+                            assert_eq!(
+                                plan_hp.cell_indices,
+                                plan_un.cell_indices,
+                                "plan cell_indices mismatch nside={nside} nest={nest} par={parallel} wrap={wrap_lon} cos={cos_lat}"
+                            );
+                            assert_eq!(plan_hp.weights.len(), plan_un.weights.len());
+                            for (&w_hp, &w_un) in plan_hp.weights.iter().zip(plan_un.weights.iter())
+                            {
+                                assert!(
+                                    (w_hp - w_un).abs() <= 1e-12,
+                                    "plan weight mismatch {w_hp} vs {w_un}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
