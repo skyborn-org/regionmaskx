@@ -1156,9 +1156,13 @@ def _fill_coastal_halo_dataset(
     if dims is None:
         try:
             ds_lon, ds_lat = detect_coord_pair(ds)
-            ds_coord_dims = _extract_spatial_dims_from_pair(ds_lon, ds_lat)
-        except (KeyError, ValueError):
+        except KeyError:
             ds_coord_dims = None
+        else:
+            try:
+                ds_coord_dims = _extract_spatial_dims_from_pair(ds_lon, ds_lat)
+            except ValueError:
+                ds_coord_dims = None
 
     out_vars: dict[Any, Any] = {}
     processed_any = False
@@ -1189,8 +1193,14 @@ def _fill_coastal_halo_dataset(
             explicit_hint: tuple[str, str] | None = None
             try:
                 v_lon, v_lat = detect_coord_pair(da)
-                var_dims = _extract_spatial_dims_from_pair(v_lon, v_lat)
-            except (KeyError, ValueError):
+            except KeyError:
+                v_lon, v_lat = None, None
+            if v_lon is not None and v_lat is not None:
+                try:
+                    var_dims = _extract_spatial_dims_from_pair(v_lon, v_lat)
+                except ValueError:
+                    var_dims = None
+            if var_dims is None:
                 if ds_coord_dims is not None and ds_coord_dims[0] in da.dims and ds_coord_dims[1] in da.dims:
                     var_dims = ds_coord_dims
                     explicit_hint = ds_coord_dims

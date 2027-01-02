@@ -36,7 +36,7 @@ BINARY_MEDIA_SUFFIXES = frozenset(
 )
 
 FORBIDDEN_HEAVY_TOP_IMPORTS = frozenset(
-    {"xarray", "dask", "pandas", "geopandas", "shapely", "matplotlib", "cartopy"}
+    {"xarray", "cf_xarray", "dask", "pandas", "geopandas", "shapely", "matplotlib", "cartopy"}
 )
 NO_NUMPY_TOP_MODULES = frozenset(
     {

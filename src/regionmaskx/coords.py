@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import threading
 import warnings
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
 import numpy as np
 from numpy.typing import NDArray
 
-from ._optional import import_optional_dependency
+from ._optional import import_optional_dependency, try_import_optional
 
 _LON_CANDIDATES = (
     "lon",
@@ -156,38 +157,149 @@ def _maybe_convert_radians(
     return vals
 
 
-def _find_cf_coord(obj: Any, axis: str, std_name: str, unit_hint: str, fallbacks: tuple[str, ...]) -> Any:
-    coords = obj.coords
+_CF_LON_UNITS = frozenset(
+    {
+        "degrees_east",
+        "degree_east",
+        "degree_e",
+        "degrees_e",
+        "degreee",
+        "degreese",
+    }
+)
+_CF_LAT_UNITS = frozenset(
+    {
+        "degrees_north",
+        "degree_north",
+        "degree_n",
+        "degrees_n",
+        "degreen",
+        "degreesn",
+    }
+)
+
+
+def _dedupe_names(names: list[Any]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in names:
+        key = str(item)
+        if key not in seen:
+            seen.add(key)
+            out.append(key)
+    return out
+
+
+def _has_coord_key(obj: Any, name: str) -> bool:
+    """Return True if *obj* can be indexed directly with *name*."""
+    if is_xarray_object(obj):
+        if hasattr(obj, "data_vars"):
+            return name in obj
+        return name in obj.coords
+    if isinstance(obj, Mapping):
+        return name in obj
+    return False
+
+
+def _lookup_coord_key(obj: Any, name: str) -> Any:
+    """Index ``obj[name]`` with an actionable ``KeyError`` if missing."""
+    try:
+        return obj[name]
+    except KeyError as exc:
+        if is_xarray_object(obj):
+            if hasattr(obj, "data_vars"):
+                avail = list(obj.coords) + list(obj.data_vars)
+            else:
+                avail = list(obj.coords)
+            raise KeyError(
+                f"Coordinate {name!r} not found in {type(obj).__name__}; available: {avail}"
+            ) from exc
+        if isinstance(obj, Mapping):
+            raise KeyError(
+                f"Coordinate {name!r} not found in {type(obj).__name__}; available keys: {list(obj.keys())}"
+            ) from exc
+        raise
+
+
+def _collect_cf_candidates_via_accessor(obj: Any, axis: str, std_name: str) -> list[str] | None:
+    """Collect CF candidate variable names using ``cf_xarray``, or ``None`` if unavailable."""
+    if try_import_optional("cf_xarray") is None:
+        return None
+    cf_acc = getattr(obj, "cf", None)
+    if cf_acc is None:
+        return None
+    geo_cands = _dedupe_names(
+        list(cf_acc.coordinates.get(std_name, ())) + list(cf_acc.standard_names.get(std_name, ()))
+    )
+    if geo_cands:
+        return geo_cands
     proj_std_name = "projection_x_coordinate" if axis == "X" else "projection_y_coordinate"
-    valid_std_names = (std_name, proj_std_name)
-    # 1. Exact CF attributes
-    for _cname, cval in coords.items():
-        attrs = getattr(cval, "attrs", {})
-        if attrs.get("standard_name") in valid_std_names or attrs.get("axis") == axis:
-            return cval
-    # 2. CF units hint
-    for _cname, cval in coords.items():
-        attrs = getattr(cval, "attrs", {})
-        if unit_hint in str(attrs.get("units", "")).lower():
-            return cval
-    # 3. Common coordinate names
+    return _dedupe_names(list(cf_acc.standard_names.get(proj_std_name, ())) + list(cf_acc.axes.get(axis, ())))
+
+
+def _collect_cf_candidates_builtin(obj: Any, axis: str, std_name: str) -> list[str]:
+    """Strictly collect CF candidate variable names without name heuristics."""
+    valid_units = _CF_LON_UNITS if axis == "X" else _CF_LAT_UNITS
+    axis_type = "Lon" if axis == "X" else "Lat"
+    proj_std_name = "projection_x_coordinate" if axis == "X" else "projection_y_coordinate"
+    coords = getattr(obj, "coords", {})
+    data_vars = getattr(obj, "data_vars", None)
+
+    geo_cands: list[Any] = []
+    for cname, cval in coords.items():
+        attrs = getattr(cval, "attrs", {}) or {}
+        units = str(attrs.get("units", "")).strip().lower()
+        if (
+            attrs.get("standard_name") == std_name
+            or units in valid_units
+            or attrs.get("_CoordinateAxisType") == axis_type
+        ):
+            geo_cands.append(cname)
+    if data_vars is not None:
+        for vname, vval in data_vars.items():
+            attrs = getattr(vval, "attrs", {}) or {}
+            if attrs.get("standard_name") == std_name:
+                geo_cands.append(vname)
+
+    deduped_geo = _dedupe_names(geo_cands)
+    if deduped_geo:
+        return deduped_geo
+
+    proj_cands: list[Any] = []
+    for cname, cval in coords.items():
+        attrs = getattr(cval, "attrs", {}) or {}
+        if attrs.get("standard_name") == proj_std_name or attrs.get("axis") == axis:
+            proj_cands.append(cname)
+    if data_vars is not None:
+        for vname, vval in data_vars.items():
+            attrs = getattr(vval, "attrs", {}) or {}
+            if attrs.get("standard_name") == proj_std_name or attrs.get("axis") == axis:
+                proj_cands.append(vname)
+    return _dedupe_names(proj_cands)
+
+
+def _collect_cf_candidates(obj: Any, axis: str, std_name: str) -> list[str]:
+    """Collect all CF candidate names for *std_name*/*axis* on an xarray object."""
+    via_acc = _collect_cf_candidates_via_accessor(obj, axis, std_name)
+    if via_acc is not None:
+        return via_acc
+    return _collect_cf_candidates_builtin(obj, axis, std_name)
+
+
+def _find_name_coord(obj: Any, std_name: str, fallbacks: tuple[str, ...]) -> Any:
+    """Resolve a coordinate by common name heuristics when CF metadata is absent."""
+    coords = obj.coords
     for name in fallbacks:
         if name in coords:
             return coords[name]
-    # 4. Case-insensitive fallback
     lower_map = {str(k).lower(): k for k in coords}
     for name in fallbacks:
         key = lower_map.get(name.lower())
         if key is not None:
             return coords[key]
 
-    # 5. For Dataset objects, check data_vars for explicit geospatial names/CF attrs
     data_vars = getattr(obj, "data_vars", None)
     if data_vars is not None:
-        for _vname, vval in data_vars.items():
-            attrs = getattr(vval, "attrs", {})
-            if attrs.get("standard_name") in valid_std_names or attrs.get("axis") == axis:
-                return vval
         strict_fallbacks = tuple(n for n in fallbacks if n not in ("x", "y"))
         for name in strict_fallbacks:
             if name in data_vars:
@@ -198,12 +310,111 @@ def _find_cf_coord(obj: Any, axis: str, std_name: str, unit_hint: str, fallbacks
     )
 
 
-def detect_coord_pair(obj: Any, *, use_cf: bool | None = None) -> tuple[Any, Any]:
-    """Locate ``(lon, lat)`` coordinate objects on an xarray DataArray/Dataset."""
+def _assert_unambiguous_cf_coord(
+    obj: Any,
+    cands: list[str],
+    std_name: str,
+    literal_name: str,
+    *,
+    check_literal_conflict: bool,
+) -> str | None:
+    if len(cands) > 1:
+        raise ValueError(
+            f"Ambiguous CF {std_name} coordinates found: {cands}. "
+            "Pass explicit lon/lat coordinates or set `use_cf=False`."
+        )
+    if len(cands) == 1:
+        chosen = cands[0]
+        if check_literal_conflict and chosen != literal_name and _has_coord_key(obj, literal_name):
+            raise ValueError(
+                f"Ambiguous {std_name} coordinate: CF metadata identified {chosen!r}, "
+                f"which conflicts with literal {literal_name!r}. "
+                f"Pass `use_cf=True` to use the CF coordinate or `use_cf=False` to use {literal_name!r}."
+            )
+        return chosen
+    return None
+
+
+def _find_cf_coord(
+    obj: Any,
+    axis: str,
+    std_name: str,
+    unit_hint: str,
+    fallbacks: tuple[str, ...],
+    *,
+    use_cf: bool | None = None,
+) -> Any:
+    del unit_hint  # Retained for backwards-compatible internal signature.
+    literal_name = "lon" if axis == "X" else "lat"
     if use_cf is False:
-        return obj.coords["lon"], obj.coords["lat"]
-    lon_obj = _find_cf_coord(obj, "X", "longitude", "degrees_east", _LON_CANDIDATES)
-    lat_obj = _find_cf_coord(obj, "Y", "latitude", "degrees_north", _LAT_CANDIDATES)
+        return _lookup_coord_key(obj, literal_name)
+    cands = _collect_cf_candidates(obj, axis, std_name)
+    chosen = _assert_unambiguous_cf_coord(
+        obj,
+        cands,
+        std_name,
+        literal_name,
+        check_literal_conflict=(use_cf is None),
+    )
+    if chosen is not None:
+        return obj[chosen]
+    if use_cf is True:
+        raise KeyError(
+            f"Could not find CF {std_name} coordinate in {type(obj).__name__}. "
+            "Set `use_cf=False` or pass lon and lat explicitly."
+        )
+    return _find_name_coord(obj, std_name, fallbacks)
+
+
+def detect_coord_pair(obj: Any, *, use_cf: bool | None = None) -> tuple[Any, Any]:
+    """Locate ``(lon, lat)`` coordinate objects on an xarray object or ``Mapping``."""
+    if use_cf is not None and not isinstance(use_cf, bool):
+        raise ValueError(f"`use_cf` must be True, False, or None; got {use_cf!r}")
+
+    is_xr = is_xarray_object(obj)
+    if not is_xr and not isinstance(obj, Mapping):
+        raise TypeError(f"Expected an xarray DataArray/Dataset or Mapping, got {type(obj).__name__}")
+
+    if use_cf is False:
+        return _lookup_coord_key(obj, "lon"), _lookup_coord_key(obj, "lat")
+
+    if not is_xr:
+        if use_cf is True:
+            raise TypeError(
+                f"Cannot use `use_cf=True` with {type(obj).__name__}; CF metadata lookup requires an "
+                "xarray DataArray or Dataset. Pass `use_cf=False` or `use_cf=None` for Mapping inputs."
+            )
+        return _lookup_coord_key(obj, "lon"), _lookup_coord_key(obj, "lat")
+
+    lon_cands = _collect_cf_candidates(obj, "X", "longitude")
+    lat_cands = _collect_cf_candidates(obj, "Y", "latitude")
+
+    lon_cf = _assert_unambiguous_cf_coord(
+        obj,
+        lon_cands,
+        "longitude",
+        "lon",
+        check_literal_conflict=(use_cf is None),
+    )
+    lat_cf = _assert_unambiguous_cf_coord(
+        obj,
+        lat_cands,
+        "latitude",
+        "lat",
+        check_literal_conflict=(use_cf is None),
+    )
+
+    if use_cf is True:
+        if lon_cf is None or lat_cf is None:
+            raise KeyError(
+                f"Could not find CF longitude/latitude coordinates in {type(obj).__name__} "
+                f"(found longitude={lon_cands}, latitude={lat_cands}). "
+                "Set `use_cf=False` or pass lon and lat explicitly."
+            )
+        return obj[lon_cf], obj[lat_cf]
+
+    lon_obj = obj[lon_cf] if lon_cf is not None else _find_name_coord(obj, "longitude", _LON_CANDIDATES)
+    lat_obj = obj[lat_cf] if lat_cf is not None else _find_name_coord(obj, "latitude", _LAT_CANDIDATES)
     return lon_obj, lat_obj
 
 
@@ -438,26 +649,31 @@ def extract_grid_coords(
     from_xr = is_xarray_object(lon_or_obj) or (lat is not None and is_xarray_object(lat))
 
     if lat is None:
-        if not is_xarray_object(lon_or_obj):
-            if isinstance(lon_or_obj, (str, bytes, bytearray, dict, set, frozenset, bool, np.bool_)):
+        if is_xarray_object(lon_or_obj):
+            try:
+                lon_obj, lat_obj = detect_coord_pair(lon_or_obj, use_cf=use_cf)
+            except KeyError:
+                hp_grid = detect_healpix_grid(lon_or_obj)
+                if hp_grid is not None:
+                    return hp_grid
+                raise
+        elif isinstance(lon_or_obj, Mapping):
+            lon_obj, lat_obj = detect_coord_pair(lon_or_obj, use_cf=use_cf)
+        else:
+            if isinstance(lon_or_obj, (str, bytes, bytearray, set, frozenset, bool, np.bool_)):
                 raise TypeError(
-                    "lon must be an xarray DataArray/Dataset or numeric coordinate array, "
+                    "lon must be an xarray DataArray/Dataset, Mapping, or numeric coordinate array, "
                     f"got {type(lon_or_obj).__name__}"
                 )
             raise TypeError(
                 "When passing NumPy arrays, both 'lon' and 'lat' must be provided; "
-                "pass an xarray DataArray/Dataset for single-argument coordinate detection."
+                "pass an xarray DataArray/Dataset or Mapping for single-argument coordinate detection."
             )
-        try:
-            lon_obj, lat_obj = detect_coord_pair(lon_or_obj, use_cf=use_cf)
-        except KeyError:
-            hp_grid = detect_healpix_grid(lon_or_obj)
-            if hp_grid is not None:
-                return hp_grid
-            raise
     else:
         lon_obj = lon_or_obj
         lat_obj = lat
+
+    from_xr = is_xarray_object(lon_or_obj) or is_xarray_object(lon_obj) or is_xarray_object(lat_obj)
 
     if (
         is_xarray_object(lon_obj)
