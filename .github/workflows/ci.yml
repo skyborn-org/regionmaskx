@@ -245,7 +245,7 @@ jobs:
           set -euo pipefail
           python -B -m pip install --upgrade pip "maturin>=1.0,<2.0" numpy pytest
           if [ "${{ matrix.full-optional }}" = "true" ]; then
-            python -B -m pip install xarray "dask[array]" matplotlib
+            python -B -m pip install xarray "dask[array]" matplotlib "cartopy>=0.21" "geopandas>=0.13" "shapely>=2.0" "pyproj>=3.5"
           fi
 
       - name: Build wheel, check size, typing stubs & zero C linkage
@@ -309,6 +309,13 @@ jobs:
           assert loaded == [], f"Forbidden eager imports on `import regionmaskx`: {loaded}"
           print("STRICT_LAZY_IMPORT_OK")
           PY
+
+      - name: Verify geospatial extras import (full-optional lane)
+        if: matrix.full-optional == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -c "import cartopy, geopandas, pyproj, shapely; print('GEO_EXTRAS_OK', cartopy.__version__, geopandas.__version__, shapely.__version__, pyproj.__version__)"
 
       - name: Run pytest suite (zero cache & zero bytecode)
         shell: bash
