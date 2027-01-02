@@ -40,8 +40,9 @@ pub fn validate_min_valid_frac(min_valid_frac: Option<f64>) -> Result<Option<f64
     Ok(min_valid_frac)
 }
 
+/// Returns `true` when `valid_w / total_w` falls below `min_valid_frac` (within `1e-12` tolerance).
 #[inline]
-fn coverage_insufficient(valid_w: f64, total_w: f64, min_valid_frac: Option<f64>) -> bool {
+pub fn coverage_insufficient(valid_w: f64, total_w: f64, min_valid_frac: Option<f64>) -> bool {
     let Some(mvf) = min_valid_frac else {
         return false;
     };
@@ -51,8 +52,9 @@ fn coverage_insufficient(valid_w: f64, total_w: f64, min_valid_frac: Option<f64>
     total_w <= 0.0 || !valid_w.is_finite() || (valid_w + 1e-12 * total_w < mvf * total_w)
 }
 
+/// Selects the smaller `(value, index)` pair, breaking ties toward the smallest non-negative index.
 #[inline]
-fn pick_min_pair(a_val: f64, a_idx: i64, b_val: f64, b_idx: i64) -> (f64, i64) {
+pub fn pick_min_pair(a_val: f64, a_idx: i64, b_val: f64, b_idx: i64) -> (f64, i64) {
     if a_val < b_val {
         return (a_val, a_idx);
     }
@@ -69,8 +71,9 @@ fn pick_min_pair(a_val: f64, a_idx: i64, b_val: f64, b_idx: i64) -> (f64, i64) {
     (a_val, idx)
 }
 
+/// Selects the larger `(value, index)` pair, breaking ties toward the smallest non-negative index.
 #[inline]
-fn pick_max_pair(a_val: f64, a_idx: i64, b_val: f64, b_idx: i64) -> (f64, i64) {
+pub fn pick_max_pair(a_val: f64, a_idx: i64, b_val: f64, b_idx: i64) -> (f64, i64) {
     if a_val > b_val {
         return (a_val, a_idx);
     }
