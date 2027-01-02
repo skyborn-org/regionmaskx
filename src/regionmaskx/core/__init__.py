@@ -5499,6 +5499,13 @@ class Regions:
         # whereas overlap=True raises on 2D mask() or preserves all in 3D.
         return not bool(use_ov)
 
+    @staticmethod
+    def _overlap_resolution_without_detection(overlap: bool | None) -> bool:
+        # 3D masks and regional reductions preserve all overlapping regions and never
+        # read MaskOptions.use_overlap_resolution in Rust, so avoid triggering lazy
+        # all-pairs overlap detection when overlap is omitted.
+        return False if overlap is None else not bool(overlap)
+
     def mask(
         self,
         lon_or_obj: Any,
@@ -6183,7 +6190,7 @@ class Regions:
         _validate_min_frac(min_frac)
         opts = get_options()
         parallel = bool(opts["parallel"])
-        use_ov_res = self._effective_overlap_resolution(overlap)
+        use_ov_res = self._overlap_resolution_without_detection(overlap)
 
         is_dask_input = (
             lat is None
@@ -6802,7 +6809,7 @@ class Regions:
         """Compute exact analytical cell-polygon fractional overlap in ``[0.0, 1.0]``."""
         opts = get_options()
         parallel = bool(opts["parallel"])
-        use_ov_res = self._effective_overlap_resolution(overlap)
+        use_ov_res = self._overlap_resolution_without_detection(overlap)
 
         is_f64 = dtype in ("float64", np.float64, float)
         if not is_f64 and dtype not in ("float32", np.float32, None):
@@ -7189,7 +7196,7 @@ class Regions:
     ) -> ReductionPlan:
         opts = get_options()
         parallel = bool(opts["parallel"])
-        use_ov_res = self._effective_overlap_resolution(overlap)
+        use_ov_res = self._overlap_resolution_without_detection(overlap)
         lb_arr = lon_b
         pb_arr = lat_b
         if pre_validated:
@@ -7393,7 +7400,7 @@ class Regions:
 
         opts = get_options()
         parallel = bool(opts["parallel"])
-        use_ov_res = self._effective_overlap_resolution(overlap)
+        use_ov_res = self._overlap_resolution_without_detection(overlap)
         use_cell_area = isinstance(weights, str) and weights.lower() == "area"
         infer_b_xform = bool(fractional or use_cell_area)
 
@@ -7646,7 +7653,7 @@ class Regions:
         mvf = _validate_min_valid_frac(min_valid_frac)
         opts = get_options()
         parallel = bool(opts["parallel"])
-        use_ov_res = self._effective_overlap_resolution(overlap)
+        use_ov_res = self._overlap_resolution_without_detection(overlap)
         use_cell_area = isinstance(weights, str) and weights.lower() == "area"
         infer_b_xform = bool(fractional or use_cell_area)
 
