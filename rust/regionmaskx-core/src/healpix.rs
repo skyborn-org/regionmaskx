@@ -9,6 +9,7 @@ use std::f64::consts::PI;
 use rayon::prelude::*;
 
 use crate::geometry::lon_wrap_shift_range;
+use crate::reduce::eval_weighted_point_chunk;
 use crate::scanline::{compute_region_ranks, point_in_part};
 use crate::spatial::{PreparedPart, RegionSpatialIndex};
 use crate::unstructured::tile_strictly_inside_part;
@@ -991,6 +992,174 @@ pub(crate) fn validate_cell_ids(nside: u64, cell_ids: &[u64]) -> Result<u64, Cor
 }
 
 #[inline]
+fn decode_cell_lonlat(nside: u64, nest: bool, id: u64) -> (f64, f64) {
+    if nest {
+        let (ix, iy, face) = nest_to_xyf(nside, id);
+        let (jr, jp, nr, kshift) = xyf_to_ring_params(nside, ix, iy, face);
+        let (z, phi) = ring_params_to_z_phi(nside, jr, jp, nr, kshift);
+        z_phi_to_lonlat_deg(z, phi)
+    } else {
+        let (jr, jp, nr, kshift) = ring_to_params(nside, id);
+        let (z, phi) = ring_params_to_z_phi(nside, jr, jp, nr, kshift);
+        z_phi_to_lonlat_deg(z, phi)
+    }
+}
+
+struct DecodedSubsetChunk {
+    coords: [(f64, f64); SUBSET_CHUNK],
+    len: usize,
+    min_lon: f64,
+    max_lon: f64,
+    min_lat: f64,
+    max_lat: f64,
+    coherent: bool,
+}
+
+impl DecodedSubsetChunk {
+    #[inline]
+    fn decode(nside: u64, nest: bool, id_chunk: &[u64]) -> Self {
+        let mut coords = [(0.0_f64, 0.0_f64); SUBSET_CHUNK];
+        let mut min_lon = f64::INFINITY;
+        let mut max_lon = f64::NEG_INFINITY;
+        let mut min_lat = f64::INFINITY;
+        let mut max_lat = f64::NEG_INFINITY;
+        for (k, &id) in id_chunk.iter().enumerate() {
+            let (px, py) = decode_cell_lonlat(nside, nest, id);
+            coords[k] = (px, py);
+            min_lon = min_lon.min(px);
+            max_lon = max_lon.max(px);
+            min_lat = min_lat.min(py);
+            max_lat = max_lat.max(py);
+        }
+        let coherent = (max_lon - min_lon) <= 45.0 && (max_lat - min_lat) <= 45.0;
+        Self {
+            coords,
+            len: id_chunk.len(),
+            min_lon,
+            max_lon,
+            min_lat,
+            max_lat,
+            coherent,
+        }
+    }
+
+    #[inline]
+    fn may_intersect_part(&self, part: &PreparedPart, wrap_lon: bool) -> bool {
+        if self.max_lat < part.bbox.min_lat || self.min_lat > part.bbox.max_lat {
+            return false;
+        }
+        if self.coherent
+            && part.pole_mode == PoleMode::None
+            && lon_wrap_shift_range(
+                part.bbox.min_lon,
+                part.bbox.max_lon,
+                self.min_lon,
+                self.max_lon,
+                wrap_lon,
+            )
+            .is_empty()
+        {
+            return false;
+        }
+        true
+    }
+
+    #[inline]
+    fn fill_mask_chunk(
+        &self,
+        spatial: &RegionSpatialIndex,
+        region_parts: &[PreparedPart],
+        out_chunk: &mut [u8],
+        opts: MaskOptions,
+    ) -> bool {
+        let mut any_hit = false;
+        for part in region_parts {
+            if !self.may_intersect_part(part, opts.wrap_lon) {
+                continue;
+            }
+            for (k, dst) in out_chunk.iter_mut().enumerate() {
+                if *dst != 0 {
+                    continue;
+                }
+                if point_in_part(spatial, part, self.coords[k].0, self.coords[k].1, opts) {
+                    *dst = 1;
+                    any_hit = true;
+                }
+            }
+        }
+        any_hit
+    }
+
+    #[inline]
+    fn any_hit_in_parts(
+        &self,
+        spatial: &RegionSpatialIndex,
+        region_parts: &[PreparedPart],
+        opts: MaskOptions,
+    ) -> bool {
+        for part in region_parts {
+            if !self.may_intersect_part(part, opts.wrap_lon) {
+                continue;
+            }
+            for &(px, py) in &self.coords[..self.len] {
+                if point_in_part(spatial, part, px, py, opts) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+#[inline]
+fn filter_subset_candidate_regions(
+    regions: &PreparedRegions,
+    nside: u64,
+    nest: bool,
+    ids: &[u64],
+    opts: MaskOptions,
+) -> Vec<usize> {
+    let arena = regions.arena();
+    let parts = regions.spatial_index().parts();
+    let mut g_min_lon = f64::INFINITY;
+    let mut g_max_lon = f64::NEG_INFINITY;
+    let mut g_min_lat = f64::INFINITY;
+    let mut g_max_lat = f64::NEG_INFINITY;
+    for &id in ids {
+        let (px, py) = decode_cell_lonlat(nside, nest, id);
+        g_min_lon = g_min_lon.min(px);
+        g_max_lon = g_max_lon.max(px);
+        g_min_lat = g_min_lat.min(py);
+        g_max_lat = g_max_lat.max(py);
+    }
+    let g_coherent = (g_max_lon - g_min_lon) <= 180.0;
+    (0..regions.len())
+        .filter(|&r| {
+            let rec = &arena.regions[r];
+            let p_start = rec.part_start as usize;
+            let p_end = p_start + rec.part_count as usize;
+            (p_start..p_end).any(|p_idx| {
+                let part = &parts[p_idx];
+                if g_max_lat < part.bbox.min_lat || g_min_lat > part.bbox.max_lat {
+                    return false;
+                }
+                if !g_coherent || part.pole_mode != PoleMode::None {
+                    return true;
+                }
+                !lon_wrap_shift_range(
+                    part.bbox.min_lon,
+                    part.bbox.max_lon,
+                    g_min_lon,
+                    g_max_lon,
+                    opts.wrap_lon,
+                )
+                .is_empty()
+            })
+        })
+        .collect()
+}
+
+#[inline]
 #[allow(clippy::too_many_arguments)]
 fn eval_subset_chunk_i32(
     spatial: &RegionSpatialIndex,
@@ -1003,44 +1172,15 @@ fn eval_subset_chunk_i32(
     candidates: &mut Vec<u32>,
     ranked: &mut Vec<(u32, u32)>,
 ) {
-    let mut coords = [(0.0_f64, 0.0_f64); SUBSET_CHUNK];
-    let mut min_lon = f64::INFINITY;
-    let mut max_lon = f64::NEG_INFINITY;
-    let mut min_lat = f64::INFINITY;
-    let mut max_lat = f64::NEG_INFINITY;
-    for (k, &id) in ids_chunk.iter().enumerate() {
-        let (px, py) = if nest {
-            let (ix, iy, face) = nest_to_xyf(nside, id);
-            let (jr, jp, nr, kshift) = xyf_to_ring_params(nside, ix, iy, face);
-            let (z, phi) = ring_params_to_z_phi(nside, jr, jp, nr, kshift);
-            z_phi_to_lonlat_deg(z, phi)
-        } else {
-            let (jr, jp, nr, kshift) = ring_to_params(nside, id);
-            let (z, phi) = ring_params_to_z_phi(nside, jr, jp, nr, kshift);
-            z_phi_to_lonlat_deg(z, phi)
-        };
-        coords[k] = (px, py);
-        if px < min_lon {
-            min_lon = px;
-        }
-        if px > max_lon {
-            max_lon = px;
-        }
-        if py < min_lat {
-            min_lat = py;
-        }
-        if py > max_lat {
-            max_lat = py;
-        }
-    }
+    let chunk = DecodedSubsetChunk::decode(nside, nest, ids_chunk);
 
     let parts = spatial.parts();
-    if (max_lon - min_lon) <= 45.0 && (max_lat - min_lat) <= 45.0 {
+    if chunk.coherent {
         spatial.query_candidates_into(
-            min_lon,
-            min_lat,
-            max_lon,
-            max_lat,
+            chunk.min_lon,
+            chunk.min_lat,
+            chunk.max_lon,
+            chunk.max_lat,
             opts.wrap_lon,
             candidates,
         );
@@ -1055,7 +1195,7 @@ fn eval_subset_chunk_i32(
         }
         ranked.sort_unstable();
         for (k, dst) in out_chunk.iter_mut().enumerate() {
-            let (px, py) = coords[k];
+            let (px, py) = chunk.coords[k];
             let mut hit = -1i32;
             for &(_, p_idx) in ranked.iter() {
                 let part = &parts[p_idx as usize];
@@ -1068,7 +1208,7 @@ fn eval_subset_chunk_i32(
         }
     } else {
         for (k, dst) in out_chunk.iter_mut().enumerate() {
-            let (px, py) = coords[k];
+            let (px, py) = chunk.coords[k];
             spatial.query_candidates_into(px, py, px, py, opts.wrap_lon, candidates);
             if candidates.is_empty() {
                 *dst = -1;
@@ -1479,55 +1619,8 @@ fn mask_healpix_3d_bool_planes_into(
                 .chunks_mut(SUBSET_CHUNK)
                 .zip(ids.chunks(SUBSET_CHUNK))
             {
-                let mut coords = [(0.0_f64, 0.0_f64); SUBSET_CHUNK];
-                let mut min_lon = f64::INFINITY;
-                let mut max_lon = f64::NEG_INFINITY;
-                let mut min_lat = f64::INFINITY;
-                let mut max_lat = f64::NEG_INFINITY;
-                for (k, &id) in id_chunk.iter().enumerate() {
-                    let (px, py) = if nest {
-                        let (ix, iy, face) = nest_to_xyf(nside, id);
-                        let (jr, jp, nr, kshift) = xyf_to_ring_params(nside, ix, iy, face);
-                        let (z, phi) = ring_params_to_z_phi(nside, jr, jp, nr, kshift);
-                        z_phi_to_lonlat_deg(z, phi)
-                    } else {
-                        let (jr, jp, nr, kshift) = ring_to_params(nside, id);
-                        let (z, phi) = ring_params_to_z_phi(nside, jr, jp, nr, kshift);
-                        z_phi_to_lonlat_deg(z, phi)
-                    };
-                    coords[k] = (px, py);
-                    min_lon = min_lon.min(px);
-                    max_lon = max_lon.max(px);
-                    min_lat = min_lat.min(py);
-                    max_lat = max_lat.max(py);
-                }
-                let coherent = (max_lon - min_lon) <= 45.0 && (max_lat - min_lat) <= 45.0;
-                for part in &parts[p_start..p_end] {
-                    if max_lat < part.bbox.min_lat || min_lat > part.bbox.max_lat {
-                        continue;
-                    }
-                    if coherent
-                        && part.pole_mode == PoleMode::None
-                        && lon_wrap_shift_range(
-                            part.bbox.min_lon,
-                            part.bbox.max_lon,
-                            min_lon,
-                            max_lon,
-                            opts.wrap_lon,
-                        )
-                        .is_empty()
-                    {
-                        continue;
-                    }
-                    for (k, dst) in out_chunk.iter_mut().enumerate() {
-                        if *dst != 0 {
-                            continue;
-                        }
-                        if point_in_part(spatial, part, coords[k].0, coords[k].1, opts) {
-                            *dst = 1;
-                        }
-                    }
-                }
+                let chunk = DecodedSubsetChunk::decode(nside, nest, id_chunk);
+                let _ = chunk.fill_mask_chunk(spatial, &parts[p_start..p_end], out_chunk, opts);
             }
         };
 
@@ -1877,101 +1970,15 @@ pub fn active_healpix_bool_regions(
     let parts = spatial.parts();
 
     if let Some(ids) = cell_ids {
-        let mut g_min_lon = f64::INFINITY;
-        let mut g_max_lon = f64::NEG_INFINITY;
-        let mut g_min_lat = f64::INFINITY;
-        let mut g_max_lat = f64::NEG_INFINITY;
-        for &id in ids {
-            let (px, py) = if nest {
-                let (ix, iy, face) = nest_to_xyf(nside, id);
-                let (jr, jp, nr, kshift) = xyf_to_ring_params(nside, ix, iy, face);
-                let (z, phi) = ring_params_to_z_phi(nside, jr, jp, nr, kshift);
-                z_phi_to_lonlat_deg(z, phi)
-            } else {
-                let (jr, jp, nr, kshift) = ring_to_params(nside, id);
-                let (z, phi) = ring_params_to_z_phi(nside, jr, jp, nr, kshift);
-                z_phi_to_lonlat_deg(z, phi)
-            };
-            g_min_lon = g_min_lon.min(px);
-            g_max_lon = g_max_lon.max(px);
-            g_min_lat = g_min_lat.min(py);
-            g_max_lat = g_max_lat.max(py);
-        }
-        let g_coherent = (g_max_lon - g_min_lon) <= 180.0;
-        let candidate_regions: Vec<usize> = (0..n_regions)
-            .filter(|&r| {
-                let rec = &arena.regions[r];
-                let p_start = rec.part_start as usize;
-                let p_end = p_start + rec.part_count as usize;
-                (p_start..p_end).any(|p_idx| {
-                    let part = &parts[p_idx];
-                    if g_max_lat < part.bbox.min_lat || g_min_lat > part.bbox.max_lat {
-                        return false;
-                    }
-                    if !g_coherent || part.pole_mode != PoleMode::None {
-                        return true;
-                    }
-                    !lon_wrap_shift_range(
-                        part.bbox.min_lon,
-                        part.bbox.max_lon,
-                        g_min_lon,
-                        g_max_lon,
-                        opts.wrap_lon,
-                    )
-                    .is_empty()
-                })
-            })
-            .collect();
+        let candidate_regions = filter_subset_candidate_regions(regions, nside, nest, ids, opts);
         let has_hit_subset = |reg_idx: usize| -> bool {
             let rec = &arena.regions[reg_idx];
             let p_start = rec.part_start as usize;
             let p_end = p_start + rec.part_count as usize;
             for id_chunk in ids.chunks(SUBSET_CHUNK) {
-                let mut coords = [(0.0_f64, 0.0_f64); SUBSET_CHUNK];
-                let mut min_lon = f64::INFINITY;
-                let mut max_lon = f64::NEG_INFINITY;
-                let mut min_lat = f64::INFINITY;
-                let mut max_lat = f64::NEG_INFINITY;
-                for (k, &id) in id_chunk.iter().enumerate() {
-                    let (px, py) = if nest {
-                        let (ix, iy, face) = nest_to_xyf(nside, id);
-                        let (jr, jp, nr, kshift) = xyf_to_ring_params(nside, ix, iy, face);
-                        let (z, phi) = ring_params_to_z_phi(nside, jr, jp, nr, kshift);
-                        z_phi_to_lonlat_deg(z, phi)
-                    } else {
-                        let (jr, jp, nr, kshift) = ring_to_params(nside, id);
-                        let (z, phi) = ring_params_to_z_phi(nside, jr, jp, nr, kshift);
-                        z_phi_to_lonlat_deg(z, phi)
-                    };
-                    coords[k] = (px, py);
-                    min_lon = min_lon.min(px);
-                    max_lon = max_lon.max(px);
-                    min_lat = min_lat.min(py);
-                    max_lat = max_lat.max(py);
-                }
-                let coherent = (max_lon - min_lon) <= 45.0 && (max_lat - min_lat) <= 45.0;
-                for part in &parts[p_start..p_end] {
-                    if max_lat < part.bbox.min_lat || min_lat > part.bbox.max_lat {
-                        continue;
-                    }
-                    if coherent
-                        && part.pole_mode == PoleMode::None
-                        && lon_wrap_shift_range(
-                            part.bbox.min_lon,
-                            part.bbox.max_lon,
-                            min_lon,
-                            max_lon,
-                            opts.wrap_lon,
-                        )
-                        .is_empty()
-                    {
-                        continue;
-                    }
-                    for &(px, py) in &coords[..id_chunk.len()] {
-                        if point_in_part(spatial, part, px, py, opts) {
-                            return true;
-                        }
-                    }
+                let chunk = DecodedSubsetChunk::decode(nside, nest, id_chunk);
+                if chunk.any_hit_in_parts(spatial, &parts[p_start..p_end], opts) {
+                    return true;
                 }
             }
             false
@@ -2114,51 +2121,7 @@ pub fn mask_healpix_3d_bool_active(
     let parts = spatial.parts();
 
     let mut active_planes: Vec<(usize, Vec<u8>)> = if let Some(ids) = cell_ids {
-        let mut g_min_lon = f64::INFINITY;
-        let mut g_max_lon = f64::NEG_INFINITY;
-        let mut g_min_lat = f64::INFINITY;
-        let mut g_max_lat = f64::NEG_INFINITY;
-        for &id in ids {
-            let (px, py) = if nest {
-                let (ix, iy, face) = nest_to_xyf(nside, id);
-                let (jr, jp, nr, kshift) = xyf_to_ring_params(nside, ix, iy, face);
-                let (z, phi) = ring_params_to_z_phi(nside, jr, jp, nr, kshift);
-                z_phi_to_lonlat_deg(z, phi)
-            } else {
-                let (jr, jp, nr, kshift) = ring_to_params(nside, id);
-                let (z, phi) = ring_params_to_z_phi(nside, jr, jp, nr, kshift);
-                z_phi_to_lonlat_deg(z, phi)
-            };
-            g_min_lon = g_min_lon.min(px);
-            g_max_lon = g_max_lon.max(px);
-            g_min_lat = g_min_lat.min(py);
-            g_max_lat = g_max_lat.max(py);
-        }
-        let g_coherent = (g_max_lon - g_min_lon) <= 180.0;
-        let candidate_regions: Vec<usize> = (0..n_regions)
-            .filter(|&r| {
-                let rec = &arena.regions[r];
-                let p_start = rec.part_start as usize;
-                let p_end = p_start + rec.part_count as usize;
-                (p_start..p_end).any(|p_idx| {
-                    let part = &parts[p_idx];
-                    if g_max_lat < part.bbox.min_lat || g_min_lat > part.bbox.max_lat {
-                        return false;
-                    }
-                    if !g_coherent || part.pole_mode != PoleMode::None {
-                        return true;
-                    }
-                    !lon_wrap_shift_range(
-                        part.bbox.min_lon,
-                        part.bbox.max_lon,
-                        g_min_lon,
-                        g_max_lon,
-                        opts.wrap_lon,
-                    )
-                    .is_empty()
-                })
-            })
-            .collect();
+        let candidate_regions = filter_subset_candidate_regions(regions, nside, nest, ids, opts);
         if candidate_regions.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -2171,59 +2134,14 @@ pub fn mask_healpix_3d_bool_active(
             let mut chunk_buf = [0u8; SUBSET_CHUNK];
 
             for (chunk_idx, id_chunk) in ids.chunks(SUBSET_CHUNK).enumerate() {
-                let mut coords = [(0.0_f64, 0.0_f64); SUBSET_CHUNK];
-                let mut min_lon = f64::INFINITY;
-                let mut max_lon = f64::NEG_INFINITY;
-                let mut min_lat = f64::INFINITY;
-                let mut max_lat = f64::NEG_INFINITY;
-                for (k, &id) in id_chunk.iter().enumerate() {
-                    let (px, py) = if nest {
-                        let (ix, iy, face) = nest_to_xyf(nside, id);
-                        let (jr, jp, nr, kshift) = xyf_to_ring_params(nside, ix, iy, face);
-                        let (z, phi) = ring_params_to_z_phi(nside, jr, jp, nr, kshift);
-                        z_phi_to_lonlat_deg(z, phi)
-                    } else {
-                        let (jr, jp, nr, kshift) = ring_to_params(nside, id);
-                        let (z, phi) = ring_params_to_z_phi(nside, jr, jp, nr, kshift);
-                        z_phi_to_lonlat_deg(z, phi)
-                    };
-                    coords[k] = (px, py);
-                    min_lon = min_lon.min(px);
-                    max_lon = max_lon.max(px);
-                    min_lat = min_lat.min(py);
-                    max_lat = max_lat.max(py);
-                }
-                let coherent = (max_lon - min_lon) <= 45.0 && (max_lat - min_lat) <= 45.0;
+                let chunk = DecodedSubsetChunk::decode(nside, nest, id_chunk);
                 chunk_buf[..id_chunk.len()].fill(0);
-                let mut any_hit = false;
-                for part in &parts[p_start..p_end] {
-                    if max_lat < part.bbox.min_lat || min_lat > part.bbox.max_lat {
-                        continue;
-                    }
-                    if coherent
-                        && part.pole_mode == PoleMode::None
-                        && lon_wrap_shift_range(
-                            part.bbox.min_lon,
-                            part.bbox.max_lon,
-                            min_lon,
-                            max_lon,
-                            opts.wrap_lon,
-                        )
-                        .is_empty()
-                    {
-                        continue;
-                    }
-                    for (k, dst) in chunk_buf[..id_chunk.len()].iter_mut().enumerate() {
-                        if *dst != 0 {
-                            continue;
-                        }
-                        if point_in_part(spatial, part, coords[k].0, coords[k].1, opts) {
-                            *dst = 1;
-                            any_hit = true;
-                        }
-                    }
-                }
-                if any_hit {
+                if chunk.fill_mask_chunk(
+                    spatial,
+                    &parts[p_start..p_end],
+                    &mut chunk_buf[..id_chunk.len()],
+                    opts,
+                ) {
                     let base = chunk_idx * SUBSET_CHUNK;
                     let buf = plane_opt.get_or_insert_with(|| vec![0u8; n_cells]);
                     buf[base..base + id_chunk.len()].copy_from_slice(&chunk_buf[..id_chunk.len()]);
@@ -2254,35 +2172,7 @@ pub fn mask_healpix_3d_bool_active(
             (0..n_regions)
                 .into_par_iter()
                 .filter_map(|reg_idx| {
-                    let rec = &arena.regions[reg_idx];
-                    let p_start = rec.part_start as usize;
-                    let p_end = p_start + rec.part_count as usize;
-                    let mut plane_opt: Option<Vec<u8>> = None;
-                    for tile_idx in 0..n_root_tiles {
-                        let face = (tile_idx / ((root_nside * root_nside) as usize)) as u8;
-                        let in_face = (tile_idx as u64) % (root_nside * root_nside);
-                        let ix_t = compact_bits_u64(in_face);
-                        let iy_t = compact_bits_u64(in_face >> 1);
-                        let ipix_start = (tile_idx as u64) * (tile_len as u64);
-                        descend_nest_3d_lazy(
-                            spatial,
-                            p_start,
-                            p_end,
-                            nside,
-                            target_zoom,
-                            root_zoom,
-                            face,
-                            ix_t,
-                            iy_t,
-                            ipix_start,
-                            tile_len,
-                            tile_idx * tile_len,
-                            n_cells,
-                            &mut plane_opt,
-                            opts,
-                        );
-                    }
-                    plane_opt.map(|buf| (reg_idx, buf))
+                    eval_nest_region_3d_lazy(regions, reg_idx, nside, target_zoom, n_cells, opts)
                 })
                 .collect()
         } else if opts.parallel
@@ -2338,35 +2228,7 @@ pub fn mask_healpix_3d_bool_active(
         } else {
             (0..n_regions)
                 .filter_map(|reg_idx| {
-                    let rec = &arena.regions[reg_idx];
-                    let p_start = rec.part_start as usize;
-                    let p_end = p_start + rec.part_count as usize;
-                    let mut plane_opt: Option<Vec<u8>> = None;
-                    for tile_idx in 0..n_root_tiles {
-                        let face = (tile_idx / ((root_nside * root_nside) as usize)) as u8;
-                        let in_face = (tile_idx as u64) % (root_nside * root_nside);
-                        let ix_t = compact_bits_u64(in_face);
-                        let iy_t = compact_bits_u64(in_face >> 1);
-                        let ipix_start = (tile_idx as u64) * (tile_len as u64);
-                        descend_nest_3d_lazy(
-                            spatial,
-                            p_start,
-                            p_end,
-                            nside,
-                            target_zoom,
-                            root_zoom,
-                            face,
-                            ix_t,
-                            iy_t,
-                            ipix_start,
-                            tile_len,
-                            tile_idx * tile_len,
-                            n_cells,
-                            &mut plane_opt,
-                            opts,
-                        );
-                    }
-                    plane_opt.map(|buf| (reg_idx, buf))
+                    eval_nest_region_3d_lazy(regions, reg_idx, nside, target_zoom, n_cells, opts)
                 })
                 .collect()
         }
@@ -2499,6 +2361,52 @@ pub fn mask_healpix_3d_bool_active(
 }
 
 #[inline]
+fn eval_nest_region_3d_lazy(
+    regions: &PreparedRegions,
+    reg_idx: usize,
+    nside: u64,
+    target_zoom: u32,
+    n_cells: usize,
+    opts: MaskOptions,
+) -> Option<(usize, Vec<u8>)> {
+    let spatial = regions.spatial_index();
+    let rec = &regions.arena().regions[reg_idx];
+    let p_start = rec.part_start as usize;
+    let p_end = p_start + rec.part_count as usize;
+    let root_zoom = target_zoom.min(3);
+    let root_nside = 1u64 << root_zoom;
+    let rem_zoom = target_zoom - root_zoom;
+    let tile_len = 1usize << (2 * rem_zoom);
+    let n_root_tiles = 12 * (root_nside * root_nside) as usize;
+    let mut plane_opt: Option<Vec<u8>> = None;
+    for tile_idx in 0..n_root_tiles {
+        let face = (tile_idx / ((root_nside * root_nside) as usize)) as u8;
+        let in_face = (tile_idx as u64) % (root_nside * root_nside);
+        let ix_t = compact_bits_u64(in_face);
+        let iy_t = compact_bits_u64(in_face >> 1);
+        let ipix_start = (tile_idx as u64) * (tile_len as u64);
+        descend_nest_3d_lazy(
+            spatial,
+            p_start,
+            p_end,
+            nside,
+            target_zoom,
+            root_zoom,
+            face,
+            ix_t,
+            iy_t,
+            ipix_start,
+            tile_len,
+            tile_idx * tile_len,
+            n_cells,
+            &mut plane_opt,
+            opts,
+        );
+    }
+    plane_opt.map(|buf| (reg_idx, buf))
+}
+
+#[inline]
 fn cell_weight_healpix(
     nside: u64,
     nest: bool,
@@ -2515,16 +2423,7 @@ fn cell_weight_healpix(
         return None;
     }
     let cos_w = if cos_lat {
-        let (_, lat) = if nest {
-            let (ix, iy, face) = nest_to_xyf(nside, pix_id);
-            let (jr, jp, nr, kshift) = xyf_to_ring_params(nside, ix, iy, face);
-            let (z, phi) = ring_params_to_z_phi(nside, jr, jp, nr, kshift);
-            z_phi_to_lonlat_deg(z, phi)
-        } else {
-            let (jr, jp, nr, kshift) = ring_to_params(nside, pix_id);
-            let (z, phi) = ring_params_to_z_phi(nside, jr, jp, nr, kshift);
-            z_phi_to_lonlat_deg(z, phi)
-        };
+        let (_, lat) = decode_cell_lonlat(nside, nest, pix_id);
         (lat * DEG2RAD).cos().max(0.0)
     } else {
         1.0
@@ -2693,57 +2592,9 @@ pub(crate) fn build_healpix_plan_parts(
         let eval_chunk = |chunk_idx: usize| -> Vec<(u32, u32, f64)> {
             let start = chunk_idx * SUBSET_CHUNK;
             let end = (start + SUBSET_CHUNK).min(n_cells);
-            let mut candidates = Vec::new();
-            let mut hit_regions = Vec::new();
-            let mut out = Vec::new();
-            for c_idx in start..end {
-                let id = ids[c_idx];
-                let (px, py) = if nest {
-                    let (ix, iy, face) = nest_to_xyf(nside, id);
-                    let (jr, jp, nr, kshift) = xyf_to_ring_params(nside, ix, iy, face);
-                    let (z, phi) = ring_params_to_z_phi(nside, jr, jp, nr, kshift);
-                    z_phi_to_lonlat_deg(z, phi)
-                } else {
-                    let (jr, jp, nr, kshift) = ring_to_params(nside, id);
-                    let (z, phi) = ring_params_to_z_phi(nside, jr, jp, nr, kshift);
-                    z_phi_to_lonlat_deg(z, phi)
-                };
-                let user_w = match weights {
-                    Some(w) => w[c_idx],
-                    None => 1.0,
-                };
-                if !user_w.is_finite() || user_w <= 0.0 {
-                    continue;
-                }
-                let cos_w = if cos_lat {
-                    (py * DEG2RAD).cos().max(0.0)
-                } else {
-                    1.0
-                };
-                let combined = user_w * cos_w;
-                if !combined.is_finite() || combined <= 0.0 {
-                    continue;
-                }
-                spatial.query_candidates_into(px, py, px, py, opts.wrap_lon, &mut candidates);
-                if candidates.is_empty() {
-                    continue;
-                }
-                hit_regions.clear();
-                for &p_idx in &candidates {
-                    let part = &spatial.parts()[p_idx as usize];
-                    if point_in_part(spatial, part, px, py, opts) {
-                        hit_regions.push(part.region_idx);
-                    }
-                }
-                if !hit_regions.is_empty() {
-                    hit_regions.sort_unstable();
-                    hit_regions.dedup();
-                    for &r_idx in &hit_regions {
-                        out.push((r_idx, c_idx as u32, combined));
-                    }
-                }
-            }
-            out
+            eval_weighted_point_chunk(spatial, start..end, weights, cos_lat, opts, |c_idx| {
+                decode_cell_lonlat(nside, nest, ids[c_idx])
+            })
         };
         let chunk_hits: Vec<Vec<(u32, u32, f64)>> =
             if opts.parallel && n_cells >= PAR_HEALPIX_THRESHOLD {
