@@ -480,3 +480,121 @@ def test_all_builtin_catalog_namespaces() -> None:
     assert len(rmx.defined_regions.natural_earth_v5_1_2.land_50) == 1
     assert len(rmx.defined_regions.natural_earth_v5_1_2.ocean_basins_50) == 117
     assert len(rmx.defined_regions.natural_earth_v5_1_2.us_states_50) == 51
+
+
+def test_regions_lookup_error_suggestions_and_hints() -> None:
+    """Verify close-match suggestions, bounded samples, and discovery hints on Regions lookup errors."""
+    from regionmaskx.core import _format_unknown_key_error, _format_unknown_number_error
+
+    r = rmx.Regions(
+        [_box(0, 0, 5, 5), _box(10, 0, 15, 5), _box(20, 0, 25, 5)],
+        numbers=[10, 20, 30],
+        names=["China", "United States", "Brazil"],
+        abbrevs=["CN", "US", "BR"],
+        iso_a3s=["CHN", "USA", "BRA"],
+        name="sample_countries",
+    )
+
+    # Case-insensitive string typo maps back to canonical casing across names/abbrevs/iso_a3s
+    with pytest.raises(KeyError) as exc_typo:
+        _ = r["chian"]
+    msg_typo = exc_typo.value.args[0]
+    assert "Did you mean:" in msg_typo
+    assert "'China'" in msg_typo
+    assert ".abbrevs" in msg_typo and ".names" in msg_typo and ".numbers" in msg_typo
+
+    # ISO A3 typo via subset() and map_keys()
+    with pytest.raises(KeyError) as exc_iso:
+        _ = r.subset(["usb"])
+    assert "'USA'" in exc_iso.value.args[0]
+
+    with pytest.raises(KeyError) as exc_map:
+        _ = r.map_keys("brazli")
+    assert "'Brazil'" in exc_map.value.args[0]
+
+    # Unrelated string and empty query string omit noisy suggestions and show sample keys + hints
+    for query in ("zzzz_unrelated_999", ""):
+        with pytest.raises(KeyError) as exc_unrel:
+            _ = r[query]
+        msg = exc_unrel.value.args[0]
+        assert "Did you mean:" not in msg
+        assert "Sample keys:" in msg
+        assert ".abbrevs" in msg and ".names" in msg and ".numbers" in msg
+
+    # Unknown integer number includes available numbers and discovery hints
+    with pytest.raises(KeyError) as exc_num:
+        _ = r[999]
+    msg_num = exc_num.value.args[0]
+    assert "Region number 999 not found" in msg_num
+    assert "10, 20, 30" in msg_num
+    assert ".numbers" in msg_num
+
+    # Large catalog (242 regions) truncates sample lists cleanly
+    countries_50 = rmx.defined_regions.natural_earth_v5_1_2.countries_50
+    with pytest.raises(KeyError) as exc_big_num:
+        _ = countries_50[999999]
+    assert "(242 total)" in exc_big_num.value.args[0]
+
+    with pytest.raises(KeyError) as exc_big_str:
+        _ = countries_50["zzzz_no_such_country"]
+    assert "(242 total)" in exc_big_str.value.args[0]
+
+    # Empty catalog formatting does not raise
+    empty_key_msg = _format_unknown_key_error("China", "empty_cat", [], [], [])
+    assert "catalog is empty" in empty_key_msg
+    assert ".abbrevs" in empty_key_msg
+    empty_num_msg = _format_unknown_number_error(1, "empty_cat", [])
+    assert "catalog is empty" in empty_num_msg
+    assert ".numbers" in empty_num_msg
+
+    # __contains__ returns False cleanly on misses and preserves TypeError on invalid types
+    assert "China" in r
+    assert "chian" not in r
+    assert 999 not in r
+    with pytest.raises(TypeError):
+        _ = r[3.14]
+
+
+def test_defined_regions_attribute_error_suggestions_and_dunder_guard() -> None:
+    """Verify defined_regions unknown attributes suggest built-ins/providers and guard dunders."""
+    from regionmaskx import defined as defined_mod
+
+    # Mistyped built-in dataset (case-insensitive)
+    with pytest.raises(AttributeError) as exc_builtin:
+        _ = rmx.defined_regions.GORGI
+    msg_builtin = exc_builtin.value.args[0]
+    assert "Did you mean:" in msg_builtin
+    assert "'giorgi'" in msg_builtin
+    assert "Built-in datasets/namespaces:" in msg_builtin
+    assert "natural_earth_v5_1_2" in msg_builtin
+    assert "Registered providers:" in msg_builtin
+
+    # Mistyped custom provider is also suggested
+    prov_name = "_test_lookup_suggestion_prov"
+    rmx.register_provider(prov_name, lambda: rmx.defined_regions.giorgi)
+    try:
+        with pytest.raises(AttributeError) as exc_prov:
+            _ = getattr(rmx.defined_regions, "_test_lookup_suggestion_prv")
+        msg_prov = exc_prov.value.args[0]
+        assert f"{prov_name!r}" in msg_prov
+        assert "Did you mean:" in msg_prov
+        assert "Built-in datasets/namespaces:" in msg_prov
+    finally:
+        defined_mod._CUSTOM_PROVIDERS.pop(prov_name, None)
+        defined_mod._CACHE.pop(f"provider:{prov_name}", None)
+
+    # Unrelated attribute lists built-in datasets without spurious suggestions
+    with pytest.raises(AttributeError) as exc_unrel:
+        _ = rmx.defined_regions.zzzz_nonexistent_dataset
+    msg_unrel = exc_unrel.value.args[0]
+    assert "Did you mean:" not in msg_unrel
+    assert "giorgi" in msg_unrel
+    assert "ar6" in msg_unrel
+
+    # Dunder lookup raises a plain AttributeError
+    with pytest.raises(AttributeError) as exc_dunder:
+        _ = getattr(rmx.defined_regions, "__nonexistent_dunder__")
+    msg_dunder = exc_dunder.value.args[0]
+    assert "Built-in datasets/namespaces:" not in msg_dunder
+    assert "Did you mean:" not in msg_dunder
+    assert hasattr(rmx.defined_regions, "__nonexistent_dunder__") is False
