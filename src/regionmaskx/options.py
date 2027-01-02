@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from typing import Any
+import warnings
 
 _OPTIONS: dict[str, Any] = {
     "display_max_rows": 10,
@@ -58,14 +59,26 @@ class set_options:
 
     def __init__(self, **kwargs: Any) -> None:
         global _DATA_DIR_EXPLICIT
+        validated_updates: dict[str, Any] = {}
+        for key, value in kwargs.items():
+            validated_updates[key] = _validate_option(key, value)
+
         self._old: dict[str, Any] = {}
         self._old_data_dir_explicit = _DATA_DIR_EXPLICIT
-        for key, value in kwargs.items():
-            validated = _validate_option(key, value)
+        for key, validated in validated_updates.items():
             self._old[key] = _OPTIONS[key]
             _OPTIONS[key] = validated
             if key == "data_dir":
-                _DATA_DIR_EXPLICIT = value is not None
+                _DATA_DIR_EXPLICIT = True
+
+        if validated_updates.get("cache_dir") is not None:
+            warnings.warn(
+                "regionmaskx is offline-first and does not download remote datasets; "
+                "the 'cache_dir' option is accepted for regionmask compatibility and ignored. "
+                "Use 'data_dir' (or REGIONMASKX_DATA_DIR) to load local .rmx.zst packs.",
+                UserWarning,
+                stacklevel=2,
+            )
 
     def __enter__(self) -> set_options:
         return self
