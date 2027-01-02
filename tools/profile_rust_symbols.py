@@ -137,6 +137,11 @@ def main(argv: list[str] | None = None) -> int:
         "--max-rayon-syms", type=int, default=None, help="Fail if Rayon symbol count exceeds this cap."
     )
     parser.add_argument(
+        "--require-symbols",
+        action="store_true",
+        help="Fail if nm is unavailable or returns zero defined symbols (prevents stripped-binary no-ops).",
+    )
+    parser.add_argument(
         "--max-wheel-bytes", type=int, default=None, help="Fail if wheel size exceeds this byte cap."
     )
     parser.add_argument(
@@ -180,6 +185,8 @@ def main(argv: list[str] | None = None) -> int:
             )
             if nm_proc.returncode == 0 and nm_proc.stdout.strip():
                 profile = parse_nm_output(nm_proc.stdout, top_n=args.top)
+                if args.require_symbols and profile.total_syms == 0:
+                    errors.append(f"nm returned 0 defined symbols for {args.so} (binary may be stripped)")
                 if (
                     args.max_rayon_syms is not None
                     and profile.total_syms > 0
@@ -188,6 +195,13 @@ def main(argv: list[str] | None = None) -> int:
                     errors.append(
                         f"Rayon symbol count {profile.rayon_syms} exceeds cap {args.max_rayon_syms}"
                     )
+            elif args.require_symbols:
+                detail = nm_proc.stderr.strip() or "no defined symbols"
+                errors.append(
+                    f"nm returned no usable symbols for {args.so} (exit={nm_proc.returncode}: {detail})"
+                )
+        elif args.require_symbols:
+            errors.append("neither 'nm' nor 'llvm-nm' is available, cannot verify symbol counts")
 
     md = _format_markdown(
         so_path=args.so,

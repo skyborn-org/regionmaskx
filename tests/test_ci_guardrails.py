@@ -399,3 +399,24 @@ def test_bare_rayon_dispatch_and_symbol_profiler_guardrails() -> None:
         ".comment                  42         0\n"
     )
     assert secs == {".text": 3742175, ".eh_frame": 272788}
+
+
+def test_symbol_profiler_require_symbols_fails_on_empty_nm(tmp_path, monkeypatch) -> None:
+    import subprocess
+
+    import profile_rust_symbols as profiler
+
+    fake_so = tmp_path / "lib_regionmaskx_rs.so"
+    fake_so.write_bytes(b"stripped-placeholder")
+
+    def fake_which(name: str) -> str | None:
+        return "/usr/bin/nm" if name == "nm" else None
+
+    def fake_run(cmd: list[str], **_kwargs):
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="nm: no symbols\n")
+
+    monkeypatch.setattr(profiler.shutil, "which", fake_which)
+    monkeypatch.setattr(profiler.subprocess, "run", fake_run)
+
+    rc = profiler.main(["--so", str(fake_so), "--max-rayon-syms", "120", "--require-symbols"])
+    assert rc == 1
