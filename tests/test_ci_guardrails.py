@@ -90,9 +90,17 @@ def test_fast_verify_python_only_and_full_ci_escalation():
     assert plan_label.rust_quality
     assert plan_label.rust_test
     assert plan_label.docs_build
-    assert plan_label.rust_os_matrix == ("ubuntu-24.04", "windows-latest")
-    assert len(plan_label.python_matrix) == 4
-    assert all(entry["os"] in {"ubuntu-24.04", "windows-latest"} for entry in plan_label.python_matrix)
+    assert plan_label.rust_os_matrix == ("ubuntu-24.04", "ubuntu-24.04-arm", "windows-latest")
+    assert len(plan_label.python_matrix) == 5
+    assert all(
+        entry["os"] in {"ubuntu-24.04", "ubuntu-24.04-arm", "windows-latest"}
+        for entry in plan_label.python_matrix
+    )
+    assert {
+        "os": "ubuntu-24.04-arm",
+        "python-version": "3.12",
+        "full-optional": "false",
+    } in plan_label.python_matrix
 
     plan_main = fast_verify.build_verification_plan(
         ["README.md"],
@@ -100,7 +108,7 @@ def test_fast_verify_python_only_and_full_ci_escalation():
     )
     assert plan_main.full_ci
     assert plan_main.docs_build
-    assert plan_main.rust_os_matrix == ("ubuntu-24.04", "windows-latest")
+    assert plan_main.rust_os_matrix == ("ubuntu-24.04", "ubuntu-24.04-arm", "windows-latest")
 
     plan_push_rust = fast_verify.build_verification_plan(
         ["rust/regionmaskx-core/src/reduce.rs"],
