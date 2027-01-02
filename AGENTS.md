@@ -16,7 +16,7 @@
 
 ## 2. Local Setup & Single-Gate Verification
 
-`tools/fast_verify.py` is the single source of truth shared by `.pre-commit-config.yaml`, `.github/workflows/ci.yml` (`hygiene-check` and `rust-quality`), and local verification. Install the git hooks once per clone:
+`tools/fast_verify.py` is the single source of truth shared by `.pre-commit-config.yaml`, `.github/workflows/ci.yml` (`hygiene-check` and `rust-quality`), and local verification. Full CI matrices (`FULL_RUST_OS_MATRIX` and `FULL_PYTHON_MATRIX`, used on `push` to `main`, scheduled runs, and `full-ci`-labeled PRs) include `ubuntu-24.04-arm` alongside `ubuntu-24.04` and `windows-latest`, while standard PRs run the fast single-runner matrix on `ubuntu-24.04`. Install the git hooks once per clone:
 
 ```bash
 pre-commit install
@@ -28,6 +28,10 @@ Before opening a pull request, run the canonical verification gates with bytecod
 ```bash
 # 1. Diff-aware local static verification (auto-selects Python/Rust/tools/check_contrast.py checks from git diff; skip local Rust/pytest on macOS SSD)
 PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --skip-rust --no-pytest
+
+# 1b. Inspect CI routing plan & run planner/guardrail unit tests locally
+PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --ci-plan
+PYTHONDONTWRITEBYTECODE=1 python3 -B -m pytest -p no:cacheprovider -v tests/test_ci_guardrails.py tests/test_fast_verify.py
 
 # 2. Full CI-parity hygiene gate (direct Ruff check & format --check on src tests tools, Mypy 3.10 & 3.12
 #    with --cache-dir=/dev/null on src/regionmaskx tools, actionlint, tools/check_contrast.py, guardrails & CPD <= 2.0%)
