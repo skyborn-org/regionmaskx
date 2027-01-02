@@ -12,8 +12,9 @@ use crate::fractional::{
     validate_min_frac,
 };
 use crate::healpix::{
-    active_healpix_bool_regions, mask_healpix_3d_bool_subset_into, validate_cell_ids,
-    validate_nside_any, validate_nside_pow2,
+    active_healpix_bool_regions, active_healpix_bool_regions_decoded,
+    mask_healpix_3d_bool_decoded_subset_into, mask_healpix_3d_bool_subset_into, validate_cell_ids,
+    validate_nside_any, validate_nside_pow2, DecodedSubsetGrid,
 };
 use crate::scanline::{active_rectilinear_regions, mask_rectilinear_3d_bitpacked_subset_into};
 use crate::unstructured::{
@@ -590,10 +591,20 @@ pub fn mask_healpix_3d_bitpacked(
         .checked_mul(n_cells)
         .ok_or_else(|| CoreError::InvalidGrid("bitpacked mask size overflow".to_string()))?;
     let mut out = vec![0u8; total];
+    if n_regions == 0 || n_cells == 0 {
+        return Ok(out);
+    }
     let all_idx: Vec<usize> = (0..n_regions).collect();
-    fill_bitpacked_via_batches(&all_idx, n_cells, &mut out, |sub, buf| {
-        mask_healpix_3d_bool_subset_into(regions, nside, nest, cell_ids, opts, sub, buf)
-    })?;
+    if let Some(ids) = cell_ids {
+        let grid = DecodedSubsetGrid::decode(nside, nest, ids, opts.parallel);
+        fill_bitpacked_via_batches(&all_idx, n_cells, &mut out, |sub, buf| {
+            mask_healpix_3d_bool_decoded_subset_into(regions, &grid, opts, Some(sub), buf)
+        })?;
+    } else {
+        fill_bitpacked_via_batches(&all_idx, n_cells, &mut out, |sub, buf| {
+            mask_healpix_3d_bool_subset_into(regions, nside, nest, None, opts, sub, buf)
+        })?;
+    }
     Ok(out)
 }
 
@@ -606,7 +617,26 @@ pub fn mask_healpix_3d_bitpacked_active(
     opts: MaskOptions,
 ) -> Result<(Vec<usize>, Vec<u8>), CoreError> {
     let n_cells = healpix_n_cells(nside, nest, cell_ids)?;
-    let active = active_healpix_bool_regions(regions, nside, nest, cell_ids, opts)?;
+    if regions.is_empty() || n_cells == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    if let Some(ids) = cell_ids {
+        let grid = DecodedSubsetGrid::decode(nside, nest, ids, opts.parallel);
+        let active = active_healpix_bool_regions_decoded(regions, &grid, opts);
+        if active.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let n_bytes = active.len().div_ceil(8);
+        let total = n_bytes
+            .checked_mul(n_cells)
+            .ok_or_else(|| CoreError::InvalidGrid("bitpacked mask size overflow".to_string()))?;
+        let mut out = vec![0u8; total];
+        fill_bitpacked_via_batches(&active, n_cells, &mut out, |sub, buf| {
+            mask_healpix_3d_bool_decoded_subset_into(regions, &grid, opts, Some(sub), buf)
+        })?;
+        return Ok((active, out));
+    }
+    let active = active_healpix_bool_regions(regions, nside, nest, None, opts)?;
     if active.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
@@ -616,7 +646,7 @@ pub fn mask_healpix_3d_bitpacked_active(
         .ok_or_else(|| CoreError::InvalidGrid("bitpacked mask size overflow".to_string()))?;
     let mut out = vec![0u8; total];
     fill_bitpacked_via_batches(&active, n_cells, &mut out, |sub, buf| {
-        mask_healpix_3d_bool_subset_into(regions, nside, nest, cell_ids, opts, sub, buf)
+        mask_healpix_3d_bool_subset_into(regions, nside, nest, None, opts, sub, buf)
     })?;
     Ok((active, out))
 }

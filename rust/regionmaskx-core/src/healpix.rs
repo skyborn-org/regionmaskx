@@ -1000,8 +1000,14 @@ pub(crate) fn validate_cell_ids(nside: u64, cell_ids: &[u64]) -> Result<u64, Cor
     Ok(total)
 }
 
+#[cfg(test)]
+static DECODE_CELL_LONLAT_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 #[inline]
 fn decode_cell_lonlat(nside: u64, nest: bool, id: u64) -> (f64, f64) {
+    #[cfg(test)]
+    DECODE_CELL_LONLAT_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if nest {
         let (ix, iy, face) = nest_to_xyf(nside, id);
         let (jr, jp, nr, kshift) = xyf_to_ring_params(nside, ix, iy, face);
@@ -1120,52 +1126,117 @@ impl DecodedSubsetChunk {
     }
 }
 
-#[inline]
-fn filter_subset_candidate_regions(
-    regions: &PreparedRegions,
-    nside: u64,
-    nest: bool,
-    ids: &[u64],
-    opts: MaskOptions,
-) -> Vec<usize> {
-    let arena = regions.arena();
-    let parts = regions.spatial_index().parts();
-    let mut g_min_lon = f64::INFINITY;
-    let mut g_max_lon = f64::NEG_INFINITY;
-    let mut g_min_lat = f64::INFINITY;
-    let mut g_max_lat = f64::NEG_INFINITY;
-    for &id in ids {
-        let (px, py) = decode_cell_lonlat(nside, nest, id);
-        g_min_lon = g_min_lon.min(px);
-        g_max_lon = g_max_lon.max(px);
-        g_min_lat = g_min_lat.min(py);
-        g_max_lat = g_max_lat.max(py);
-    }
-    let g_coherent = (g_max_lon - g_min_lon) <= 180.0;
-    (0..regions.len())
-        .filter(|&r| {
-            let rec = &arena.regions[r];
-            let p_start = rec.part_start as usize;
-            let p_end = p_start + rec.part_count as usize;
-            (p_start..p_end).any(|p_idx| {
-                let part = &parts[p_idx];
-                if g_max_lat < part.bbox.min_lat || g_min_lat > part.bbox.max_lat {
-                    return false;
-                }
-                if !g_coherent || part.pole_mode != PoleMode::None {
-                    return true;
-                }
-                !lon_wrap_shift_range(
-                    part.bbox.min_lon,
-                    part.bbox.max_lon,
-                    g_min_lon,
-                    g_max_lon,
-                    opts.wrap_lon,
-                )
-                .is_empty()
+/// Pre-decoded HEALPix subset coordinate chunks and global longitude/latitude bounds.
+///
+/// Decodes `cell_ids` once per call so active checks, dense 3D masks, and bitpacked
+/// region batches reuse the same trigonometric coordinates instead of re-decoding per region.
+pub(crate) struct DecodedSubsetGrid {
+    chunks: Vec<DecodedSubsetChunk>,
+    n_cells: usize,
+    min_lon: f64,
+    max_lon: f64,
+    min_lat: f64,
+    max_lat: f64,
+    coherent: bool,
+}
+
+impl DecodedSubsetGrid {
+    pub(crate) fn decode(nside: u64, nest: bool, ids: &[u64], parallel_decode: bool) -> Self {
+        let n_cells = ids.len();
+        if n_cells == 0 {
+            return Self {
+                chunks: Vec::new(),
+                n_cells: 0,
+                min_lon: f64::INFINITY,
+                max_lon: f64::NEG_INFINITY,
+                min_lat: f64::INFINITY,
+                max_lat: f64::NEG_INFINITY,
+                coherent: false,
+            };
+        }
+
+        let n_chunks = n_cells.div_ceil(SUBSET_CHUNK);
+        let chunks: Vec<DecodedSubsetChunk> = if parallel_decode && n_cells >= PAR_HEALPIX_THRESHOLD
+        {
+            parallel::par_map_collect(n_chunks, |chunk_idx| {
+                let start = chunk_idx * SUBSET_CHUNK;
+                let end = (start + SUBSET_CHUNK).min(n_cells);
+                DecodedSubsetChunk::decode(nside, nest, &ids[start..end])
             })
+        } else {
+            ids.chunks(SUBSET_CHUNK)
+                .map(|id_chunk| DecodedSubsetChunk::decode(nside, nest, id_chunk))
+                .collect()
+        };
+
+        let mut min_lon = f64::INFINITY;
+        let mut max_lon = f64::NEG_INFINITY;
+        let mut min_lat = f64::INFINITY;
+        let mut max_lat = f64::NEG_INFINITY;
+        for chunk in &chunks {
+            min_lon = min_lon.min(chunk.min_lon);
+            max_lon = max_lon.max(chunk.max_lon);
+            min_lat = min_lat.min(chunk.min_lat);
+            max_lat = max_lat.max(chunk.max_lat);
+        }
+        let coherent = (max_lon - min_lon) <= 180.0;
+
+        Self {
+            chunks,
+            n_cells,
+            min_lon,
+            max_lon,
+            min_lat,
+            max_lat,
+            coherent,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn n_cells(&self) -> usize {
+        self.n_cells
+    }
+
+    #[inline]
+    fn chunks(&self) -> &[DecodedSubsetChunk] {
+        &self.chunks
+    }
+
+    #[inline]
+    fn region_may_intersect(
+        &self,
+        regions: &PreparedRegions,
+        reg_idx: usize,
+        wrap_lon: bool,
+    ) -> bool {
+        let rec = &regions.arena().regions[reg_idx];
+        let p_start = rec.part_start as usize;
+        let p_end = p_start + rec.part_count as usize;
+        let parts = regions.spatial_index().parts();
+        (p_start..p_end).any(|p_idx| {
+            let part = &parts[p_idx];
+            if self.max_lat < part.bbox.min_lat || self.min_lat > part.bbox.max_lat {
+                return false;
+            }
+            if !self.coherent || part.pole_mode != PoleMode::None {
+                return true;
+            }
+            !lon_wrap_shift_range(
+                part.bbox.min_lon,
+                part.bbox.max_lon,
+                self.min_lon,
+                self.max_lon,
+                wrap_lon,
+            )
+            .is_empty()
         })
-        .collect()
+    }
+
+    fn candidate_regions(&self, regions: &PreparedRegions, opts: MaskOptions) -> Vec<usize> {
+        (0..regions.len())
+            .filter(|&r| self.region_may_intersect(regions, r, opts.wrap_lon))
+            .collect()
+    }
 }
 
 #[inline]
@@ -1561,6 +1632,68 @@ pub fn mask_healpix_3d_bool_subset_into(
     )
 }
 
+pub(crate) fn mask_healpix_3d_bool_decoded_subset_into(
+    regions: &PreparedRegions,
+    grid: &DecodedSubsetGrid,
+    opts: MaskOptions,
+    subset: Option<&[usize]>,
+    out: &mut [u8],
+) -> Result<(), CoreError> {
+    let n_cells = grid.n_cells();
+    let n_total_regions = regions.len();
+    if let Some(indices) = subset {
+        for &r in indices {
+            if r >= n_total_regions {
+                return Err(CoreError::InvalidGrid(format!(
+                    "region index {r} out of bounds for {n_total_regions} regions"
+                )));
+            }
+        }
+    }
+    let out_regions = subset.map_or(n_total_regions, |s| s.len());
+    let total_out = out_regions
+        .checked_mul(n_cells)
+        .ok_or_else(|| CoreError::InvalidGrid("HEALPix 3D bool mask size overflow".to_string()))?;
+    if out.len() != total_out {
+        return Err(CoreError::InvalidGrid(format!(
+            "output slice length ({}) does not match out_regions * n_cells ({total_out})",
+            out.len()
+        )));
+    }
+    if total_out == 0 {
+        return Ok(());
+    }
+
+    let spatial = regions.spatial_index();
+    let arena = regions.arena();
+    let parts = spatial.parts();
+    let region_at = |plane_idx: usize| -> usize { subset.map_or(plane_idx, |s| s[plane_idx]) };
+
+    let eval_region_subset = |reg_idx: usize, plane_out: &mut [u8]| {
+        plane_out.fill(0);
+        if !grid.region_may_intersect(regions, reg_idx, opts.wrap_lon) {
+            return;
+        }
+        let rec = &arena.regions[reg_idx];
+        let p_start = rec.part_start as usize;
+        let p_end = p_start + rec.part_count as usize;
+        for (out_chunk, chunk) in plane_out.chunks_mut(SUBSET_CHUNK).zip(grid.chunks()) {
+            let _ = chunk.fill_mask_chunk(spatial, &parts[p_start..p_end], out_chunk, opts);
+        }
+    };
+
+    if opts.parallel && out_regions >= 8 {
+        parallel::par_for_each_chunk_mut(out, n_cells, |plane_idx, plane| {
+            eval_region_subset(region_at(plane_idx), plane)
+        });
+    } else {
+        for (plane_idx, plane) in out.chunks_exact_mut(n_cells).enumerate() {
+            eval_region_subset(region_at(plane_idx), plane);
+        }
+    }
+    Ok(())
+}
+
 fn mask_healpix_3d_bool_planes_into(
     regions: &PreparedRegions,
     nside: u64,
@@ -1621,33 +1754,8 @@ fn mask_healpix_3d_bool_planes_into(
     let region_at = |plane_idx: usize| -> usize { subset.map_or(plane_idx, |s| s[plane_idx]) };
 
     if let Some(ids) = cell_ids {
-        // Subset path: chunk cell_ids on stack (zero lon/lat heap allocation).
-        let eval_region_subset = |reg_idx: usize, plane_out: &mut [u8]| {
-            plane_out.fill(0);
-            let rec = &arena.regions[reg_idx];
-            let p_start = rec.part_start as usize;
-            let p_end = p_start + rec.part_count as usize;
-            let parts = spatial.parts();
-
-            for (out_chunk, id_chunk) in plane_out
-                .chunks_mut(SUBSET_CHUNK)
-                .zip(ids.chunks(SUBSET_CHUNK))
-            {
-                let chunk = DecodedSubsetChunk::decode(nside, nest, id_chunk);
-                let _ = chunk.fill_mask_chunk(spatial, &parts[p_start..p_end], out_chunk, opts);
-            }
-        };
-
-        if opts.parallel && out_regions >= 8 {
-            parallel::par_for_each_chunk_mut(out, n_cells, |plane_idx, plane| {
-                eval_region_subset(region_at(plane_idx), plane)
-            });
-        } else {
-            for (plane_idx, plane) in out.chunks_exact_mut(n_cells).enumerate() {
-                eval_region_subset(region_at(plane_idx), plane);
-            }
-        }
-        return Ok(());
+        let grid = DecodedSubsetGrid::decode(nside, nest, ids, opts.parallel);
+        return mask_healpix_3d_bool_decoded_subset_into(regions, &grid, opts, subset, out);
     }
 
     if nest {
@@ -1947,6 +2055,247 @@ fn eval_ring_row_3d_lazy(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "zero-allocation HEALPix NEST 3D active probe carries part range, tile coordinates, and options"
+)]
+fn probe_nest_3d_hit(
+    spatial: &RegionSpatialIndex,
+    p_start: usize,
+    p_end: usize,
+    target_nside: u64,
+    target_zoom: u32,
+    tile_zoom: u32,
+    face: u8,
+    ix_t: u32,
+    iy_t: u32,
+    ipix_start: u64,
+    len: usize,
+    opts: MaskOptions,
+) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let nside_t = 1u64 << tile_zoom;
+    let tile = HealpixTileBox::compute(face, ix_t, iy_t, nside_t);
+    let parts = spatial.parts();
+
+    let mut any_hit = false;
+    for part in &parts[p_start..p_end] {
+        if tile.intersects_part(part) {
+            any_hit = true;
+            if tile.strictly_inside_part(spatial, part, opts) {
+                return true;
+            }
+        }
+    }
+    if !any_hit {
+        return false;
+    }
+
+    if tile_zoom >= target_zoom || len <= 4 {
+        for offset in 0..len {
+            let ipix = ipix_start + (offset as u64);
+            let (ix, iy, f) = nest_to_xyf(target_nside, ipix);
+            let (jr, jp, nr, kshift) = xyf_to_ring_params(target_nside, ix, iy, f);
+            let (z, phi) = ring_params_to_z_phi(target_nside, jr, jp, nr, kshift);
+            let (px, py) = z_phi_to_lonlat_deg(z, phi);
+            for part in &parts[p_start..p_end] {
+                if point_in_part(spatial, part, px, py, opts) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    let quarter = len / 4;
+    let next_zoom = tile_zoom + 1;
+    let children = [
+        (ix_t * 2, iy_t * 2),
+        (ix_t * 2 + 1, iy_t * 2),
+        (ix_t * 2, iy_t * 2 + 1),
+        (ix_t * 2 + 1, iy_t * 2 + 1),
+    ];
+    for (c_idx, (cx, cy)) in children.into_iter().enumerate() {
+        let c_start = c_idx * quarter;
+        if probe_nest_3d_hit(
+            spatial,
+            p_start,
+            p_end,
+            target_nside,
+            target_zoom,
+            next_zoom,
+            face,
+            cx,
+            cy,
+            ipix_start + (c_start as u64),
+            quarter,
+            opts,
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn probe_ring_row_3d_hit(
+    spatial: &RegionSpatialIndex,
+    p_start: usize,
+    p_end: usize,
+    nside: u64,
+    jr: i64,
+    opts: MaskOptions,
+) -> bool {
+    let (_, n_ring, lat, nr, kshift) = ring_range_and_lat(nside, jr);
+    let parts = spatial.parts();
+    let any_lat = (p_start..p_end).any(|p_idx| {
+        let p = &parts[p_idx];
+        lat >= p.bbox.min_lat && lat <= p.bbox.max_lat
+    });
+    if !any_lat {
+        return false;
+    }
+
+    let mut j0 = 0usize;
+    while j0 < n_ring {
+        let j1 = (j0 + RING_CHUNK).min(n_ring);
+        let (c_min_x, c_max_x, straddles) = chunk_lon_bounds(j0, j1, nr, kshift);
+
+        let mut any_chunk = false;
+        for part in &parts[p_start..p_end] {
+            if lat < part.bbox.min_lat || lat > part.bbox.max_lat {
+                continue;
+            }
+            let hits_lon = if part.pole_mode != PoleMode::None || straddles {
+                true
+            } else {
+                !lon_wrap_shift_range(part.bbox.min_lon, part.bbox.max_lon, c_min_x, c_max_x, true)
+                    .is_empty()
+            };
+            if !hits_lon {
+                continue;
+            }
+            any_chunk = true;
+            if !straddles
+                && part.pole_mode == PoleMode::None
+                && (opts.wrap_lon || (c_min_x >= -180.0 && c_max_x < 180.0))
+                && tile_strictly_inside_part(
+                    spatial,
+                    part,
+                    BBox::new(c_min_x, lat, c_max_x, lat),
+                    opts,
+                )
+            {
+                return true;
+            }
+        }
+
+        if any_chunk {
+            for j in j0..j1 {
+                let px = ring_pixel_lon((j as i64) + 1, nr, kshift);
+                for part in &parts[p_start..p_end] {
+                    if point_in_part(spatial, part, px, lat, opts) {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        j0 = j1;
+    }
+    false
+}
+
+/// Returns the inclusive 1-based HEALPix RING index range `(jr_start, jr_end)` whose ring
+/// latitude satisfies `min_lat <= lat(jr) <= max_lat`, using binary search over the
+/// monotonically decreasing ring latitudes of `ring_range_and_lat`.
+#[inline]
+fn ring_lat_range(nside: u64, min_lat: f64, max_lat: f64) -> Option<(i64, i64)> {
+    if !(min_lat <= max_lat) {
+        return None;
+    }
+    let n_rings = (4 * nside - 1) as i64;
+
+    // First ring jr in 1..=n_rings with lat(jr) <= max_lat (lat is decreasing with jr).
+    let mut lo = 1i64;
+    let mut hi = n_rings + 1;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let lat = ring_range_and_lat(nside, mid).2;
+        if lat > max_lat {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let jr_start = lo;
+    if jr_start > n_rings {
+        return None;
+    }
+
+    // Last ring jr in jr_start..=n_rings with lat(jr) >= min_lat.
+    let mut lo = jr_start;
+    let mut hi = n_rings + 1;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let lat = ring_range_and_lat(nside, mid).2;
+        if lat >= min_lat {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let jr_end = lo - 1;
+    if jr_start > jr_end {
+        None
+    } else {
+        Some((jr_start, jr_end))
+    }
+}
+
+pub(crate) fn active_healpix_bool_regions_decoded(
+    regions: &PreparedRegions,
+    grid: &DecodedSubsetGrid,
+    opts: MaskOptions,
+) -> Vec<usize> {
+    if regions.is_empty() || grid.n_cells() == 0 {
+        return Vec::new();
+    }
+    let spatial = regions.spatial_index();
+    let arena = regions.arena();
+    let parts = spatial.parts();
+    let candidate_regions = grid.candidate_regions(regions, opts);
+
+    let has_hit_subset = |reg_idx: usize| -> bool {
+        let rec = &arena.regions[reg_idx];
+        let p_start = rec.part_start as usize;
+        let p_end = p_start + rec.part_count as usize;
+        for chunk in grid.chunks() {
+            if chunk.any_hit_in_parts(spatial, &parts[p_start..p_end], opts) {
+                return true;
+            }
+        }
+        false
+    };
+
+    if opts.parallel && candidate_regions.len() >= 8 {
+        let flags = parallel::par_map_collect(candidate_regions.len(), |i| {
+            has_hit_subset(candidate_regions[i])
+        });
+        candidate_regions
+            .into_iter()
+            .zip(flags)
+            .filter_map(|(r, hit)| hit.then_some(r))
+            .collect()
+    } else {
+        candidate_regions
+            .into_iter()
+            .filter(|&r| has_hit_subset(r))
+            .collect()
+    }
+}
+
 /// Detects active (non-empty) region indices over HEALPix pixels (`nest` or `ring`, full-sky
 /// or `cell_ids` subset) with early exit and minimal scratch memory.
 pub fn active_healpix_bool_regions(
@@ -1981,40 +2330,14 @@ pub fn active_healpix_bool_regions(
         return Ok(Vec::new());
     }
 
+    if let Some(ids) = cell_ids {
+        let grid = DecodedSubsetGrid::decode(nside, nest, ids, opts.parallel);
+        return Ok(active_healpix_bool_regions_decoded(regions, &grid, opts));
+    }
+
     let spatial = regions.spatial_index();
     let arena = regions.arena();
     let parts = spatial.parts();
-
-    if let Some(ids) = cell_ids {
-        let candidate_regions = filter_subset_candidate_regions(regions, nside, nest, ids, opts);
-        let has_hit_subset = |reg_idx: usize| -> bool {
-            let rec = &arena.regions[reg_idx];
-            let p_start = rec.part_start as usize;
-            let p_end = p_start + rec.part_count as usize;
-            for id_chunk in ids.chunks(SUBSET_CHUNK) {
-                let chunk = DecodedSubsetChunk::decode(nside, nest, id_chunk);
-                if chunk.any_hit_in_parts(spatial, &parts[p_start..p_end], opts) {
-                    return true;
-                }
-            }
-            false
-        };
-        return if opts.parallel && candidate_regions.len() >= 8 {
-            let flags = parallel::par_map_collect(candidate_regions.len(), |i| {
-                has_hit_subset(candidate_regions[i])
-            });
-            Ok(candidate_regions
-                .into_iter()
-                .zip(flags)
-                .filter_map(|(r, hit)| hit.then_some(r))
-                .collect())
-        } else {
-            Ok(candidate_regions
-                .into_iter()
-                .filter(|&r| has_hit_subset(r))
-                .collect())
-        };
-    }
 
     if nest {
         let root_zoom = target_zoom.min(3);
@@ -2032,8 +2355,7 @@ pub fn active_healpix_bool_regions(
                 let ix_t = compact_bits_u64(in_face);
                 let iy_t = compact_bits_u64(in_face >> 1);
                 let ipix_start = (tile_idx as u64) * (tile_len as u64);
-                let mut tile_opt: Option<Vec<u8>> = None;
-                descend_nest_3d_lazy(
+                if probe_nest_3d_hit(
                     spatial,
                     p_start,
                     p_end,
@@ -2045,12 +2367,8 @@ pub fn active_healpix_bool_regions(
                     iy_t,
                     ipix_start,
                     tile_len,
-                    0,
-                    tile_len,
-                    &mut tile_opt,
                     opts,
-                );
-                if tile_opt.is_some() {
+                ) {
                     return true;
                 }
             }
@@ -2067,27 +2385,24 @@ pub fn active_healpix_bool_regions(
             Ok((0..n_regions).filter(|&r| has_hit_nest(r)).collect())
         }
     } else {
-        let n_rings = (4 * nside - 1) as usize;
         let has_hit_ring = |reg_idx: usize| -> bool {
             let rec = &arena.regions[reg_idx];
             let p_start = rec.part_start as usize;
             let p_end = p_start + rec.part_count as usize;
-            for r in 1..=n_rings {
-                let jr = r as i64;
-                let (_, n_ring, _, _, _) = ring_range_and_lat(nside, jr);
-                let mut ring_opt: Option<Vec<u8>> = None;
-                eval_ring_row_3d_lazy(
-                    spatial,
-                    p_start,
-                    p_end,
-                    nside,
-                    jr,
-                    0,
-                    n_ring,
-                    &mut ring_opt,
-                    opts,
-                );
-                if ring_opt.is_some() {
+            if p_start == p_end {
+                return false;
+            }
+            let mut reg_min_lat = f64::INFINITY;
+            let mut reg_max_lat = f64::NEG_INFINITY;
+            for part in &parts[p_start..p_end] {
+                reg_min_lat = reg_min_lat.min(part.bbox.min_lat);
+                reg_max_lat = reg_max_lat.max(part.bbox.max_lat);
+            }
+            let Some((jr_start, jr_end)) = ring_lat_range(nside, reg_min_lat, reg_max_lat) else {
+                return false;
+            };
+            for jr in jr_start..=jr_end {
+                if probe_ring_row_3d_hit(spatial, p_start, p_end, nside, jr, opts) {
                     return true;
                 }
             }
@@ -2145,7 +2460,8 @@ pub fn mask_healpix_3d_bool_active(
     let parts = spatial.parts();
 
     let mut active_planes: Vec<(usize, Vec<u8>)> = if let Some(ids) = cell_ids {
-        let candidate_regions = filter_subset_candidate_regions(regions, nside, nest, ids, opts);
+        let grid = DecodedSubsetGrid::decode(nside, nest, ids, opts.parallel);
+        let candidate_regions = grid.candidate_regions(regions, opts);
         if candidate_regions.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -2157,18 +2473,18 @@ pub fn mask_healpix_3d_bool_active(
             let mut plane_opt: Option<Vec<u8>> = None;
             let mut chunk_buf = [0u8; SUBSET_CHUNK];
 
-            for (chunk_idx, id_chunk) in ids.chunks(SUBSET_CHUNK).enumerate() {
-                let chunk = DecodedSubsetChunk::decode(nside, nest, id_chunk);
-                chunk_buf[..id_chunk.len()].fill(0);
+            for (chunk_idx, chunk) in grid.chunks().iter().enumerate() {
+                let len = chunk.len;
+                chunk_buf[..len].fill(0);
                 if chunk.fill_mask_chunk(
                     spatial,
                     &parts[p_start..p_end],
-                    &mut chunk_buf[..id_chunk.len()],
+                    &mut chunk_buf[..len],
                     opts,
                 ) {
                     let base = chunk_idx * SUBSET_CHUNK;
                     let buf = plane_opt.get_or_insert_with(|| vec![0u8; n_cells]);
-                    buf[base..base + id_chunk.len()].copy_from_slice(&chunk_buf[..id_chunk.len()]);
+                    buf[base..base + len].copy_from_slice(&chunk_buf[..len]);
                 }
             }
             plane_opt.map(|buf| (reg_idx, buf))
@@ -2804,4 +3120,244 @@ pub(crate) fn build_healpix_plan_parts(
         }
     }
     Ok((n_cells, indptr, cell_indices, plan_weights))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bitpack::{mask_healpix_3d_bitpacked, mask_healpix_3d_bitpacked_active};
+    use crate::RegionArenaBuilder;
+    use std::sync::atomic::Ordering;
+
+    fn build_polar_equatorial_antimeridian_regions() -> PreparedRegions {
+        let mut builder = RegionArenaBuilder::new();
+        // 0: Equatorial box [-20, 20] x [-15, 15]
+        builder
+            .push_region(
+                0,
+                "EQ",
+                "Equatorial",
+                None,
+                &[(
+                    &[-20.0, 20.0, 20.0, -20.0],
+                    &[-15.0, -15.0, 15.0, 15.0],
+                    vec![],
+                )],
+            )
+            .unwrap();
+        // 1: North polar cap (lat >= 70)
+        builder
+            .push_region(
+                1,
+                "NP",
+                "NorthPole",
+                None,
+                &[(
+                    &[-180.0, -90.0, 0.0, 90.0, 180.0, 180.0, -180.0],
+                    &[70.0, 70.0, 70.0, 70.0, 70.0, 90.0, 90.0],
+                    vec![],
+                )],
+            )
+            .unwrap();
+        // 2: South polar cap (lat <= -72)
+        builder
+            .push_region(
+                2,
+                "SP",
+                "SouthPole",
+                None,
+                &[(
+                    &[-180.0, -90.0, 0.0, 90.0, 180.0, 180.0, -180.0],
+                    &[-90.0, -90.0, -90.0, -90.0, -90.0, -72.0, -72.0],
+                    vec![],
+                )],
+            )
+            .unwrap();
+        // 3: Antimeridian crossing [170, 190] x [10, 35]
+        builder
+            .push_region(
+                3,
+                "AM",
+                "Antimeridian",
+                None,
+                &[(
+                    &[170.0, 190.0, 190.0, 170.0],
+                    &[10.0, 10.0, 35.0, 35.0],
+                    vec![],
+                )],
+            )
+            .unwrap();
+        // 4: Tiny sub-pixel box that may fall between rings at low nside
+        builder
+            .push_region(
+                4,
+                "TINY",
+                "Tiny",
+                None,
+                &[(&[45.1, 45.2, 45.2, 45.1], &[23.1, 23.1, 23.2, 23.2], vec![])],
+            )
+            .unwrap();
+        PreparedRegions::new(builder.build()).unwrap()
+    }
+
+    #[test]
+    fn test_ring_lat_range_matches_unpruned_full_ring_scan() {
+        let regions = build_polar_equatorial_antimeridian_regions();
+        let spatial = regions.spatial_index();
+        let arena = regions.arena();
+        let parts = spatial.parts();
+
+        for &nside in &[1u64, 3, 4, 7, 16, 64] {
+            let n_rings = (4 * nside - 1) as i64;
+            for &wrap_lon in &[true, false] {
+                let opts = MaskOptions {
+                    wrap_lon,
+                    parallel: false,
+                    ..Default::default()
+                };
+
+                for (reg_idx, rec) in arena.regions.iter().enumerate() {
+                    let p_start = rec.part_start as usize;
+                    let p_end = p_start + rec.part_count as usize;
+                    let mut reg_min_lat = f64::INFINITY;
+                    let mut reg_max_lat = f64::NEG_INFINITY;
+                    for part in &parts[p_start..p_end] {
+                        reg_min_lat = reg_min_lat.min(part.bbox.min_lat);
+                        reg_max_lat = reg_max_lat.max(part.bbox.max_lat);
+                    }
+
+                    // Verify exact ring index set matches brute-force latitude scan
+                    let brute_rings: Vec<i64> = (1..=n_rings)
+                        .filter(|&jr| {
+                            let lat = ring_range_and_lat(nside, jr).2;
+                            lat >= reg_min_lat && lat <= reg_max_lat
+                        })
+                        .collect();
+                    let narrowed_rings: Vec<i64> =
+                        match ring_lat_range(nside, reg_min_lat, reg_max_lat) {
+                            Some((lo, hi)) => (lo..=hi).collect(),
+                            None => Vec::new(),
+                        };
+                    assert_eq!(
+                        narrowed_rings, brute_rings,
+                        "ring_lat_range mismatch for nside={nside}, reg={reg_idx}"
+                    );
+
+                    // Verify narrowed probe matches unpruned full-ring scan
+                    let unpruned_hit = (1..=n_rings)
+                        .any(|jr| probe_ring_row_3d_hit(spatial, p_start, p_end, nside, jr, opts));
+                    let narrowed_hit = narrowed_rings
+                        .iter()
+                        .any(|&jr| probe_ring_row_3d_hit(spatial, p_start, p_end, nside, jr, opts));
+                    assert_eq!(
+                        narrowed_hit, unpruned_hit,
+                        "RING probe mismatch for nside={nside}, reg={reg_idx}, wrap_lon={wrap_lon}"
+                    );
+                }
+            }
+        }
+
+        // Edge cases for ring_lat_range
+        assert_eq!(ring_lat_range(16, 95.0, 100.0), None);
+        assert_eq!(ring_lat_range(16, -100.0, -95.0), None);
+        assert_eq!(ring_lat_range(16, 10.0, -10.0), None);
+        assert_eq!(ring_lat_range(16, f64::NAN, 10.0), None);
+        assert_eq!(ring_lat_range(16, -90.0, 90.0), Some((1, 4 * 16 - 1)));
+    }
+
+    #[test]
+    fn test_subset_decodes_each_cell_at_most_once() {
+        // Build 24 regions (> 8 so parallel paths and multi-batch bitpacking both run)
+        let mut builder = RegionArenaBuilder::new();
+        let mut idx = 0i32;
+        for iy in 0..4 {
+            let lat0 = -60.0 + (iy as f64) * 30.0;
+            let lat1 = lat0 + 25.0;
+            for ix in 0..6 {
+                let lon0 = -180.0 + (ix as f64) * 60.0;
+                let lon1 = lon0 + 50.0;
+                let xs = [lon0, lon1, lon1, lon0];
+                let ys = [lat0, lat0, lat1, lat1];
+                let name = format!("R{idx}");
+                builder
+                    .push_region(idx, &name, &name, None, &[(&xs, &ys, vec![])])
+                    .unwrap();
+                idx += 1;
+            }
+        }
+        let regions = PreparedRegions::new(builder.build()).unwrap();
+
+        for &(nside, n_cells) in &[(16u64, 200usize), (64u64, 5000usize)] {
+            let npix = 12 * nside * nside;
+            let cell_ids: Vec<u64> = (0..n_cells as u64)
+                .map(|i| (i * (npix / n_cells as u64).max(1)) % npix)
+                .collect();
+
+            for &nest in &[true, false] {
+                for &parallel in &[false, true] {
+                    let opts = MaskOptions {
+                        parallel,
+                        ..Default::default()
+                    };
+
+                    DECODE_CELL_LONLAT_CALLS.store(0, Ordering::SeqCst);
+                    let active =
+                        active_healpix_bool_regions(&regions, nside, nest, Some(&cell_ids), opts)
+                            .unwrap();
+                    assert_eq!(
+                        DECODE_CELL_LONLAT_CALLS.load(Ordering::SeqCst),
+                        cell_ids.len(),
+                        "active_healpix_bool_regions decoded more than once per cell"
+                    );
+                    assert!(!active.is_empty());
+
+                    DECODE_CELL_LONLAT_CALLS.store(0, Ordering::SeqCst);
+                    let _dense =
+                        mask_healpix_3d_bool(&regions, nside, nest, Some(&cell_ids), opts).unwrap();
+                    assert_eq!(
+                        DECODE_CELL_LONLAT_CALLS.load(Ordering::SeqCst),
+                        cell_ids.len(),
+                        "mask_healpix_3d_bool decoded more than once per cell"
+                    );
+
+                    DECODE_CELL_LONLAT_CALLS.store(0, Ordering::SeqCst);
+                    let (act_dense, _) =
+                        mask_healpix_3d_bool_active(&regions, nside, nest, Some(&cell_ids), opts)
+                            .unwrap();
+                    assert_eq!(
+                        DECODE_CELL_LONLAT_CALLS.load(Ordering::SeqCst),
+                        cell_ids.len(),
+                        "mask_healpix_3d_bool_active decoded more than once per cell"
+                    );
+                    assert_eq!(act_dense, active);
+
+                    DECODE_CELL_LONLAT_CALLS.store(0, Ordering::SeqCst);
+                    let _packed =
+                        mask_healpix_3d_bitpacked(&regions, nside, nest, Some(&cell_ids), opts)
+                            .unwrap();
+                    assert_eq!(
+                        DECODE_CELL_LONLAT_CALLS.load(Ordering::SeqCst),
+                        cell_ids.len(),
+                        "mask_healpix_3d_bitpacked decoded more than once per cell"
+                    );
+
+                    DECODE_CELL_LONLAT_CALLS.store(0, Ordering::SeqCst);
+                    let (act_packed, _) = mask_healpix_3d_bitpacked_active(
+                        &regions,
+                        nside,
+                        nest,
+                        Some(&cell_ids),
+                        opts,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        DECODE_CELL_LONLAT_CALLS.load(Ordering::SeqCst),
+                        cell_ids.len(),
+                        "mask_healpix_3d_bitpacked_active decoded more than once per cell"
+                    );
+                    assert_eq!(act_packed, active);
+                }
+            }
+        }
+    }
 }

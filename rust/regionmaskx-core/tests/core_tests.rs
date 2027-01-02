@@ -7289,3 +7289,190 @@ fn test_polar_cap_seam_crossing_holes_exact_zero_and_parity() {
         }
     }
 }
+
+#[test]
+fn test_healpix_active_probes_and_subset_bitpacked_parity() {
+    let mut builder = RegionArenaBuilder::new();
+    // 0: Equatorial
+    builder
+        .push_region(
+            0,
+            "EQ",
+            "Equatorial",
+            None,
+            &[(
+                &[-25.0, 25.0, 25.0, -25.0],
+                &[-15.0, -15.0, 15.0, 15.0],
+                vec![],
+            )],
+        )
+        .unwrap();
+    // 1: North polar cap
+    builder
+        .push_region(
+            1,
+            "NP",
+            "NorthPole",
+            None,
+            &[(
+                &[-180.0, -90.0, 0.0, 90.0, 180.0, 180.0, -180.0],
+                &[72.0, 72.0, 72.0, 72.0, 72.0, 90.0, 90.0],
+                vec![],
+            )],
+        )
+        .unwrap();
+    // 2: South polar cap
+    builder
+        .push_region(
+            2,
+            "SP",
+            "SouthPole",
+            None,
+            &[(
+                &[-180.0, -90.0, 0.0, 90.0, 180.0, 180.0, -180.0],
+                &[-90.0, -90.0, -90.0, -90.0, -90.0, -72.0, -72.0],
+                vec![],
+            )],
+        )
+        .unwrap();
+    // 3: Antimeridian crossing
+    builder
+        .push_region(
+            3,
+            "AM",
+            "Antimeridian",
+            None,
+            &[(
+                &[170.0, 195.0, 195.0, 170.0],
+                &[5.0, 5.0, 35.0, 35.0],
+                vec![],
+            )],
+        )
+        .unwrap();
+    // 4..14: Grid of regions (ensures >8 regions to test parallel + multi-batch bitpacking)
+    for k in 0..11 {
+        let lon0 = -160.0 + (k as f64) * 28.0;
+        let lon1 = lon0 + 20.0;
+        let lat0 = -50.0 + ((k % 3) as f64) * 30.0;
+        let lat1 = lat0 + 18.0;
+        let name = format!("G{k}");
+        builder
+            .push_region(
+                4 + k as i32,
+                &name,
+                &name,
+                None,
+                &[(&[lon0, lon1, lon1, lon0], &[lat0, lat0, lat1, lat1], vec![])],
+            )
+            .unwrap();
+    }
+    // 15: Tiny region far from subset cells
+    builder
+        .push_region(
+            15,
+            "TINY",
+            "Tiny",
+            None,
+            &[(
+                &[12.001, 12.002, 12.002, 12.001],
+                &[-45.002, -45.002, -45.001, -45.001],
+                vec![],
+            )],
+        )
+        .unwrap();
+
+    let regions = PreparedRegions::new(builder.build()).unwrap();
+    let n_regions = regions.len();
+    let nside = 8u64;
+    let npix = (12 * nside * nside) as usize;
+    let subset_ids: Vec<u64> = (0..npix as u64).step_by(3).collect();
+
+    for &nest in &[true, false] {
+        for &wrap_lon in &[true, false] {
+            for &parallel in &[false, true] {
+                let opts = MaskOptions {
+                    wrap_lon,
+                    parallel,
+                    ..Default::default()
+                };
+
+                for cell_ids in [None, Some(subset_ids.as_slice())] {
+                    let n_cells = cell_ids.map_or(npix, |s| s.len());
+                    let dense = regions
+                        .mask_healpix_3d_bool(nside, nest, cell_ids, opts)
+                        .unwrap();
+                    let expected_active: Vec<usize> = (0..n_regions)
+                        .filter(|&r| {
+                            dense[r * n_cells..(r + 1) * n_cells]
+                                .iter()
+                                .any(|&v| v != 0)
+                        })
+                        .collect();
+
+                    let active = regions
+                        .active_healpix_regions(nside, nest, cell_ids, opts)
+                        .unwrap();
+                    assert_eq!(
+                        active, expected_active,
+                        "active_healpix_bool_regions mismatch: nest={nest}, wrap_lon={wrap_lon}, parallel={parallel}, subset={}",
+                        cell_ids.is_some()
+                    );
+
+                    let (act_bool, packed_active_bool) = regions
+                        .mask_healpix_3d_bool_active(nside, nest, cell_ids, opts)
+                        .unwrap();
+                    assert_eq!(act_bool, expected_active);
+                    for (pos, &r) in act_bool.iter().enumerate() {
+                        assert_eq!(
+                            &packed_active_bool[pos * n_cells..(pos + 1) * n_cells],
+                            &dense[r * n_cells..(r + 1) * n_cells],
+                            "mask_healpix_3d_bool_active plane mismatch for r={r}"
+                        );
+                    }
+
+                    let bitpacked = regions
+                        .mask_healpix_3d_bitpacked(nside, nest, cell_ids, opts)
+                        .unwrap();
+                    let unpacked = unpack_bitpacked_3d(&bitpacked, n_regions, n_cells).unwrap();
+                    assert_eq!(unpacked, dense, "mask_healpix_3d_bitpacked mismatch");
+
+                    let (act_bp, bp_active) = regions
+                        .mask_healpix_3d_bitpacked_active(nside, nest, cell_ids, opts)
+                        .unwrap();
+                    assert_eq!(act_bp, expected_active);
+                    let unpacked_active =
+                        unpack_bitpacked_3d(&bp_active, act_bp.len(), n_cells).unwrap();
+                    assert_eq!(
+                        unpacked_active, packed_active_bool,
+                        "mask_healpix_3d_bitpacked_active mismatch"
+                    );
+                }
+            }
+        }
+    }
+
+    // Invalid nside / cell_ids fail fast with the same errors before DecodedSubsetGrid allocation
+    let opts = MaskOptions::default();
+    let bad_ids = [12 * 8 * 8];
+    assert!(regions
+        .active_healpix_regions(8, true, Some(&bad_ids), opts)
+        .is_err());
+    assert!(regions
+        .mask_healpix_3d_bool(8, true, Some(&bad_ids), opts)
+        .is_err());
+    assert!(regions
+        .mask_healpix_3d_bool_active(8, true, Some(&bad_ids), opts)
+        .is_err());
+    assert!(regions
+        .mask_healpix_3d_bitpacked(8, true, Some(&bad_ids), opts)
+        .is_err());
+    assert!(regions
+        .mask_healpix_3d_bitpacked_active(8, true, Some(&bad_ids), opts)
+        .is_err());
+    assert!(regions
+        .mask_healpix_3d_bitpacked(3, true, Some(&[0]), opts)
+        .is_err());
+    assert!(regions
+        .mask_healpix_3d_bitpacked_active(0, false, Some(&[0]), opts)
+        .is_err());
+}
