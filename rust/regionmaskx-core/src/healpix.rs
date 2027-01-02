@@ -694,12 +694,13 @@ fn descend_nest_i32(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "recursive HEALPix NEST 3D region descent carries part range, subdivision state, options, and region output plane"
+    reason = "recursive HEALPix NEST 3D region descent carries spatial index, candidate stack, subdivision state, options, and region output plane"
 )]
 fn descend_nest_3d_region(
     spatial: &RegionSpatialIndex,
-    p_start: usize,
-    p_end: usize,
+    part_stack: &mut Vec<usize>,
+    parent_start: usize,
+    parent_end: usize,
     target_nside: u64,
     target_zoom: u32,
     tile_zoom: u32,
@@ -717,17 +718,21 @@ fn descend_nest_3d_region(
     let tile = HealpixTileBox::compute(face, ix_t, iy_t, nside_t);
     let parts = spatial.parts();
 
-    let mut any_hit = false;
-    for part in &parts[p_start..p_end] {
+    let local_start = part_stack.len();
+    for idx in parent_start..parent_end {
+        let p_idx = part_stack[idx];
+        let part = &parts[p_idx];
         if tile.intersects_part(part) {
-            any_hit = true;
             if tile.strictly_inside_part(spatial, part, opts) {
                 out.fill(1);
+                part_stack.truncate(local_start);
                 return;
             }
+            part_stack.push(p_idx);
         }
     }
-    if !any_hit {
+    let local_end = part_stack.len();
+    if local_start == local_end {
         return;
     }
 
@@ -738,13 +743,14 @@ fn descend_nest_3d_region(
             let (jr, jp, nr, kshift) = xyf_to_ring_params(target_nside, ix, iy, f);
             let (z, phi) = ring_params_to_z_phi(target_nside, jr, jp, nr, kshift);
             let (px, py) = z_phi_to_lonlat_deg(z, phi);
-            for part in &parts[p_start..p_end] {
-                if point_in_part(spatial, part, px, py, opts) {
+            for &p_idx in &part_stack[local_start..local_end] {
+                if point_in_part(spatial, &parts[p_idx], px, py, opts) {
                     *dst = 1;
                     break;
                 }
             }
         }
+        part_stack.truncate(local_start);
         return;
     }
 
@@ -760,8 +766,9 @@ fn descend_nest_3d_region(
         let c_start = c_idx * quarter;
         descend_nest_3d_region(
             spatial,
-            p_start,
-            p_end,
+            part_stack,
+            local_start,
+            local_end,
             target_nside,
             target_zoom,
             next_zoom,
@@ -773,6 +780,7 @@ fn descend_nest_3d_region(
             opts,
         );
     }
+    part_stack.truncate(local_start);
 }
 
 #[inline]
@@ -916,6 +924,10 @@ fn eval_ring_row_i32(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "HEALPix RING 3D row evaluator passes spatial index, part range, ring geometry, output slice, options, and reusable pruning buffers"
+)]
 fn eval_ring_row_3d_region(
     spatial: &RegionSpatialIndex,
     p_start: usize,
@@ -924,14 +936,19 @@ fn eval_ring_row_3d_region(
     jr: i64,
     ring_out: &mut [u8],
     opts: MaskOptions,
+    lat_parts: &mut Vec<usize>,
+    chunk_parts: &mut Vec<usize>,
 ) {
     let (_, n_ring, lat, nr, kshift) = ring_range_and_lat(nside, jr);
     let parts = spatial.parts();
-    let any_lat = (p_start..p_end).any(|p_idx| {
+    lat_parts.clear();
+    for p_idx in p_start..p_end {
         let p = &parts[p_idx];
-        lat >= p.bbox.min_lat && lat <= p.bbox.max_lat
-    });
-    if !any_lat {
+        if lat >= p.bbox.min_lat && lat <= p.bbox.max_lat {
+            lat_parts.push(p_idx);
+        }
+    }
+    if lat_parts.is_empty() {
         return;
     }
 
@@ -940,12 +957,10 @@ fn eval_ring_row_3d_region(
         let j1 = (j0 + RING_CHUNK).min(n_ring);
         let (c_min_x, c_max_x, straddles) = chunk_lon_bounds(j0, j1, nr, kshift);
 
+        chunk_parts.clear();
         let mut fast_filled = false;
-        let mut any_chunk = false;
-        for part in &parts[p_start..p_end] {
-            if lat < part.bbox.min_lat || lat > part.bbox.max_lat {
-                continue;
-            }
+        for &p_idx in lat_parts.iter() {
+            let part = &parts[p_idx];
             let hits_lon = if part.pole_mode != PoleMode::None || straddles {
                 true
             } else {
@@ -955,7 +970,6 @@ fn eval_ring_row_3d_region(
             if !hits_lon {
                 continue;
             }
-            any_chunk = true;
             if !straddles
                 && part.pole_mode == PoleMode::None
                 && (opts.wrap_lon || (c_min_x >= -180.0 && c_max_x < 180.0))
@@ -970,13 +984,14 @@ fn eval_ring_row_3d_region(
                 fast_filled = true;
                 break;
             }
+            chunk_parts.push(p_idx);
         }
 
-        if any_chunk && !fast_filled {
+        if !fast_filled && !chunk_parts.is_empty() {
             for (j, dst) in ring_out.iter_mut().enumerate().take(j1).skip(j0) {
                 let px = ring_pixel_lon((j as i64) + 1, nr, kshift);
-                for part in &parts[p_start..p_end] {
-                    if point_in_part(spatial, part, px, lat, opts) {
+                for &p_idx in chunk_parts.iter() {
+                    if point_in_part(spatial, &parts[p_idx], px, lat, opts) {
                         *dst = 1;
                         break;
                     }
@@ -1656,12 +1671,8 @@ fn mask_healpix_3d_bool_planes_into(
         let rem_zoom = target_zoom - root_zoom;
         let tile_len = 1usize << (2 * rem_zoom);
 
-        let eval_region_nest = |reg_idx: usize, plane_out: &mut [u8], par_tiles: bool| {
-            plane_out.fill(0);
-            let rec = &arena.regions[reg_idx];
-            let p_start = rec.part_start as usize;
-            let p_end = p_start + rec.part_count as usize;
-            let eval_tile = |tile_idx: usize, tile_out: &mut [u8]| {
+        let eval_tile =
+            |part_stack: &mut Vec<usize>, root_end: usize, tile_idx: usize, tile_out: &mut [u8]| {
                 let face = (tile_idx / ((root_nside * root_nside) as usize)) as u8;
                 let in_face = (tile_idx as u64) % (root_nside * root_nside);
                 let ix_t = compact_bits_u64(in_face);
@@ -1669,8 +1680,9 @@ fn mask_healpix_3d_bool_planes_into(
                 let ipix_start = (tile_idx as u64) * (tile_len as u64);
                 descend_nest_3d_region(
                     spatial,
-                    p_start,
-                    p_end,
+                    part_stack,
+                    0,
+                    root_end,
                     nside,
                     target_zoom,
                     root_zoom,
@@ -1682,80 +1694,149 @@ fn mask_healpix_3d_bool_planes_into(
                     opts,
                 );
             };
-            if par_tiles {
-                parallel::par_for_each_chunk_mut(plane_out, tile_len, eval_tile);
-            } else {
-                for (tile_idx, tile_out) in plane_out.chunks_exact_mut(tile_len).enumerate() {
-                    eval_tile(tile_idx, tile_out);
-                }
-            }
-        };
 
         if opts.parallel && out_regions >= 8 {
-            parallel::par_for_each_chunk_mut(out, n_cells, |plane_idx, plane| {
-                eval_region_nest(region_at(plane_idx), plane, false)
-            });
+            parallel::par_for_each_chunk_mut_with_init(
+                out,
+                n_cells,
+                Vec::<usize>::new,
+                |part_stack, plane_idx, plane| {
+                    plane.fill(0);
+                    let rec = &arena.regions[region_at(plane_idx)];
+                    let p_start = rec.part_start as usize;
+                    let p_end = p_start + rec.part_count as usize;
+                    if p_start == p_end {
+                        return;
+                    }
+                    part_stack.clear();
+                    part_stack.extend(p_start..p_end);
+                    let root_end = part_stack.len();
+                    for (tile_idx, tile_out) in plane.chunks_exact_mut(tile_len).enumerate() {
+                        eval_tile(part_stack, root_end, tile_idx, tile_out);
+                    }
+                },
+            );
         } else {
             let par_tiles = opts.parallel
                 && n_cells >= PAR_HEALPIX_THRESHOLD
                 && parallel::current_num_threads() > 1;
+            let mut part_stack = Vec::new();
             for (plane_idx, plane) in out.chunks_exact_mut(n_cells).enumerate() {
-                eval_region_nest(region_at(plane_idx), plane, par_tiles);
+                plane.fill(0);
+                let rec = &arena.regions[region_at(plane_idx)];
+                let p_start = rec.part_start as usize;
+                let p_end = p_start + rec.part_count as usize;
+                if p_start == p_end {
+                    continue;
+                }
+                if par_tiles {
+                    parallel::par_for_each_chunk_mut_with_init(
+                        plane,
+                        tile_len,
+                        || (p_start..p_end).collect::<Vec<usize>>(),
+                        |worker_stack, tile_idx, tile_out| {
+                            let root_end = worker_stack.len();
+                            eval_tile(worker_stack, root_end, tile_idx, tile_out);
+                        },
+                    );
+                } else {
+                    part_stack.clear();
+                    part_stack.extend(p_start..p_end);
+                    let root_end = part_stack.len();
+                    for (tile_idx, tile_out) in plane.chunks_exact_mut(tile_len).enumerate() {
+                        eval_tile(&mut part_stack, root_end, tile_idx, tile_out);
+                    }
+                }
             }
         }
     } else {
         let n_rings = (4 * nside - 1) as usize;
-        let eval_region_ring = |reg_idx: usize, plane_out: &mut [u8], par_rings: bool| {
-            plane_out.fill(0);
-            let rec = &arena.regions[reg_idx];
-            let p_start = rec.part_start as usize;
-            let p_end = p_start + rec.part_count as usize;
-            if par_rings {
-                let mut ring_slices: Vec<(i64, &mut [u8])> = Vec::with_capacity(n_rings);
-                let mut rest = plane_out;
-                for r in 1..=n_rings {
-                    let jr = r as i64;
-                    let (_, n_ring, _, _, _) = ring_range_and_lat(nside, jr);
-                    let (head, tail) = rest.split_at_mut(n_ring);
-                    ring_slices.push((jr, head));
-                    rest = tail;
-                }
-                parallel::par_for_each_owned_with_init(
-                    ring_slices,
-                    || (),
-                    |_, (jr, ring_out)| {
-                        eval_ring_row_3d_region(spatial, p_start, p_end, nside, jr, ring_out, opts);
-                    },
-                );
-            } else {
-                let mut offset = 0usize;
-                for r in 1..=n_rings {
-                    let jr = r as i64;
-                    let (_, n_ring, _, _, _) = ring_range_and_lat(nside, jr);
-                    eval_ring_row_3d_region(
-                        spatial,
-                        p_start,
-                        p_end,
-                        nside,
-                        jr,
-                        &mut plane_out[offset..offset + n_ring],
-                        opts,
-                    );
-                    offset += n_ring;
-                }
-            }
-        };
-
         if opts.parallel && out_regions >= 8 {
-            parallel::par_for_each_chunk_mut(out, n_cells, |plane_idx, plane| {
-                eval_region_ring(region_at(plane_idx), plane, false)
-            });
+            parallel::par_for_each_chunk_mut_with_init(
+                out,
+                n_cells,
+                || (Vec::<usize>::new(), Vec::<usize>::new()),
+                |(lat_parts, chunk_parts), plane_idx, plane| {
+                    plane.fill(0);
+                    let rec = &arena.regions[region_at(plane_idx)];
+                    let p_start = rec.part_start as usize;
+                    let p_end = p_start + rec.part_count as usize;
+                    let mut offset = 0usize;
+                    for r in 1..=n_rings {
+                        let jr = r as i64;
+                        let (_, n_ring, _, _, _) = ring_range_and_lat(nside, jr);
+                        eval_ring_row_3d_region(
+                            spatial,
+                            p_start,
+                            p_end,
+                            nside,
+                            jr,
+                            &mut plane[offset..offset + n_ring],
+                            opts,
+                            lat_parts,
+                            chunk_parts,
+                        );
+                        offset += n_ring;
+                    }
+                },
+            );
         } else {
             let par_rings = opts.parallel
                 && n_cells >= PAR_HEALPIX_THRESHOLD
                 && parallel::current_num_threads() > 1;
+            let mut lat_parts = Vec::new();
+            let mut chunk_parts = Vec::new();
             for (plane_idx, plane) in out.chunks_exact_mut(n_cells).enumerate() {
-                eval_region_ring(region_at(plane_idx), plane, par_rings);
+                plane.fill(0);
+                let rec = &arena.regions[region_at(plane_idx)];
+                let p_start = rec.part_start as usize;
+                let p_end = p_start + rec.part_count as usize;
+                if par_rings {
+                    let mut ring_slices: Vec<(i64, &mut [u8])> = Vec::with_capacity(n_rings);
+                    let mut rest = plane;
+                    for r in 1..=n_rings {
+                        let jr = r as i64;
+                        let (_, n_ring, _, _, _) = ring_range_and_lat(nside, jr);
+                        let (head, tail) = rest.split_at_mut(n_ring);
+                        ring_slices.push((jr, head));
+                        rest = tail;
+                    }
+                    parallel::par_for_each_owned_with_init(
+                        ring_slices,
+                        || (Vec::<usize>::new(), Vec::<usize>::new()),
+                        |(worker_lat, worker_chunk), (jr, ring_out)| {
+                            eval_ring_row_3d_region(
+                                spatial,
+                                p_start,
+                                p_end,
+                                nside,
+                                jr,
+                                ring_out,
+                                opts,
+                                worker_lat,
+                                worker_chunk,
+                            );
+                        },
+                    );
+                } else {
+                    let mut offset = 0usize;
+                    for r in 1..=n_rings {
+                        let jr = r as i64;
+                        let (_, n_ring, _, _, _) = ring_range_and_lat(nside, jr);
+                        eval_ring_row_3d_region(
+                            spatial,
+                            p_start,
+                            p_end,
+                            nside,
+                            jr,
+                            &mut plane[offset..offset + n_ring],
+                            opts,
+                            &mut lat_parts,
+                            &mut chunk_parts,
+                        );
+                        offset += n_ring;
+                    }
+                }
             }
         }
     }
@@ -1765,12 +1846,13 @@ fn mask_healpix_3d_bool_planes_into(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "lazy HEALPix NEST 3D descent carries part range, tile coordinates, options, and hit callback"
+    reason = "lazy HEALPix NEST 3D descent carries spatial index, candidate stack, tile coordinates, options, and lazy plane buffer"
 )]
 fn descend_nest_3d_lazy(
     spatial: &RegionSpatialIndex,
-    p_start: usize,
-    p_end: usize,
+    part_stack: &mut Vec<usize>,
+    parent_start: usize,
+    parent_end: usize,
     target_nside: u64,
     target_zoom: u32,
     tile_zoom: u32,
@@ -1791,18 +1873,22 @@ fn descend_nest_3d_lazy(
     let tile = HealpixTileBox::compute(face, ix_t, iy_t, nside_t);
     let parts = spatial.parts();
 
-    let mut any_hit = false;
-    for part in &parts[p_start..p_end] {
+    let local_start = part_stack.len();
+    for idx in parent_start..parent_end {
+        let p_idx = part_stack[idx];
+        let part = &parts[p_idx];
         if tile.intersects_part(part) {
-            any_hit = true;
             if tile.strictly_inside_part(spatial, part, opts) {
                 let buf = plane_opt.get_or_insert_with(|| vec![0u8; total_plane]);
                 buf[base_offset..base_offset + len].fill(1);
+                part_stack.truncate(local_start);
                 return;
             }
+            part_stack.push(p_idx);
         }
     }
-    if !any_hit {
+    let local_end = part_stack.len();
+    if local_start == local_end {
         return;
     }
 
@@ -1815,8 +1901,8 @@ fn descend_nest_3d_lazy(
             let (jr, jp, nr, kshift) = xyf_to_ring_params(target_nside, ix, iy, f);
             let (z, phi) = ring_params_to_z_phi(target_nside, jr, jp, nr, kshift);
             let (px, py) = z_phi_to_lonlat_deg(z, phi);
-            for part in &parts[p_start..p_end] {
-                if point_in_part(spatial, part, px, py, opts) {
+            for &p_idx in &part_stack[local_start..local_end] {
+                if point_in_part(spatial, &parts[p_idx], px, py, opts) {
                     *dst = 1;
                     any_leaf = true;
                     break;
@@ -1827,6 +1913,7 @@ fn descend_nest_3d_lazy(
             let buf = plane_opt.get_or_insert_with(|| vec![0u8; total_plane]);
             buf[base_offset..base_offset + len].copy_from_slice(&local_hits[..len]);
         }
+        part_stack.truncate(local_start);
         return;
     }
 
@@ -1842,8 +1929,9 @@ fn descend_nest_3d_lazy(
         let c_start = c_idx * quarter;
         descend_nest_3d_lazy(
             spatial,
-            p_start,
-            p_end,
+            part_stack,
+            local_start,
+            local_end,
             target_nside,
             target_zoom,
             next_zoom,
@@ -1858,11 +1946,12 @@ fn descend_nest_3d_lazy(
             opts,
         );
     }
+    part_stack.truncate(local_start);
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "lazy HEALPix RING 3D row evaluator passes part range, ring bounds, options, and hit callback"
+    reason = "lazy HEALPix RING 3D row evaluator passes part range, ring bounds, options, lazy plane buffer, and reusable pruning buffers"
 )]
 fn eval_ring_row_3d_lazy(
     spatial: &RegionSpatialIndex,
@@ -1874,14 +1963,19 @@ fn eval_ring_row_3d_lazy(
     total_plane: usize,
     plane_opt: &mut Option<Vec<u8>>,
     opts: MaskOptions,
+    lat_parts: &mut Vec<usize>,
+    chunk_parts: &mut Vec<usize>,
 ) {
     let (_, n_ring, lat, nr, kshift) = ring_range_and_lat(nside, jr);
     let parts = spatial.parts();
-    let any_lat = (p_start..p_end).any(|p_idx| {
+    lat_parts.clear();
+    for p_idx in p_start..p_end {
         let p = &parts[p_idx];
-        lat >= p.bbox.min_lat && lat <= p.bbox.max_lat
-    });
-    if !any_lat {
+        if lat >= p.bbox.min_lat && lat <= p.bbox.max_lat {
+            lat_parts.push(p_idx);
+        }
+    }
+    if lat_parts.is_empty() {
         return;
     }
 
@@ -1891,12 +1985,10 @@ fn eval_ring_row_3d_lazy(
         let chunk_len = j1 - j0;
         let (c_min_x, c_max_x, straddles) = chunk_lon_bounds(j0, j1, nr, kshift);
 
+        chunk_parts.clear();
         let mut fast_filled = false;
-        let mut any_chunk = false;
-        for part in &parts[p_start..p_end] {
-            if lat < part.bbox.min_lat || lat > part.bbox.max_lat {
-                continue;
-            }
+        for &p_idx in lat_parts.iter() {
+            let part = &parts[p_idx];
             let hits_lon = if part.pole_mode != PoleMode::None || straddles {
                 true
             } else {
@@ -1906,7 +1998,6 @@ fn eval_ring_row_3d_lazy(
             if !hits_lon {
                 continue;
             }
-            any_chunk = true;
             if !straddles
                 && part.pole_mode == PoleMode::None
                 && (opts.wrap_lon || (c_min_x >= -180.0 && c_max_x < 180.0))
@@ -1922,15 +2013,16 @@ fn eval_ring_row_3d_lazy(
                 fast_filled = true;
                 break;
             }
+            chunk_parts.push(p_idx);
         }
 
-        if any_chunk && !fast_filled {
+        if !fast_filled && !chunk_parts.is_empty() {
             let mut local_hits = [0u8; RING_CHUNK];
             let mut any_hit = false;
             for (k, dst) in local_hits[..chunk_len].iter_mut().enumerate() {
                 let px = ring_pixel_lon(((j0 + k) as i64) + 1, nr, kshift);
-                for part in &parts[p_start..p_end] {
-                    if point_in_part(spatial, part, px, lat, opts) {
+                for &p_idx in chunk_parts.iter() {
+                    if point_in_part(spatial, &parts[p_idx], px, lat, opts) {
                         *dst = 1;
                         any_hit = true;
                         break;
@@ -2022,10 +2114,16 @@ pub fn active_healpix_bool_regions(
         let rem_zoom = target_zoom - root_zoom;
         let tile_len = 1usize << (2 * rem_zoom);
         let n_root_tiles = 12 * (root_nside * root_nside) as usize;
-        let has_hit_nest = |reg_idx: usize| -> bool {
+        let has_hit_nest = |part_stack: &mut Vec<usize>, reg_idx: usize| -> bool {
             let rec = &arena.regions[reg_idx];
             let p_start = rec.part_start as usize;
             let p_end = p_start + rec.part_count as usize;
+            if p_start == p_end {
+                return false;
+            }
+            part_stack.clear();
+            part_stack.extend(p_start..p_end);
+            let root_end = part_stack.len();
             for tile_idx in 0..n_root_tiles {
                 let face = (tile_idx / ((root_nside * root_nside) as usize)) as u8;
                 let in_face = (tile_idx as u64) % (root_nside * root_nside);
@@ -2035,8 +2133,9 @@ pub fn active_healpix_bool_regions(
                 let mut tile_opt: Option<Vec<u8>> = None;
                 descend_nest_3d_lazy(
                     spatial,
-                    p_start,
-                    p_end,
+                    part_stack,
+                    0,
+                    root_end,
                     nside,
                     target_zoom,
                     root_zoom,
@@ -2057,51 +2156,65 @@ pub fn active_healpix_bool_regions(
             false
         };
         if opts.parallel && n_regions >= 8 {
-            let flags = parallel::par_map_collect(n_regions, has_hit_nest);
+            let flags =
+                parallel::par_map_collect_with_init(n_regions, Vec::<usize>::new, has_hit_nest);
             Ok(flags
                 .into_iter()
                 .enumerate()
                 .filter_map(|(r, hit)| hit.then_some(r))
                 .collect())
         } else {
-            Ok((0..n_regions).filter(|&r| has_hit_nest(r)).collect())
+            let mut part_stack = Vec::new();
+            Ok((0..n_regions)
+                .filter(|&r| has_hit_nest(&mut part_stack, r))
+                .collect())
         }
     } else {
         let n_rings = (4 * nside - 1) as usize;
-        let has_hit_ring = |reg_idx: usize| -> bool {
-            let rec = &arena.regions[reg_idx];
-            let p_start = rec.part_start as usize;
-            let p_end = p_start + rec.part_count as usize;
-            for r in 1..=n_rings {
-                let jr = r as i64;
-                let (_, n_ring, _, _, _) = ring_range_and_lat(nside, jr);
-                let mut ring_opt: Option<Vec<u8>> = None;
-                eval_ring_row_3d_lazy(
-                    spatial,
-                    p_start,
-                    p_end,
-                    nside,
-                    jr,
-                    0,
-                    n_ring,
-                    &mut ring_opt,
-                    opts,
-                );
-                if ring_opt.is_some() {
-                    return true;
+        let has_hit_ring =
+            |(lat_parts, chunk_parts): &mut (Vec<usize>, Vec<usize>), reg_idx: usize| -> bool {
+                let rec = &arena.regions[reg_idx];
+                let p_start = rec.part_start as usize;
+                let p_end = p_start + rec.part_count as usize;
+                for r in 1..=n_rings {
+                    let jr = r as i64;
+                    let (_, n_ring, _, _, _) = ring_range_and_lat(nside, jr);
+                    let mut ring_opt: Option<Vec<u8>> = None;
+                    eval_ring_row_3d_lazy(
+                        spatial,
+                        p_start,
+                        p_end,
+                        nside,
+                        jr,
+                        0,
+                        n_ring,
+                        &mut ring_opt,
+                        opts,
+                        lat_parts,
+                        chunk_parts,
+                    );
+                    if ring_opt.is_some() {
+                        return true;
+                    }
                 }
-            }
-            false
-        };
+                false
+            };
         if opts.parallel && n_regions >= 8 {
-            let flags = parallel::par_map_collect(n_regions, has_hit_ring);
+            let flags = parallel::par_map_collect_with_init(
+                n_regions,
+                || (Vec::<usize>::new(), Vec::<usize>::new()),
+                has_hit_ring,
+            );
             Ok(flags
                 .into_iter()
                 .enumerate()
                 .filter_map(|(r, hit)| hit.then_some(r))
                 .collect())
         } else {
-            Ok((0..n_regions).filter(|&r| has_hit_ring(r)).collect())
+            let mut scratch = (Vec::new(), Vec::new());
+            Ok((0..n_regions)
+                .filter(|&r| has_hit_ring(&mut scratch, r))
+                .collect())
         }
     }
 }
@@ -2195,9 +2308,21 @@ pub fn mask_healpix_3d_bool_active(
         let n_root_tiles = 12 * (root_nside * root_nside) as usize;
 
         if opts.parallel && n_regions >= 8 {
-            parallel::par_map_collect(n_regions, |reg_idx| {
-                eval_nest_region_3d_lazy(regions, reg_idx, nside, target_zoom, n_cells, opts)
-            })
+            parallel::par_map_collect_with_init(
+                n_regions,
+                Vec::<usize>::new,
+                |part_stack, reg_idx| {
+                    eval_nest_region_3d_lazy(
+                        regions,
+                        reg_idx,
+                        nside,
+                        target_zoom,
+                        n_cells,
+                        opts,
+                        part_stack,
+                    )
+                },
+            )
             .into_iter()
             .flatten()
             .collect()
@@ -2209,8 +2334,14 @@ pub fn mask_healpix_3d_bool_active(
             for (reg_idx, rec) in arena.regions.iter().enumerate() {
                 let p_start = rec.part_start as usize;
                 let p_end = p_start + rec.part_count as usize;
-                let tile_hits: Vec<Option<Vec<u8>>> =
-                    parallel::par_map_collect(n_root_tiles, |tile_idx| {
+                if p_start == p_end {
+                    continue;
+                }
+                let tile_hits: Vec<Option<Vec<u8>>> = parallel::par_map_collect_with_init(
+                    n_root_tiles,
+                    || (p_start..p_end).collect::<Vec<usize>>(),
+                    |part_stack, tile_idx| {
+                        let root_end = part_stack.len();
                         let face = (tile_idx / ((root_nside * root_nside) as usize)) as u8;
                         let in_face = (tile_idx as u64) % (root_nside * root_nside);
                         let ix_t = compact_bits_u64(in_face);
@@ -2219,8 +2350,9 @@ pub fn mask_healpix_3d_bool_active(
                         let mut tile_opt: Option<Vec<u8>> = None;
                         descend_nest_3d_lazy(
                             spatial,
-                            p_start,
-                            p_end,
+                            part_stack,
+                            0,
+                            root_end,
                             nside,
                             target_zoom,
                             root_zoom,
@@ -2235,7 +2367,8 @@ pub fn mask_healpix_3d_bool_active(
                             opts,
                         );
                         tile_opt
-                    });
+                    },
+                );
                 if tile_hits.iter().any(|t| t.is_some()) {
                     let mut buf = vec![0u8; n_cells];
                     parallel::par_for_each_chunk_mut(&mut buf, tile_len, |tile_idx, dst| {
@@ -2248,39 +2381,54 @@ pub fn mask_healpix_3d_bool_active(
             }
             out_planes
         } else {
+            let mut part_stack = Vec::new();
             (0..n_regions)
                 .filter_map(|reg_idx| {
-                    eval_nest_region_3d_lazy(regions, reg_idx, nside, target_zoom, n_cells, opts)
+                    eval_nest_region_3d_lazy(
+                        regions,
+                        reg_idx,
+                        nside,
+                        target_zoom,
+                        n_cells,
+                        opts,
+                        &mut part_stack,
+                    )
                 })
                 .collect()
         }
     } else {
         let n_rings = (4 * nside - 1) as usize;
         if opts.parallel && n_regions >= 8 {
-            parallel::par_map_collect(n_regions, |reg_idx| {
-                let rec = &arena.regions[reg_idx];
-                let p_start = rec.part_start as usize;
-                let p_end = p_start + rec.part_count as usize;
-                let mut plane_opt: Option<Vec<u8>> = None;
-                let mut offset = 0usize;
-                for r in 1..=n_rings {
-                    let jr = r as i64;
-                    let (_, n_ring, _, _, _) = ring_range_and_lat(nside, jr);
-                    eval_ring_row_3d_lazy(
-                        spatial,
-                        p_start,
-                        p_end,
-                        nside,
-                        jr,
-                        offset,
-                        n_cells,
-                        &mut plane_opt,
-                        opts,
-                    );
-                    offset += n_ring;
-                }
-                plane_opt.map(|buf| (reg_idx, buf))
-            })
+            parallel::par_map_collect_with_init(
+                n_regions,
+                || (Vec::<usize>::new(), Vec::<usize>::new()),
+                |(lat_parts, chunk_parts), reg_idx| {
+                    let rec = &arena.regions[reg_idx];
+                    let p_start = rec.part_start as usize;
+                    let p_end = p_start + rec.part_count as usize;
+                    let mut plane_opt: Option<Vec<u8>> = None;
+                    let mut offset = 0usize;
+                    for r in 1..=n_rings {
+                        let jr = r as i64;
+                        let (_, n_ring, _, _, _) = ring_range_and_lat(nside, jr);
+                        eval_ring_row_3d_lazy(
+                            spatial,
+                            p_start,
+                            p_end,
+                            nside,
+                            jr,
+                            offset,
+                            n_cells,
+                            &mut plane_opt,
+                            opts,
+                            lat_parts,
+                            chunk_parts,
+                        );
+                        offset += n_ring;
+                    }
+                    plane_opt.map(|buf| (reg_idx, buf))
+                },
+            )
             .into_iter()
             .flatten()
             .collect()
@@ -2292,23 +2440,29 @@ pub fn mask_healpix_3d_bool_active(
             for (reg_idx, rec) in arena.regions.iter().enumerate() {
                 let p_start = rec.part_start as usize;
                 let p_end = p_start + rec.part_count as usize;
-                let ring_hits: Vec<Option<Vec<u8>>> = parallel::par_map_collect(n_rings, |r_idx| {
-                    let jr = (r_idx + 1) as i64;
-                    let (_, n_ring, _, _, _) = ring_range_and_lat(nside, jr);
-                    let mut ring_opt: Option<Vec<u8>> = None;
-                    eval_ring_row_3d_lazy(
-                        spatial,
-                        p_start,
-                        p_end,
-                        nside,
-                        jr,
-                        0,
-                        n_ring,
-                        &mut ring_opt,
-                        opts,
-                    );
-                    ring_opt
-                });
+                let ring_hits: Vec<Option<Vec<u8>>> = parallel::par_map_collect_with_init(
+                    n_rings,
+                    || (Vec::<usize>::new(), Vec::<usize>::new()),
+                    |(lat_parts, chunk_parts), r_idx| {
+                        let jr = (r_idx + 1) as i64;
+                        let (_, n_ring, _, _, _) = ring_range_and_lat(nside, jr);
+                        let mut ring_opt: Option<Vec<u8>> = None;
+                        eval_ring_row_3d_lazy(
+                            spatial,
+                            p_start,
+                            p_end,
+                            nside,
+                            jr,
+                            0,
+                            n_ring,
+                            &mut ring_opt,
+                            opts,
+                            lat_parts,
+                            chunk_parts,
+                        );
+                        ring_opt
+                    },
+                );
                 if ring_hits.iter().any(|h| h.is_some()) {
                     let mut buf = vec![0u8; n_cells];
                     let mut offset = 0usize;
@@ -2324,6 +2478,8 @@ pub fn mask_healpix_3d_bool_active(
             }
             out_planes
         } else {
+            let mut lat_parts = Vec::new();
+            let mut chunk_parts = Vec::new();
             (0..n_regions)
                 .filter_map(|reg_idx| {
                     let rec = &arena.regions[reg_idx];
@@ -2344,6 +2500,8 @@ pub fn mask_healpix_3d_bool_active(
                             n_cells,
                             &mut plane_opt,
                             opts,
+                            &mut lat_parts,
+                            &mut chunk_parts,
                         );
                         offset += n_ring;
                     }
@@ -2390,11 +2548,18 @@ fn eval_nest_region_3d_lazy(
     target_zoom: u32,
     n_cells: usize,
     opts: MaskOptions,
+    part_stack: &mut Vec<usize>,
 ) -> Option<(usize, Vec<u8>)> {
     let spatial = regions.spatial_index();
     let rec = &regions.arena().regions[reg_idx];
     let p_start = rec.part_start as usize;
     let p_end = p_start + rec.part_count as usize;
+    if p_start == p_end {
+        return None;
+    }
+    part_stack.clear();
+    part_stack.extend(p_start..p_end);
+    let root_end = part_stack.len();
     let root_zoom = target_zoom.min(3);
     let root_nside = 1u64 << root_zoom;
     let rem_zoom = target_zoom - root_zoom;
@@ -2409,8 +2574,9 @@ fn eval_nest_region_3d_lazy(
         let ipix_start = (tile_idx as u64) * (tile_len as u64);
         descend_nest_3d_lazy(
             spatial,
-            p_start,
-            p_end,
+            part_stack,
+            0,
+            root_end,
             nside,
             target_zoom,
             root_zoom,
@@ -2460,12 +2626,13 @@ fn cell_weight_healpix(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "HEALPix NEST tile hit collector carries part range, depth/pixel state, options, and hit buffer"
+    reason = "HEALPix NEST tile hit collector carries spatial index, candidate stack, depth/pixel state, options, and hit buffer"
 )]
 fn collect_nest_tile_hits(
     spatial: &RegionSpatialIndex,
-    p_start: usize,
-    p_end: usize,
+    part_stack: &mut Vec<usize>,
+    parent_start: usize,
+    parent_end: usize,
     target_nside: u64,
     target_zoom: u32,
     tile_zoom: u32,
@@ -2483,10 +2650,11 @@ fn collect_nest_tile_hits(
     let tile = HealpixTileBox::compute(face, ix_t, iy_t, nside_t);
     let parts = spatial.parts();
 
-    let mut any_hit = false;
-    for part in &parts[p_start..p_end] {
+    let local_start = part_stack.len();
+    for idx in parent_start..parent_end {
+        let p_idx = part_stack[idx];
+        let part = &parts[p_idx];
         if tile.intersects_part(part) {
-            any_hit = true;
             if tile.strictly_inside_part(spatial, part, opts) {
                 for off in 0..tile_len {
                     let ipix = ipix_start + (off as u64);
@@ -2497,11 +2665,14 @@ fn collect_nest_tile_hits(
                         out.push((c_idx as u32, w));
                     }
                 }
+                part_stack.truncate(local_start);
                 return;
             }
+            part_stack.push(p_idx);
         }
     }
-    if !any_hit {
+    let local_end = part_stack.len();
+    if local_start == local_end {
         return;
     }
 
@@ -2517,13 +2688,14 @@ fn collect_nest_tile_hits(
             let (jr, jp, nr, kshift) = xyf_to_ring_params(target_nside, ix, iy, f);
             let (z, phi) = ring_params_to_z_phi(target_nside, jr, jp, nr, kshift);
             let (px, py) = z_phi_to_lonlat_deg(z, phi);
-            for part in &parts[p_start..p_end] {
-                if point_in_part(spatial, part, px, py, opts) {
+            for &p_idx in &part_stack[local_start..local_end] {
+                if point_in_part(spatial, &parts[p_idx], px, py, opts) {
                     out.push((c_idx as u32, w));
                     break;
                 }
             }
         }
+        part_stack.truncate(local_start);
         return;
     }
 
@@ -2539,8 +2711,9 @@ fn collect_nest_tile_hits(
         let c_start = c_idx * quarter;
         collect_nest_tile_hits(
             spatial,
-            p_start,
-            p_end,
+            part_stack,
+            local_start,
+            local_end,
             target_nside,
             target_zoom,
             next_zoom,
@@ -2555,6 +2728,7 @@ fn collect_nest_tile_hits(
             out,
         );
     }
+    part_stack.truncate(local_start);
 }
 
 /// CSR sparse components `(n_cells, indptr, cell_indices, weights)`.
@@ -2641,10 +2815,16 @@ pub(crate) fn build_healpix_plan_parts(
         let tile_len = 1usize << (2 * rem_zoom);
         let n_root_tiles = 12 * (root_nside * root_nside) as usize;
 
-        let eval_region = |reg_idx: usize| -> Vec<(u32, f64)> {
+        let eval_region = |part_stack: &mut Vec<usize>, reg_idx: usize| -> Vec<(u32, f64)> {
             let rec = &arena.regions[reg_idx];
             let p_start = rec.part_start as usize;
             let p_end = p_start + rec.part_count as usize;
+            if p_start == p_end {
+                return Vec::new();
+            }
+            part_stack.clear();
+            part_stack.extend(p_start..p_end);
+            let root_end = part_stack.len();
             let mut entries = Vec::new();
             for tile_idx in 0..n_root_tiles {
                 let face = (tile_idx / ((root_nside * root_nside) as usize)) as u8;
@@ -2654,8 +2834,9 @@ pub(crate) fn build_healpix_plan_parts(
                 let ipix_start = (tile_idx as u64) * (tile_len as u64);
                 collect_nest_tile_hits(
                     spatial,
-                    p_start,
-                    p_end,
+                    part_stack,
+                    0,
+                    root_end,
                     nside,
                     target_zoom,
                     root_zoom,
@@ -2674,14 +2855,19 @@ pub(crate) fn build_healpix_plan_parts(
         };
 
         if opts.parallel && n_regions >= 4 {
-            parallel::par_map_collect(n_regions, eval_region)
+            parallel::par_map_collect_with_init(n_regions, Vec::<usize>::new, eval_region)
         } else {
-            (0..n_regions).map(eval_region).collect()
+            let mut part_stack = Vec::new();
+            (0..n_regions)
+                .map(|r| eval_region(&mut part_stack, r))
+                .collect()
         }
     } else {
         let n_rings = (4 * nside - 1) as usize;
         let parts = spatial.parts();
-        let eval_region = |reg_idx: usize| -> Vec<(u32, f64)> {
+        let eval_region = |(lat_parts, chunk_parts): &mut (Vec<usize>, Vec<usize>),
+                           reg_idx: usize|
+         -> Vec<(u32, f64)> {
             let rec = &arena.regions[reg_idx];
             let p_start = rec.part_start as usize;
             let p_end = p_start + rec.part_count as usize;
@@ -2689,11 +2875,14 @@ pub(crate) fn build_healpix_plan_parts(
             for r in 1..=n_rings {
                 let jr = r as i64;
                 let (ring_start, n_ring, lat, nr, kshift) = ring_range_and_lat(nside, jr);
-                let any_lat = (p_start..p_end).any(|p_idx| {
+                lat_parts.clear();
+                for p_idx in p_start..p_end {
                     let p = &parts[p_idx];
-                    lat >= p.bbox.min_lat && lat <= p.bbox.max_lat
-                });
-                if !any_lat {
+                    if lat >= p.bbox.min_lat && lat <= p.bbox.max_lat {
+                        lat_parts.push(p_idx);
+                    }
+                }
+                if lat_parts.is_empty() {
                     continue;
                 }
                 let cos_w = if cos_lat {
@@ -2708,12 +2897,10 @@ pub(crate) fn build_healpix_plan_parts(
                 while j0 < n_ring {
                     let j1 = (j0 + RING_CHUNK).min(n_ring);
                     let (c_min_x, c_max_x, straddles) = chunk_lon_bounds(j0, j1, nr, kshift);
+                    chunk_parts.clear();
                     let mut fast_filled = false;
-                    let mut any_chunk = false;
-                    for part in &parts[p_start..p_end] {
-                        if lat < part.bbox.min_lat || lat > part.bbox.max_lat {
-                            continue;
-                        }
+                    for &p_idx in lat_parts.iter() {
+                        let part = &parts[p_idx];
                         let hits_lon = if part.pole_mode != PoleMode::None || straddles {
                             true
                         } else {
@@ -2729,7 +2916,6 @@ pub(crate) fn build_healpix_plan_parts(
                         if !hits_lon {
                             continue;
                         }
-                        any_chunk = true;
                         if !straddles
                             && part.pole_mode == PoleMode::None
                             && (opts.wrap_lon || (c_min_x >= -180.0 && c_max_x < 180.0))
@@ -2754,8 +2940,9 @@ pub(crate) fn build_healpix_plan_parts(
                             fast_filled = true;
                             break;
                         }
+                        chunk_parts.push(p_idx);
                     }
-                    if any_chunk && !fast_filled {
+                    if !fast_filled && !chunk_parts.is_empty() {
                         for j in j0..j1 {
                             let c_idx = ring_start + j;
                             let user_w = match weights {
@@ -2767,8 +2954,8 @@ pub(crate) fn build_healpix_plan_parts(
                                 continue;
                             }
                             let px = ring_pixel_lon((j as i64) + 1, nr, kshift);
-                            for part in &parts[p_start..p_end] {
-                                if point_in_part(spatial, part, px, lat, opts) {
+                            for &p_idx in chunk_parts.iter() {
+                                if point_in_part(spatial, &parts[p_idx], px, lat, opts) {
                                     entries.push((c_idx as u32, combined));
                                     break;
                                 }
@@ -2782,9 +2969,16 @@ pub(crate) fn build_healpix_plan_parts(
         };
 
         if opts.parallel && n_regions >= 4 {
-            parallel::par_map_collect(n_regions, eval_region)
+            parallel::par_map_collect_with_init(
+                n_regions,
+                || (Vec::<usize>::new(), Vec::<usize>::new()),
+                eval_region,
+            )
         } else {
-            (0..n_regions).map(eval_region).collect()
+            let mut scratch = (Vec::new(), Vec::new());
+            (0..n_regions)
+                .map(|r| eval_region(&mut scratch, r))
+                .collect()
         }
     };
 
@@ -2804,4 +2998,254 @@ pub(crate) fn build_healpix_plan_parts(
         }
     }
     Ok((n_cells, indptr, cell_indices, plan_weights))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RegionArenaBuilder;
+
+    fn build_disjoint_archipelago(rows: usize, cols: usize) -> PreparedRegions {
+        let mut exteriors: Vec<(Vec<f64>, Vec<f64>)> = Vec::with_capacity(rows * cols);
+        for row in 0..rows {
+            for col in 0..cols {
+                let lon0 = -170.0 + (col as f64) * (320.0 / (cols as f64));
+                let lat0 = -65.0 + (row as f64) * (130.0 / (rows as f64));
+                let xs = vec![lon0, lon0 + 3.0, lon0 + 3.0, lon0];
+                let ys = vec![lat0, lat0, lat0 + 3.0, lat0 + 3.0];
+                exteriors.push((xs, ys));
+            }
+        }
+        let parts: Vec<(&[f64], &[f64], Vec<(&[f64], &[f64])>)> = exteriors
+            .iter()
+            .map(|(xs, ys)| (xs.as_slice(), ys.as_slice(), Vec::new()))
+            .collect();
+        let mut builder = RegionArenaBuilder::new();
+        builder
+            .push_region(0, "Archipelago", "AR", None, &parts)
+            .unwrap();
+        PreparedRegions::new(builder.build()).unwrap()
+    }
+
+    #[test]
+    fn test_nest_evaluators_prune_and_truncate_part_stack() {
+        let regions = build_disjoint_archipelago(8, 8);
+        let spatial = regions.spatial_index();
+        let rec = &regions.arena().regions[0];
+        let p_start = rec.part_start as usize;
+        let p_end = p_start + rec.part_count as usize;
+        let n_parts = p_end - p_start;
+        assert_eq!(n_parts, 64);
+
+        let target_zoom = 6u32;
+        let target_nside = 1u64 << target_zoom;
+        let root_zoom = 3u32;
+        let root_nside = 1u64 << root_zoom;
+        let rem_zoom = target_zoom - root_zoom;
+        let tile_len = 1usize << (2 * rem_zoom);
+        let n_root_tiles = 12 * (root_nside * root_nside) as usize;
+        let opts = MaskOptions::default();
+
+        // Pick a root tile that intersects at least 1 part, and far fewer than all 64 parts.
+        let mut chosen = None;
+        for tile_idx in 0..n_root_tiles {
+            let face = (tile_idx / ((root_nside * root_nside) as usize)) as u8;
+            let in_face = (tile_idx as u64) % (root_nside * root_nside);
+            let ix_t = compact_bits_u64(in_face);
+            let iy_t = compact_bits_u64(in_face >> 1);
+            let tile = HealpixTileBox::compute(face, ix_t, iy_t, root_nside);
+            let hits = (p_start..p_end)
+                .filter(|&p| tile.intersects_part(&spatial.parts()[p]))
+                .count();
+            if (1..=4).contains(&hits) {
+                chosen = Some((tile_idx, face, ix_t, iy_t, hits));
+                break;
+            }
+        }
+        let (tile_idx, face, ix_t, iy_t, root_hits) =
+            chosen.expect("expected a root tile intersecting 1..=4 archipelago parts");
+        let ipix_start = (tile_idx as u64) * (tile_len as u64);
+
+        // Spare capacity is strictly less than `n_parts` (64), so any unpruned descent pushing
+        // all 64 parts would reallocate and fail the capacity invariant.
+        let max_pruned_extra = root_hits * ((rem_zoom as usize) + 1);
+        assert!(max_pruned_extra < n_parts);
+        let cap = n_parts + max_pruned_extra;
+
+        // 1. descend_nest_3d_region
+        let mut stack_3d = Vec::with_capacity(cap);
+        stack_3d.extend(p_start..p_end);
+        let mut out_3d = vec![0u8; tile_len];
+        descend_nest_3d_region(
+            spatial,
+            &mut stack_3d,
+            0,
+            n_parts,
+            target_nside,
+            target_zoom,
+            root_zoom,
+            face,
+            ix_t,
+            iy_t,
+            ipix_start,
+            &mut out_3d,
+            opts,
+        );
+        assert_eq!(stack_3d.len(), n_parts, "stack must truncate back to root");
+        assert_eq!(
+            stack_3d.capacity(),
+            cap,
+            "descend_nest_3d_region must prune candidates without overflowing spare capacity"
+        );
+
+        // 2. descend_nest_3d_lazy
+        let mut stack_lazy = Vec::with_capacity(cap);
+        stack_lazy.extend(p_start..p_end);
+        let mut plane_opt: Option<Vec<u8>> = None;
+        descend_nest_3d_lazy(
+            spatial,
+            &mut stack_lazy,
+            0,
+            n_parts,
+            target_nside,
+            target_zoom,
+            root_zoom,
+            face,
+            ix_t,
+            iy_t,
+            ipix_start,
+            tile_len,
+            0,
+            tile_len,
+            &mut plane_opt,
+            opts,
+        );
+        assert_eq!(
+            stack_lazy.len(),
+            n_parts,
+            "lazy stack must truncate back to root"
+        );
+        assert_eq!(
+            stack_lazy.capacity(),
+            cap,
+            "descend_nest_3d_lazy must prune candidates without overflowing spare capacity"
+        );
+        if let Some(ref lazy_buf) = plane_opt {
+            assert_eq!(lazy_buf.as_slice(), out_3d.as_slice());
+        } else {
+            assert!(out_3d.iter().all(|&v| v == 0));
+        }
+
+        // 3. collect_nest_tile_hits
+        let mut stack_plan = Vec::with_capacity(cap);
+        stack_plan.extend(p_start..p_end);
+        let mut hits_out = Vec::new();
+        collect_nest_tile_hits(
+            spatial,
+            &mut stack_plan,
+            0,
+            n_parts,
+            target_nside,
+            target_zoom,
+            root_zoom,
+            face,
+            ix_t,
+            iy_t,
+            ipix_start,
+            tile_len,
+            None,
+            false,
+            opts,
+            &mut hits_out,
+        );
+        assert_eq!(
+            stack_plan.len(),
+            n_parts,
+            "plan stack must truncate back to root"
+        );
+        assert_eq!(
+            stack_plan.capacity(),
+            cap,
+            "collect_nest_tile_hits must prune candidates without overflowing spare capacity"
+        );
+        assert_eq!(
+            hits_out.len(),
+            out_3d.iter().filter(|&&v| v == 1).count(),
+            "plan hits must match 3D mask hits on pruned tile"
+        );
+    }
+
+    #[test]
+    fn test_ring_evaluators_prune_lat_and_chunk_parts() {
+        let regions = build_disjoint_archipelago(8, 8);
+        let spatial = regions.spatial_index();
+        let rec = &regions.arena().regions[0];
+        let p_start = rec.part_start as usize;
+        let p_end = p_start + rec.part_count as usize;
+        assert_eq!(p_end - p_start, 64);
+
+        let nside = 64u64;
+        let n_rings = (4 * nside - 1) as i64;
+        let opts = MaskOptions::default();
+
+        // Find an equatorial ring row whose latitude intersects 8 parts (one row of 8x8 archipelago).
+        let mut chosen_jr = None;
+        for jr in 1..=n_rings {
+            let (_, _, lat, _, _) = ring_range_and_lat(nside, jr);
+            let lat_hits = (p_start..p_end)
+                .filter(|&p| {
+                    let b = spatial.parts()[p].bbox;
+                    lat >= b.min_lat && lat <= b.max_lat
+                })
+                .count();
+            if lat_hits > 0 && lat_hits <= 8 {
+                chosen_jr = Some((jr, lat_hits));
+                break;
+            }
+        }
+        let (jr, expected_lat_hits) = chosen_jr.expect("expected ring intersecting <= 8 parts");
+        let (_, n_ring, _, _, _) = ring_range_and_lat(nside, jr);
+
+        let mut lat_parts = Vec::new();
+        let mut chunk_parts = Vec::new();
+        let mut ring_out = vec![0u8; n_ring];
+        eval_ring_row_3d_region(
+            spatial,
+            p_start,
+            p_end,
+            nside,
+            jr,
+            &mut ring_out,
+            opts,
+            &mut lat_parts,
+            &mut chunk_parts,
+        );
+        assert_eq!(lat_parts.len(), expected_lat_hits);
+        assert!(lat_parts.len() < 64);
+        assert!(chunk_parts.len() <= expected_lat_hits);
+
+        let mut lat_lazy = Vec::new();
+        let mut chunk_lazy = Vec::new();
+        let mut plane_opt: Option<Vec<u8>> = None;
+        eval_ring_row_3d_lazy(
+            spatial,
+            p_start,
+            p_end,
+            nside,
+            jr,
+            0,
+            n_ring,
+            &mut plane_opt,
+            opts,
+            &mut lat_lazy,
+            &mut chunk_lazy,
+        );
+        assert_eq!(lat_lazy, lat_parts);
+        assert_eq!(chunk_lazy, chunk_parts);
+        if let Some(ref lazy_buf) = plane_opt {
+            assert_eq!(lazy_buf.as_slice(), ring_out.as_slice());
+        } else {
+            assert!(ring_out.iter().all(|&v| v == 0));
+        }
+    }
 }
