@@ -914,6 +914,9 @@ SHELL_SLEEP_RE = re.compile(r"\bsleep\b")
 PR_LABEL_GUARD_RE = re.compile(r"\bgithub\.event\.pull_request\.labels\b")
 YAML_KEY_RE = re.compile(r"^(?P<indent> *)(?P<key>[A-Za-z0-9_-]+):(?P<rest>.*)$")
 LABELED_WORD_RE = re.compile(r"\blabeled\b")
+REFRESH_CHECKSUMS_FLAG_RE = re.compile(r"(?<![A-Za-z0-9_-])--refresh-checksums(?![A-Za-z0-9_-])")
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+UPSTREAM_SOURCE_CATALOGS: tuple[str, ...] = ("UPSTREAM_SOURCES", "TIER2_SOURCES")
 
 
 def _is_retried_docker_pull(lines: list[str], pull_idx: int) -> bool:
@@ -1170,6 +1173,11 @@ def check_workflow_pinning_source(source: str, label: str) -> list[str]:
             errors.append(
                 f"{label}:{lineno}: bare 'docker pull' must be wrapped in a retry loop with backoff"
             )
+        if REFRESH_CHECKSUMS_FLAG_RE.search(code_part):
+            errors.append(
+                f"{label}:{lineno}: '--refresh-checksums' is forbidden in CI workflows — "
+                "upstream archive digests must be pinned and verified fail-closed"
+            )
     errors.extend(_check_workflow_job_timeouts(lines, label))
     errors.extend(_check_workflow_pr_labeled_trigger(lines, label))
     return errors
@@ -1384,6 +1392,82 @@ def scan_sdist_workflow(root: pathlib.Path) -> list[str]:
     )
 
 
+def check_upstream_checksums_source(
+    source: str,
+    label: str = "tools/update_region_packs.py",
+) -> list[str]:
+    """Verify every UPSTREAM_SOURCES and TIER2_SOURCES entry pins a 64-char lowercase hex sha256."""
+    try:
+        tree = ast.parse(source, filename=label)
+    except SyntaxError as exc:
+        return [f"{label}:{exc.lineno or 1}: syntax error while scanning upstream checksums: {exc.msg}"]
+
+    catalogs: dict[str, ast.expr] = {}
+    for node in tree.body:
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+            if node.target.id in UPSTREAM_SOURCE_CATALOGS:
+                catalogs[node.target.id] = node.value
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id in UPSTREAM_SOURCE_CATALOGS:
+                    catalogs[target.id] = node.value
+
+    errors: list[str] = []
+    for catalog_name in UPSTREAM_SOURCE_CATALOGS:
+        value = catalogs.get(catalog_name)
+        if value is None:
+            errors.append(f"{label}: missing required upstream catalog {catalog_name!r}")
+            continue
+        if not isinstance(value, ast.Dict) or not value.keys:
+            errors.append(f"{label}:{value.lineno}: {catalog_name} must be a non-empty dict literal")
+            continue
+        for key_node, entry_node in zip(value.keys, value.values):
+            if key_node is None or not (
+                isinstance(key_node, ast.Constant) and isinstance(key_node.value, str)
+            ):
+                errors.append(
+                    f"{label}:{entry_node.lineno}: {catalog_name} entries must use string literal keys"
+                )
+                continue
+            source_key = key_node.value
+            if not isinstance(entry_node, ast.Dict):
+                errors.append(
+                    f"{label}:{entry_node.lineno}: {catalog_name}[{source_key!r}] must be a dict literal"
+                )
+                continue
+            sha_node: ast.expr | None = None
+            for field_key, field_val in zip(entry_node.keys, entry_node.values):
+                if isinstance(field_key, ast.Constant) and field_key.value == "sha256":
+                    sha_node = field_val
+                    break
+            if sha_node is None:
+                errors.append(
+                    f"{label}:{entry_node.lineno}: {catalog_name}[{source_key!r}] is missing a 'sha256' digest"
+                )
+                continue
+            if not (
+                isinstance(sha_node, ast.Constant)
+                and isinstance(sha_node.value, str)
+                and SHA256_HEX_RE.fullmatch(sha_node.value)
+            ):
+                errors.append(
+                    f"{label}:{sha_node.lineno}: {catalog_name}[{source_key!r}] must pin a "
+                    "64-character lowercase hex 'sha256' string"
+                )
+    return errors
+
+
+def scan_upstream_checksums(root: pathlib.Path) -> list[str]:
+    """Fail if tools/update_region_packs.py omits or invalidates any upstream archive sha256."""
+    script = root / "tools" / "update_region_packs.py"
+    if not script.is_file():
+        return []
+    return check_upstream_checksums_source(
+        script.read_text(encoding="utf-8", errors="ignore"),
+        "tools/update_region_packs.py",
+    )
+
+
 def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     """Run all guardrail checks and return diagnostic messages."""
     errors: list[str] = []
@@ -1396,6 +1480,7 @@ def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     errors.extend(scan_rust_allow_attributes(root))
     errors.extend(scan_bare_rayon_usage(root))
     errors.extend(scan_workflow_pinning(root))
+    errors.extend(scan_upstream_checksums(root))
     errors.extend(scan_pyproject_sdist(root))
     errors.extend(scan_sdist_workflow(root))
     if base_ref:
