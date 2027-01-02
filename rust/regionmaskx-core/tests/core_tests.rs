@@ -7289,3 +7289,237 @@ fn test_polar_cap_seam_crossing_holes_exact_zero_and_parity() {
         }
     }
 }
+
+#[test]
+fn test_sparse_frac_bounded_parity_all_modes_and_topologies() {
+    let mut builder = RegionArenaBuilder::new();
+
+    // 0: Off-grid region (outside lat range [-85, 85] when using sub-grid, or outside partial grid)
+    let off_x = [10.0, 20.0, 20.0, 10.0];
+    let off_y = [86.0, 86.0, 89.0, 89.0];
+    builder
+        .push_region(0, "OffGrid", "OFF", None, &[(&off_x, &off_y, vec![])])
+        .unwrap();
+
+    // 1: Antimeridian-crossing polygon (wraps across +-180)
+    let anti_x = [170.0, -170.0, -170.0, 170.0];
+    let anti_y = [-15.0, -15.0, 15.0, 15.0];
+    builder
+        .push_region(
+            1,
+            "Antimeridian",
+            "ANT",
+            None,
+            &[(&anti_x, &anti_y, vec![])],
+        )
+        .unwrap();
+
+    // 2: Multi-part polygon with wide disjoint gap in both lat and lon
+    let mp0_x = [-120.5, -100.25, -100.25, -120.5];
+    let mp0_y = [-50.5, -50.5, -35.25, -35.25];
+    let mp1_x = [40.25, 65.75, 65.75, 40.25];
+    let mp1_y = [20.25, 20.25, 40.75, 40.75];
+    builder
+        .push_region(
+            2,
+            "MultiPartGap",
+            "MPG",
+            None,
+            &[(&mp0_x, &mp0_y, vec![]), (&mp1_x, &mp1_y, vec![])],
+        )
+        .unwrap();
+
+    // 3: South polar cap with a seam-crossing hole
+    let south_ext_x = [-180.0, 180.0, 180.0, -180.0];
+    let south_ext_y = [-90.0, -90.0, -60.0, -60.0];
+    let south_hole_x = [165.0, -165.0, -165.0, 165.0];
+    let south_hole_y = [-80.0, -80.0, -68.0, -68.0];
+    builder
+        .push_region(
+            3,
+            "SouthPolarHole",
+            "SPH",
+            None,
+            &[(
+                &south_ext_x,
+                &south_ext_y,
+                vec![(&south_hole_x, &south_hole_y)],
+            )],
+        )
+        .unwrap();
+
+    // 4: High-vertex annulus (triggers Y-slab path)
+    let nv = 128usize;
+    let mut ann_ex = Vec::with_capacity(nv);
+    let mut ann_ey = Vec::with_capacity(nv);
+    let mut ann_hx = Vec::with_capacity(nv);
+    let mut ann_hy = Vec::with_capacity(nv);
+    for i in 0..nv {
+        let th = 2.0 * PI * (i as f64) / (nv as f64);
+        ann_ex.push(-10.0 + 18.0 * th.cos());
+        ann_ey.push(5.0 + 14.0 * th.sin());
+        ann_hx.push(-10.0 + 6.0 * (-th).cos());
+        ann_hy.push(5.0 + 5.0 * (-th).sin());
+    }
+    builder
+        .push_region(
+            4,
+            "Annulus",
+            "ANN",
+            None,
+            &[(&ann_ex, &ann_ey, vec![(&ann_hx, &ann_hy)])],
+        )
+        .unwrap();
+
+    let regions = PreparedRegions::new(builder.build()).unwrap();
+    let n_regions = regions.len();
+
+    let lon_asc: Vec<f64> = (0..72).map(|i| -177.5 + (i as f64) * 5.0).collect();
+    let lat_asc: Vec<f64> = (0..34).map(|j| -82.5 + (j as f64) * 5.0).collect();
+    let lon_desc: Vec<f64> = lon_asc.iter().rev().copied().collect();
+    let lat_desc: Vec<f64> = lat_asc.iter().rev().copied().collect();
+
+    let lon_b_asc: Vec<f64> = (0..=72).map(|i| -180.0 + (i as f64) * 5.0).collect();
+    let lat_b_asc: Vec<f64> = (0..=34).map(|j| -85.0 + (j as f64) * 5.0).collect();
+    let lon_b_desc: Vec<f64> = lon_b_asc.iter().rev().copied().collect();
+    let lat_b_desc: Vec<f64> = lat_b_asc.iter().rev().copied().collect();
+
+    let grids: [(&str, &[f64], &[f64], Option<&[f64]>, Option<&[f64]>); 4] = [
+        ("asc_inferred", &lon_asc, &lat_asc, None, None),
+        ("desc_inferred", &lon_desc, &lat_desc, None, None),
+        (
+            "asc_bounds",
+            &lon_asc,
+            &lat_asc,
+            Some(&lon_b_asc),
+            Some(&lat_b_asc),
+        ),
+        (
+            "desc_bounds",
+            &lon_desc,
+            &lat_desc,
+            Some(&lon_b_desc),
+            Some(&lat_b_desc),
+        ),
+    ];
+
+    for (grid_label, lon, lat, lon_b, lat_b) in grids {
+        let n_lat = lat.len();
+        let n_lon = lon.len();
+        let plane = n_lat * n_lon;
+        let data: Vec<f64> = (0..plane).map(|i| ((i % 37) as f64) * 0.5 - 4.0).collect();
+
+        for area_mode in [AreaMode::Planar, AreaMode::Spherical] {
+            for parallel in [false, true] {
+                let opts = MaskOptions {
+                    area_mode,
+                    wrap_lon: true,
+                    parallel,
+                    ..Default::default()
+                };
+
+                let dense = regionmaskx_core::fractional::mask_rectilinear_3d_frac_with_bounds(
+                    &regions, lon, lat, lon_b, lat_b, opts,
+                )
+                .unwrap();
+                let sparse =
+                    regionmaskx_core::fractional::mask_rectilinear_3d_sparse_frac_with_bounds(
+                        &regions, lon, lat, lon_b, lat_b, opts,
+                    )
+                    .unwrap();
+
+                // Off-grid region 0 must have zero entries.
+                assert_eq!(
+                    sparse.indptr[0], sparse.indptr[1],
+                    "{grid_label}: expected off-grid region 0 to be empty"
+                );
+
+                // Bit-for-bit equality between sparse and dense fractional masks + strictly ascending CSR indices.
+                let sparse_weights = sparse.weights.as_ref().unwrap();
+                for r in 0..n_regions {
+                    let s0 = sparse.indptr[r];
+                    let s1 = sparse.indptr[r + 1];
+                    let idx_slice = &sparse.cell_indices[s0..s1];
+                    for w in idx_slice.windows(2) {
+                        assert!(
+                            w[0] < w[1],
+                            "{grid_label} r={r}: CSR cell_indices not strictly ascending: {w:?}"
+                        );
+                    }
+                    let mut reconstructed = vec![0.0f32; plane];
+                    for (&cell, &w) in idx_slice.iter().zip(&sparse_weights[s0..s1]) {
+                        reconstructed[cell as usize] = w;
+                    }
+                    let dense_plane = &dense[r * plane..(r + 1) * plane];
+                    assert_eq!(
+                        reconstructed, dense_plane,
+                        "{grid_label} area_mode={area_mode:?} parallel={parallel} r={r}: sparse != dense"
+                    );
+                }
+
+                // Verify min_frac sparse mask matches dense min_frac mask (when inferred bounds).
+                if lon_b.is_none() && lat_b.is_none() {
+                    let min_frac = 0.35;
+                    let dense_mf = regionmaskx_core::fractional::mask_rectilinear_3d_bool_min_frac(
+                        &regions, lon, lat, min_frac, opts,
+                    )
+                    .unwrap();
+                    let sparse_mf =
+                        regionmaskx_core::fractional::mask_rectilinear_3d_sparse_min_frac(
+                            &regions, lon, lat, min_frac, opts,
+                        )
+                        .unwrap();
+                    for r in 0..n_regions {
+                        let s0 = sparse_mf.indptr[r];
+                        let s1 = sparse_mf.indptr[r + 1];
+                        let mut reconstructed = vec![0u8; plane];
+                        for &cell in &sparse_mf.cell_indices[s0..s1] {
+                            reconstructed[cell as usize] = 1;
+                        }
+                        assert_eq!(
+                            reconstructed,
+                            &dense_mf[r * plane..(r + 1) * plane],
+                            "{grid_label} min_frac sparse != dense for r={r}"
+                        );
+                    }
+                }
+
+                // Verify fractional ReductionPlan matches sparse fractional mask reduction.
+                let plan = ReductionPlan::build_rectilinear_with_bounds(
+                    &regions, lon, lat, lon_b, lat_b, None, true, false, opts,
+                )
+                .unwrap();
+                let plan_mean = plan
+                    .reduce_f64(&data, 1, ReductionKind::Mean, opts.parallel)
+                    .unwrap();
+                let mut manual_mean = vec![f64::NAN; n_regions];
+                for r in 0..n_regions {
+                    let mut num = 0.0f64;
+                    let mut den = 0.0f64;
+                    for c in 0..plane {
+                        let w = dense[r * plane + c] as f64;
+                        if w > 0.0 {
+                            num += w * data[c];
+                            den += w;
+                        }
+                    }
+                    if den > 0.0 {
+                        manual_mean[r] = num / den;
+                    }
+                }
+                for r in 0..n_regions {
+                    if manual_mean[r].is_nan() {
+                        assert!(plan_mean[r].is_nan(), "{grid_label} r={r}: expected NaN");
+                    } else {
+                        assert!(
+                            (plan_mean[r] - manual_mean[r]).abs() < 1e-10,
+                            "{grid_label} r={r}: plan_mean={} manual_mean={}",
+                            plan_mean[r],
+                            manual_mean[r]
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

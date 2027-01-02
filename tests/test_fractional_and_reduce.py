@@ -200,3 +200,112 @@ def test_high_vertex_yslab_fractional_and_compile_reducer_parity() -> None:
         mean_compiled = reducer.mean(data)
         mean_sparse = sp.reduce(data, kind="mean")
         np.testing.assert_allclose(mean_compiled, mean_sparse, rtol=1e-5, atol=1e-6)
+
+
+def test_sparse_frac_and_compile_reducer_bounded_edge_cases() -> None:
+    """Verify sparse fractional masks, min_frac sparse masks, and fractional reducers across edge cases."""
+    off_grid = _box(10.0, 86.0, 20.0, 89.0)
+    antimeridian = _box(170.0, -15.0, 190.0, 15.0)
+    multipart_gap = {
+        "type": "MultiPolygon",
+        "coordinates": [
+            [[[-120.5, -50.5], [-100.25, -50.5], [-100.25, -35.25], [-120.5, -35.25], [-120.5, -50.5]]],
+            [[[40.25, 20.25], [65.75, 20.25], [65.75, 40.75], [40.25, 40.75], [40.25, 20.25]]],
+        ],
+    }
+    south_polar_hole = {
+        "type": "Polygon",
+        "coordinates": [
+            [[-180.0, -90.0], [180.0, -90.0], [180.0, -60.0], [-180.0, -60.0], [-180.0, -90.0]],
+            [[165.0, -80.0], [-165.0, -80.0], [-165.0, -68.0], [165.0, -68.0], [165.0, -80.0]],
+        ],
+    }
+
+    r = rmx.Regions(
+        [off_grid, antimeridian, multipart_gap, south_polar_hole],
+        numbers=[0, 1, 2, 3],
+        names=["OffGrid", "Antimeridian", "MultiPartGap", "SouthPolarHole"],
+        abbrevs=["OFF", "ANT", "MPG", "SPH"],
+    )
+
+    lon_asc = np.linspace(-177.5, 177.5, 72, dtype=np.float64)
+    lat_asc = np.linspace(-82.5, 82.5, 34, dtype=np.float64)
+    lon_b_asc = np.linspace(-180.0, 180.0, 73, dtype=np.float64)
+    lat_b_asc = np.linspace(-85.0, 85.0, 35, dtype=np.float64)
+
+    grids = [
+        (lon_asc, lat_asc, None, None),
+        (lon_asc[::-1].copy(), lat_asc[::-1].copy(), None, None),
+        (lon_asc, lat_asc, lon_b_asc, lat_b_asc),
+        (lon_asc[::-1].copy(), lat_asc[::-1].copy(), lon_b_asc[::-1].copy(), lat_b_asc[::-1].copy()),
+    ]
+    rng = np.random.default_rng(99)
+
+    for lon, lat, lon_b, lat_b in grids:
+        data = rng.normal(size=(2, len(lat), len(lon))).astype(np.float64)
+        for area_mode in ("planar", "spherical"):
+            dense = r.mask_3D_frac(
+                lon,
+                lat,
+                lon_b=lon_b,
+                lat_b=lat_b,
+                area_mode=area_mode,
+                wrap_lon=True,
+                drop=False,
+                as_numpy=True,
+            )
+            sp = r.mask_3D_frac(
+                lon,
+                lat,
+                lon_b=lon_b,
+                lat_b=lat_b,
+                area_mode=area_mode,
+                wrap_lon=True,
+                drop=False,
+                sparse=True,
+            )
+            np.testing.assert_array_equal(sp.to_dense_frac(), dense)
+            assert np.all(dense[0] == 0.0)
+
+            sp_drop = r.mask_3D_frac(
+                lon,
+                lat,
+                lon_b=lon_b,
+                lat_b=lat_b,
+                area_mode=area_mode,
+                wrap_lon=True,
+                drop=True,
+                sparse=True,
+            )
+            assert sp_drop.n_regions == 3
+            np.testing.assert_array_equal(sp_drop.to_dense_frac(), dense[1:])
+
+            if lon_b is None and lat_b is None and area_mode == "planar":
+                dense_mf = r.mask_3D(
+                    lon,
+                    lat,
+                    min_frac=0.35,
+                    wrap_lon=True,
+                    drop=False,
+                    as_numpy=True,
+                )
+                sp_mf = r.mask_3D(
+                    lon,
+                    lat,
+                    min_frac=0.35,
+                    wrap_lon=True,
+                    drop=False,
+                    sparse=True,
+                )
+                np.testing.assert_array_equal(sp_mf.to_dense_bool(), dense_mf)
+
+            reducer = r.compile_reducer(
+                lon,
+                lat,
+                lon_b=lon_b,
+                lat_b=lat_b,
+                fractional=True,
+                area_mode=area_mode,
+                wrap_lon=True,
+            )
+            np.testing.assert_allclose(reducer.mean(data), sp.reduce(data, kind="mean"), rtol=1e-6, atol=1e-6)
