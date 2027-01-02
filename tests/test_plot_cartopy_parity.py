@@ -599,7 +599,7 @@ def test_plot_regions_preserves_geoaxes_extent_and_autoscales_plain_axes() -> No
 
 
 def test_plot_regions_plain_axes_does_not_import_cartopy_or_shapely() -> None:
-    """Verify plot_regions on plain Axes never imports cartopy or shapely."""
+    """Verify plot_regions on plain Axes (explicit or active gca) never imports cartopy or shapely."""
     pytest.importorskip("matplotlib")
     code = (
         "import json, sys, matplotlib; matplotlib.use('Agg'); import matplotlib.pyplot as plt; "
@@ -607,10 +607,203 @@ def test_plot_regions_plain_axes_does_not_import_cartopy_or_shapely() -> None:
         "box = {'type': 'Polygon', 'coordinates': [[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]]]}; "
         "r = rmx.Regions([box], names=['B'], abbrevs=['B']); "
         "fig, ax = plt.subplots(); "
-        "r.plot_regions(ax, label='abbrev'); "
+        "assert r.plot_regions(ax, label='abbrev') is ax; "
+        "assert r.plot_regions(label='abbrev') is ax; "
         "plt.close(fig); "
+        "ax_new = r.plot_regions(label='abbrev'); "
+        "plt.close(ax_new.figure); "
         "print(json.dumps({'cartopy': 'cartopy' in sys.modules, 'shapely': 'shapely' in sys.modules}))"
     )
     proc = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, check=True)
     loaded = json.loads(proc.stdout.strip())
     assert loaded == {"cartopy": False, "shapely": False}
+
+
+def test_plot_regions_reuses_active_axes_plain_and_geoaxes() -> None:
+    matplotlib = pytest.importorskip("matplotlib")
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    ccrs = pytest.importorskip("cartopy.crs")
+
+    r = _make_sample_regions()
+    one = r[1]
+
+    # Active plain Matplotlib Axes is reused by plot_regions() without creating a new figure.
+    for obj, expected_texts in ((r, 2), (one, 1)):
+        plt.close("all")
+        fig, plain_ax = plt.subplots()
+        try:
+            fignums_before = list(plt.get_fignums())
+            returned = obj.plot_regions()
+            assert returned is plain_ax
+            assert plt.get_fignums() == fignums_before
+            assert len(plain_ax.collections) == 1
+            assert len(plain_ax.texts) == expected_texts
+        finally:
+            plt.close(fig)
+
+    # Active Cartopy GeoAxes is reused by plot_regions() and preserves its configured extent.
+    for obj, expected_texts in ((r, 2), (one, 1)):
+        plt.close("all")
+        fig, geo_ax = plt.subplots(subplot_kw={"projection": ccrs.PlateCarree()})
+        try:
+            geo_ax.set_extent([-25.0, 50.0, -10.0, 40.0], crs=ccrs.PlateCarree())
+            before = geo_ax.get_extent(crs=ccrs.PlateCarree())
+            fignums_before = list(plt.get_fignums())
+            returned = obj.plot_regions()
+            assert returned is geo_ax
+            assert plt.get_fignums() == fignums_before
+            assert len(geo_ax.collections) == 1
+            assert len(geo_ax.texts) == expected_texts
+            after = geo_ax.get_extent(crs=ccrs.PlateCarree())
+            np.testing.assert_allclose(after, before, atol=1e-6)
+        finally:
+            plt.close(fig)
+
+
+def test_cartopy_plot_reuses_active_geoaxes_and_handles_explicit_projection() -> None:
+    matplotlib = pytest.importorskip("matplotlib")
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    ccrs = pytest.importorskip("cartopy.crs")
+
+    r = _make_sample_regions()
+    one = r[1]
+
+    # Active GeoAxes is reused when ax=None and projection=None, preserving its extent.
+    for obj, expected_texts in ((r, 2), (one, 1)):
+        plt.close("all")
+        fig, geo_ax = plt.subplots(subplot_kw={"projection": ccrs.PlateCarree()})
+        try:
+            geo_ax.set_extent([-25.0, 50.0, -10.0, 40.0], crs=ccrs.PlateCarree())
+            before = geo_ax.get_extent(crs=ccrs.PlateCarree())
+            fignums_before = list(plt.get_fignums())
+            returned = obj.plot(add_coastlines=False)
+            assert returned is geo_ax
+            assert plt.get_fignums() == fignums_before
+            assert len(geo_ax.collections) == 1
+            assert len(geo_ax.texts) == expected_texts
+            after = geo_ax.get_extent(crs=ccrs.PlateCarree())
+            np.testing.assert_allclose(after, before, atol=1e-6)
+        finally:
+            plt.close(fig)
+
+    # Explicit projection creates a new GeoAxes with global extent even when another axes is active.
+    plt.close("all")
+    fig_existing, existing_ax = plt.subplots()
+    try:
+        ax_proj = r.plot(projection=ccrs.Robinson(), add_coastlines=False)
+        try:
+            assert ax_proj is not existing_ax
+            assert ax_proj.figure is not fig_existing
+            assert isinstance(ax_proj.projection, ccrs.Robinson)
+            ext = ax_proj.get_extent(crs=ccrs.PlateCarree())
+            assert ext[0] == pytest.approx(-180.0, abs=1.0)
+            assert ext[1] == pytest.approx(180.0, abs=1.0)
+        finally:
+            plt.close(ax_proj.figure)
+    finally:
+        plt.close(fig_existing)
+
+    # An empty figure with no axes creates a new global GeoAxes instead of calling plt.gca().
+    plt.close("all")
+    empty_fig = plt.figure()
+    try:
+        ax_new = r.plot(add_coastlines=False)
+        try:
+            assert isinstance(ax_new.projection, ccrs.PlateCarree)
+            ext = ax_new.get_extent(crs=ccrs.PlateCarree())
+            assert ext[0] == pytest.approx(-180.0, abs=1e-6)
+            assert ext[1] == pytest.approx(180.0, abs=1e-6)
+            assert ext[2] == pytest.approx(-90.0, abs=1e-6)
+            assert ext[3] == pytest.approx(90.0, abs=1e-6)
+        finally:
+            plt.close(ax_new.figure)
+    finally:
+        plt.close(empty_fig)
+
+
+def test_cartopy_plot_rejects_non_geoaxes() -> None:
+    matplotlib = pytest.importorskip("matplotlib")
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    pytest.importorskip("cartopy.crs")
+
+    r = _make_sample_regions()
+
+    # Explicit plain Matplotlib Axes raises TypeError with plot_regions() guidance.
+    plt.close("all")
+    fig, plain_ax = plt.subplots()
+    try:
+        with pytest.raises(TypeError, match=r"GeoAxes.*plot_regions\(\)"):
+            r.plot(ax=plain_ax, add_coastlines=False)
+
+        # Active plain Matplotlib Axes with ax=None and projection=None also raises TypeError.
+        with pytest.raises(TypeError, match=r"GeoAxes.*plot_regions\(\)"):
+            r.plot(add_coastlines=False)
+    finally:
+        plt.close(fig)
+
+    # Arbitrary non-axes object also raises TypeError.
+    with pytest.raises(TypeError, match="GeoAxes"):
+        r.plot(ax=object(), add_coastlines=False)
+
+
+def test_unused_kws_emit_runtime_warning() -> None:
+    matplotlib = pytest.importorskip("matplotlib")
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    pytest.importorskip("cartopy.crs")
+
+    r = _make_sample_regions()
+
+    # plot_regions(): unused text_kws (non-empty and empty dict) emits RuntimeWarning.
+    for bad_text_kws in ({"fontsize": 10}, {}):
+        plt.close("all")
+        with pytest.warns(RuntimeWarning, match=r"'text_kws'.*'add_label'"):
+            ax = r.plot_regions(add_label=False, text_kws=bad_text_kws)
+        plt.close(ax.figure)
+
+    # plot(): unused text_kws, coastline_kws, ocean_kws, land_kws emit RuntimeWarning.
+    cases: list[tuple[dict[str, Any], str]] = [
+        (
+            {"add_label": False, "text_kws": {"fontsize": 10}, "add_coastlines": False},
+            r"'text_kws'.*'add_label'",
+        ),
+        (
+            {"add_coastlines": False, "coastline_kws": {"linewidth": 1.0}},
+            r"'coastline_kws'.*'add_coastlines'",
+        ),
+        (
+            {"add_ocean": False, "ocean_kws": {"facecolor": "blue"}, "add_coastlines": False},
+            r"'ocean_kws'.*'add_ocean'",
+        ),
+        (
+            {"add_land": False, "land_kws": {"facecolor": "green"}, "add_coastlines": False},
+            r"'land_kws'.*'add_land'",
+        ),
+    ]
+    for kwargs, pattern in cases:
+        plt.close("all")
+        with pytest.warns(RuntimeWarning, match=pattern):
+            ax = r.plot(**kwargs)
+        plt.close(ax.figure)
+
+    # No RuntimeWarning when flags are enabled or keyword dicts are None.
+    plt.close("all")
+    import warnings as py_warnings
+
+    with py_warnings.catch_warnings(record=True) as caught:
+        py_warnings.simplefilter("always", RuntimeWarning)
+        ax1 = r.plot_regions(add_label=True, text_kws={"fontsize": 9})
+        plt.close(ax1.figure)
+        ax2 = r.plot_regions(add_label=False, text_kws=None)
+        plt.close(ax2.figure)
+        ax3 = r.plot(add_label=True, text_kws={"fontsize": 9}, add_coastlines=False)
+        plt.close(ax3.figure)
+    runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert runtime_warnings == []

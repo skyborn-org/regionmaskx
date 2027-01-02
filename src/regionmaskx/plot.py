@@ -281,6 +281,39 @@ def _draw_labels(
             ax.text(cx + dx, cy + dy, txt, **kws)
 
 
+def _check_unused_kws(
+    add: bool,
+    kws: dict[str, Any] | None,
+    feature_name: str,
+    kws_name: str,
+) -> None:
+    """Warn if keyword arguments are passed for a disabled plotting feature."""
+    if kws is not None and not add:
+        warnings.warn(
+            f"'{kws_name}' are passed but '{feature_name}' is False.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+
+
+def _maybe_gca(
+    *,
+    plt: Any,
+    ccrs: Any,
+    projection: Any = None,
+) -> Any:
+    """Return active axes when *projection* is ``None`` and one exists; else create a global ``GeoAxes``."""
+    if projection is None and plt.get_fignums():
+        fig = plt.gcf()
+        if fig.axes:
+            return fig.gca()
+
+    proj_crs = projection if projection is not None else ccrs.PlateCarree()
+    _, ax = plt.subplots(subplot_kw={"projection": proj_crs})
+    ax.set_global()
+    return ax
+
+
 def plot_regions_axes(
     regions: Any,
     ax: Any = None,
@@ -298,6 +331,7 @@ def plot_regions_axes(
     _validate_label(label)
     _validate_label_multipolygon(label_multipolygon)
     _resolve_tolerance(tolerance, None, None)
+    _check_unused_kws(add_label, text_kws, "add_label", "text_kws")
 
     plt = import_optional_dependency("matplotlib.pyplot", feature="plot_regions_axes()", extra="plot")
     PolyCollection = import_optional_dependency(
@@ -305,7 +339,7 @@ def plot_regions_axes(
     ).PolyCollection
 
     if ax is None:
-        _, ax = plt.subplots()
+        ax = plt.gca()
 
     ax_proj = getattr(ax, "projection", None)
     data_crs = transform
@@ -380,20 +414,29 @@ def plot_regions_cartopy(
     _validate_label(label)
     _validate_label_multipolygon(label_multipolygon)
     _resolve_tolerance(tolerance, None, None)
+    _check_unused_kws(add_label, text_kws, "add_label", "text_kws")
+    _check_unused_kws(add_coastlines, coastline_kws, "add_coastlines", "coastline_kws")
+    _check_unused_kws(add_ocean, ocean_kws, "add_ocean", "ocean_kws")
+    _check_unused_kws(add_land, land_kws, "add_land", "land_kws")
 
     ccrs = import_optional_dependency("cartopy.crs", feature="plot_regions_cartopy()", extra="plot")
+    GeoAxes = import_optional_dependency(
+        "cartopy.mpl.geoaxes", feature="plot_regions_cartopy()", extra="plot"
+    ).GeoAxes
     plt = import_optional_dependency("matplotlib.pyplot", feature="plot_regions_cartopy()", extra="plot")
     PolyCollection = import_optional_dependency(
         "matplotlib.collections", feature="plot_regions_cartopy()", extra="plot"
     ).PolyCollection
 
     data_crs = transform if transform is not None else ccrs.PlateCarree()
-    created_ax = ax is None
-    if created_ax:
-        proj_crs = projection if projection is not None else ccrs.PlateCarree()
-        _, ax = plt.subplots(subplot_kw={"projection": proj_crs})
-        if hasattr(ax, "set_global"):
-            ax.set_global()
+    if ax is None:
+        ax = _maybe_gca(plt=plt, ccrs=ccrs, projection=projection)
+
+    if not isinstance(ax, GeoAxes):
+        raise TypeError(
+            "ax must be a cartopy GeoAxes; got "
+            f"{type(ax).__name__}. Use 'plot_regions()' to plot on a plain matplotlib Axes."
+        )
 
     lk = _normalize_line_kws(
         {
@@ -407,7 +450,7 @@ def plot_regions_cartopy(
     line_crs = lk.get("transform", data_crs)
     max_deg = _resolve_tolerance(tolerance, getattr(ax, "projection", None), line_crs)
 
-    if (add_ocean or add_land) and hasattr(ax, "add_feature"):
+    if add_ocean or add_land:
         cfeature = import_optional_dependency(
             "cartopy.feature", feature="plot_regions_cartopy()", extra="plot"
         )
@@ -425,7 +468,7 @@ def plot_regions_cartopy(
             )
             ax.add_feature(cfeature.NaturalEarthFeature("physical", "land", resolution, **lkws))
 
-    if add_coastlines and hasattr(ax, "coastlines"):
+    if add_coastlines:
         ckws: dict[str, Any] = {"linewidth": 0.6, "color": "0.5"}
         if coastline_kws:
             ckws.update(coastline_kws)
