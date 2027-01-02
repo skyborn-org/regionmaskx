@@ -399,3 +399,63 @@ def test_bare_rayon_dispatch_and_symbol_profiler_guardrails() -> None:
         ".comment                  42         0\n"
     )
     assert secs == {".text": 3742175, ".eh_frame": 272788}
+
+
+def test_symbol_profiler_require_symbols_fails_on_empty_nm(tmp_path, monkeypatch) -> None:
+    import subprocess
+
+    import profile_rust_symbols as profiler
+
+    fake_so = tmp_path / "lib_regionmaskx_rs.so"
+    fake_so.write_bytes(b"stripped-placeholder")
+
+    def fake_which(name: str) -> str | None:
+        return "/usr/bin/nm" if name == "nm" else None
+
+    def fake_run(cmd: list[str], **_kwargs):
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="nm: no symbols\n")
+
+    monkeypatch.setattr(profiler.shutil, "which", fake_which)
+    monkeypatch.setattr(profiler.subprocess, "run", fake_run)
+
+    rc = profiler.main(["--so", str(fake_so), "--max-rayon-syms", "120", "--require-symbols"])
+    assert rc == 1
+
+
+def test_strip_wheel_extensions_updates_record(tmp_path, monkeypatch) -> None:
+    import base64
+    import hashlib
+    import zipfile
+
+    import profile_rust_symbols as profiler
+
+    whl = tmp_path / "regionmaskx-0.1.1-cp312-cp312-linux_x86_64.whl"
+    orig_so = b"UNSTRIPPED_EXTENSION_BYTES"
+    stripped_so = b"STRIPPED"
+    orig_hash = base64.urlsafe_b64encode(hashlib.sha256(orig_so).digest()).rstrip(b"=").decode("ascii")
+    with zipfile.ZipFile(whl, "w") as zf:
+        zf.writestr("regionmaskx/_regionmaskx_rs.so", orig_so)
+        zf.writestr("regionmaskx/__init__.py", b"__version__ = '0.1.1'\n")
+        zf.writestr(
+            "regionmaskx-0.1.1.dist-info/RECORD",
+            f"regionmaskx/_regionmaskx_rs.so,sha256={orig_hash},{len(orig_so)}\n"
+            "regionmaskx/__init__.py,,\n"
+            "regionmaskx-0.1.1.dist-info/RECORD,,\n",
+        )
+
+    def fake_strip(cmd: list[str], *, check: bool) -> None:
+        assert check is True
+        assert cmd[1] == "--strip-unneeded"
+        from pathlib import Path
+
+        Path(cmd[2]).write_bytes(stripped_so)
+
+    monkeypatch.setattr(profiler.subprocess, "run", fake_strip)
+    count = profiler.strip_wheel_extensions(whl, strip_bin="/usr/bin/strip")
+    assert count == 1
+
+    exp_hash = base64.urlsafe_b64encode(hashlib.sha256(stripped_so).digest()).rstrip(b"=").decode("ascii")
+    with zipfile.ZipFile(whl, "r") as zf:
+        assert zf.read("regionmaskx/_regionmaskx_rs.so") == stripped_so
+        rec = zf.read("regionmaskx-0.1.1.dist-info/RECORD").decode("utf-8")
+        assert f"regionmaskx/_regionmaskx_rs.so,sha256={exp_hash},{len(stripped_so)}" in rec

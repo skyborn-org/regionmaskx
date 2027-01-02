@@ -190,7 +190,10 @@ jobs:
                   exit 1
                 fi
               done
-              /opt/python/cp312-cp312/bin/maturin build --profile "$PROFILE" --strip --out dist --compatibility manylinux2014 -i "${INTERPS[@]}"
+              RUSTFLAGS="${RUSTFLAGS:-} -C strip=none" \
+              CARGO_PROFILE_RELEASE_STRIP=false CARGO_PROFILE_DIST_STRIP=false \
+                /opt/python/cp312-cp312/bin/maturin build --profile "$PROFILE" --out dist --compatibility manylinux2014 -i "${INTERPS[@]}"
+              chown -R "${HOST_UID}:${HOST_GID}" dist
               chmod -R a+rX dist
             '
 
@@ -204,6 +207,9 @@ jobs:
         run: |
           set -euo pipefail
           python -B -m pip install --upgrade pip numpy
+          for whl in dist/*.whl; do
+            python -B tools/profile_rust_symbols.py --wheel "$whl" --strip-wheel --max-wheel-bytes 4194304
+          done
           python -B - <<'PY'
           import fnmatch, os, pathlib, re, zipfile
           whls = sorted(pathlib.Path("dist").glob("*.whl"))
@@ -244,10 +250,17 @@ jobs:
           if ldd "$SO" | grep -iE "lib(gdal|geos|proj|sqlite|curl|zstd)"; then
             exit 1
           fi
+          if [ "${{ env.FULL_MATRIX }}" = "true" ]; then
+            PROFILE="dist"
+          else
+            PROFILE="release"
+          fi
+          UNSTRIPPED_SO="$RUNNER_TEMP/manylinux-cache/target/${PROFILE}/lib_regionmaskx_rs.so"
           python -B tools/profile_rust_symbols.py \
-            --so "$SO" \
+            --so "$UNSTRIPPED_SO" \
             --wheel "$WHL" \
             --max-rayon-syms 120 \
+            --require-symbols \
             --max-wheel-bytes 4194304 \
             --summary "$GITHUB_STEP_SUMMARY"
           python -B - <<'PY'

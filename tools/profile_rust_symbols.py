@@ -4,13 +4,17 @@
 from __future__ import annotations
 
 import argparse
+import base64
 from collections import Counter
 from dataclasses import dataclass
+import hashlib
 import pathlib
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import zipfile
 
 sys.dont_write_bytecode = True
 
@@ -129,12 +133,74 @@ def _format_markdown(
     return "\n".join(lines)
 
 
+def strip_wheel_extensions(wheel_path: pathlib.Path, *, strip_bin: str) -> int:
+    """Strip .so extensions inside a wheel archive and refresh .dist-info/RECORD hashes."""
+    stripped_count = 0
+    tmp_wheel = wheel_path.with_name(wheel_path.name + ".tmp")
+    try:
+        with zipfile.ZipFile(wheel_path, "r") as zin:
+            infos = zin.infolist()
+            updated_records: dict[str, tuple[str, int]] = {}
+            record_info: zipfile.ZipInfo | None = None
+            with zipfile.ZipFile(tmp_wheel, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+                for info in infos:
+                    if info.filename.endswith(".dist-info/RECORD"):
+                        record_info = info
+                        continue
+                    data = zin.read(info.filename)
+                    if info.filename.endswith(".so") and info.filename.startswith("regionmaskx/"):
+                        with tempfile.NamedTemporaryFile(
+                            suffix=".so", dir=wheel_path.parent, delete=False
+                        ) as tf:
+                            tf.write(data)
+                            tmp_so = pathlib.Path(tf.name)
+                        try:
+                            subprocess.run([strip_bin, "--strip-unneeded", str(tmp_so)], check=True)
+                            data = tmp_so.read_bytes()
+                        finally:
+                            tmp_so.unlink(missing_ok=True)
+                        digest = (
+                            base64.urlsafe_b64encode(hashlib.sha256(data).digest())
+                            .rstrip(b"=")
+                            .decode("ascii")
+                        )
+                        updated_records[info.filename] = (f"sha256={digest}", len(data))
+                        stripped_count += 1
+                    zout.writestr(info, data)
+                if record_info is not None:
+                    rec_lines = zin.read(record_info.filename).decode("utf-8").splitlines()
+                    new_lines: list[str] = []
+                    for line in rec_lines:
+                        parts = line.split(",", 2)
+                        if parts and parts[0] in updated_records:
+                            h, n = updated_records[parts[0]]
+                            new_lines.append(f"{parts[0]},{h},{n}")
+                        else:
+                            new_lines.append(line)
+                    zout.writestr(record_info, ("\n".join(new_lines) + "\n").encode("utf-8"))
+        tmp_wheel.replace(wheel_path)
+    except Exception:
+        tmp_wheel.unlink(missing_ok=True)
+        raise
+    return stripped_count
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--so", type=pathlib.Path, default=None, help="Path to built extension (.so).")
     parser.add_argument("--wheel", type=pathlib.Path, default=None, help="Path to built wheel (.whl).")
     parser.add_argument(
+        "--strip-wheel",
+        action="store_true",
+        help="Strip .so files inside --wheel in place (updating RECORD) before checking wheel size.",
+    )
+    parser.add_argument(
         "--max-rayon-syms", type=int, default=None, help="Fail if Rayon symbol count exceeds this cap."
+    )
+    parser.add_argument(
+        "--require-symbols",
+        action="store_true",
+        help="Fail if nm is unavailable or returns zero defined symbols (prevents stripped-binary no-ops).",
     )
     parser.add_argument(
         "--max-wheel-bytes", type=int, default=None, help="Fail if wheel size exceeds this byte cap."
@@ -151,6 +217,15 @@ def main(argv: list[str] | None = None) -> int:
         if not args.wheel.is_file():
             print(f"ERROR: wheel not found: {args.wheel}", file=sys.stderr)
             return 1
+        if args.strip_wheel:
+            strip_bin = shutil.which("strip")
+            if not strip_bin:
+                print("ERROR: 'strip' is not available for --strip-wheel", file=sys.stderr)
+                return 1
+            n_stripped = strip_wheel_extensions(args.wheel, strip_bin=strip_bin)
+            if n_stripped == 0:
+                print(f"ERROR: no .so extensions found to strip in {args.wheel}", file=sys.stderr)
+                return 1
         wheel_bytes = args.wheel.stat().st_size
         if args.max_wheel_bytes is not None and wheel_bytes > args.max_wheel_bytes:
             errors.append(
@@ -180,6 +255,8 @@ def main(argv: list[str] | None = None) -> int:
             )
             if nm_proc.returncode == 0 and nm_proc.stdout.strip():
                 profile = parse_nm_output(nm_proc.stdout, top_n=args.top)
+                if args.require_symbols and profile.total_syms == 0:
+                    errors.append(f"nm returned 0 defined symbols for {args.so} (binary may be stripped)")
                 if (
                     args.max_rayon_syms is not None
                     and profile.total_syms > 0
@@ -188,6 +265,13 @@ def main(argv: list[str] | None = None) -> int:
                     errors.append(
                         f"Rayon symbol count {profile.rayon_syms} exceeds cap {args.max_rayon_syms}"
                     )
+            elif args.require_symbols:
+                detail = nm_proc.stderr.strip() or "no defined symbols"
+                errors.append(
+                    f"nm returned no usable symbols for {args.so} (exit={nm_proc.returncode}: {detail})"
+                )
+        elif args.require_symbols:
+            errors.append("neither 'nm' nor 'llvm-nm' is available, cannot verify symbol counts")
 
     md = _format_markdown(
         so_path=args.so,
