@@ -53,6 +53,22 @@ find src tests tools -name "__pycache__" -o -name "*.pyc" -o -name ".pytest_cach
   "$TMPDIR/docs-venv/bin/python" -B -m pip install --no-cache-dir -r docs/requirements.txt &&
   PYTHONDONTWRITEBYTECODE=1 "$TMPDIR/docs-venv/bin/python" -B tools/build_docs.py --output "$TMPDIR/regionmaskx-docs-html"
 '
+
+# 7. Source distribution (sdist) build & unpacked rebuild smoke test (mirrors CI build_sdist;
+#    run on Linux/CI/compute node, or on macOS strictly via RAM disk)
+./tools/with_ramdisk.sh sh -c '
+  set -euo pipefail
+  PYTHONDONTWRITEBYTECODE=1 maturin sdist --out "$TMPDIR/sdist-out"
+  mkdir -p "$TMPDIR/sdist-verify/src" "$TMPDIR/sdist-verify/target"
+  tar -xzf "$TMPDIR/sdist-out"/regionmaskx-*.tar.gz -C "$TMPDIR/sdist-verify/src"
+  UNPACKED=$(find "$TMPDIR/sdist-verify/src" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+  cd "$TMPDIR/sdist-verify"
+  python3 -B -m venv "$TMPDIR/sdist-verify/venv"
+  "$TMPDIR/sdist-verify/venv/bin/python" -B -m pip install --no-cache-dir "maturin>=1.0,<2.0" numpy
+  CARGO_TARGET_DIR="$TMPDIR/sdist-verify/target" PYTHONDONTWRITEBYTECODE=1 \
+    "$TMPDIR/sdist-verify/venv/bin/python" -B -m pip install --no-cache-dir --no-build-isolation --no-deps "$UNPACKED"
+  PYTHONDONTWRITEBYTECODE=1 "$TMPDIR/sdist-verify/venv/bin/python" -B -c "import regionmaskx as rmx; print(rmx.__version__, rmx.registry_info())"
+'
 ```
 
 On macOS, always pass `--ramdisk` to `tools/fast_verify.py` or wrap `cargo`/`maturin` commands with `./tools/with_ramdisk.sh` (building wheels into `$TMPDIR/wheels`, never `/tmp/wheels`; see `CONTRIBUTING.md`), then run `./tools/with_ramdisk.sh --clean` / `--eject`; offload full `pytest` and numerical workloads to Linux CI or a remote compute node.

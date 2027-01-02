@@ -105,7 +105,11 @@ exclude = [
     "target/**",
     "rust/target/**",
     ".github/**",
-    "*.md",
+    "AGENTS.md",
+    "ARCHITECTURE.md",
+    "CHANGELOG.md",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
 ]
 
 [tool.pytest.ini_options]
