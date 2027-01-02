@@ -26,11 +26,11 @@ pre-commit run --all-files
 Before opening a pull request, run the canonical verification gates with bytecode disabled and no on-disk caches:
 
 ```bash
-# 1. Diff-aware local static verification (skip local Rust/pytest on macOS SSD)
+# 1. Diff-aware local static verification (auto-selects Python/Rust/tools/check_contrast.py checks from git diff; skip local Rust/pytest on macOS SSD)
 PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --skip-rust --no-pytest
 
 # 2. Full CI-parity hygiene gate (direct Ruff check & format --check on src tests tools, Mypy 3.10 & 3.12
-#    with --cache-dir=/dev/null on src/regionmaskx tools, actionlint, guardrails & CPD <= 2.0%)
+#    with --cache-dir=/dev/null on src/regionmaskx tools, actionlint, tools/check_contrast.py, guardrails & CPD <= 2.0%)
 PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --hygiene
 ruff format --check --no-cache src tests tools
 ruff format --no-cache src tests tools  # auto-format Python files
