@@ -485,9 +485,21 @@ def detect_cf_1d_bounds(
 
 def _parse_healpix_order(raw_order: Any, raw_nest: Any = None) -> bool:
     if raw_nest is not None:
-        return bool(raw_nest)
+        if isinstance(raw_nest, (bool, np.bool_)):
+            return bool(raw_nest)
+        s_nest = str(raw_nest).strip().lower()
+        if s_nest in ("nest", "nested", "true", "1"):
+            return True
+        if s_nest in ("ring", "false", "0"):
+            return False
+        raise ValueError(f"Unsupported HEALPix nest flag {raw_nest!r}")
     if raw_order is None:
-        return True
+        raise ValueError(
+            "HEALPix ordering metadata is missing "
+            "(expected 'indexing_scheme', 'healpix_order', 'GRIB_orderingConvention', "
+            "'order'/'ordering', or 'nest'/'nested'); set ordering metadata explicitly "
+            "or pass nest=True/False to HEALPix APIs."
+        )
     s = str(raw_order).strip().lower()
     if s in ("nest", "nested", "true", "1"):
         return True
@@ -496,26 +508,49 @@ def _parse_healpix_order(raw_order: Any, raw_nest: Any = None) -> bool:
     raise ValueError(f"Unsupported HEALPix indexing scheme/order {raw_order!r}")
 
 
-def detect_healpix_grid(obj: Any) -> GridCoords | None:
-    """Detect pure-index HEALPix metadata (CF ``grid_mapping`` or ``xdggs`` ``cell_ids``) on an xarray object."""
-    coords = getattr(obj, "coords", {})
-    attrs_sources: list[dict[str, Any]] = []
-    obj_attrs = getattr(obj, "attrs", None)
-    if obj_attrs:
-        attrs_sources.append(dict(obj_attrs))
+def _resolve_grid_mapping_names(obj: Any) -> list[str]:
+    """Collect candidate CF grid-mapping coordinate names starting with ``attrs['grid_mapping']``."""
+    names: list[str] = []
+    obj_attrs = getattr(obj, "attrs", None) or {}
+    gm_raw = obj_attrs.get("grid_mapping")
+    if isinstance(gm_raw, str) and gm_raw.strip():
+        gm_name = gm_raw.strip()
+        names.append(gm_name)
+        first_token = gm_name.split()[0].rstrip(":")
+        if first_token and first_token != gm_name:
+            names.append(first_token)
+    data_vars = getattr(obj, "data_vars", None)
+    if data_vars is not None:
+        for vval in data_vars.values():
+            vgm = (getattr(vval, "attrs", None) or {}).get("grid_mapping")
+            if isinstance(vgm, str) and vgm.strip():
+                vgm_name = vgm.strip()
+                names.append(vgm_name)
+                first_token = vgm_name.split()[0].rstrip(":")
+                if first_token and first_token != vgm_name:
+                    names.append(first_token)
+    names.extend(("crs", "healpix", "grid_mapping", "spatial_ref"))
+    return _dedupe_names(names)
 
-    for cname in ("crs", "healpix", "grid_mapping", "spatial_ref"):
+
+def detect_healpix_grid(obj: Any) -> GridCoords | None:
+    """Detect pure-index HEALPix metadata (CF ``grid_mapping``, ``GRIB_*``, or ``xdggs`` ``cell_ids``) on an xarray object."""
+    coords = getattr(obj, "coords", {})
+    data_vars = getattr(obj, "data_vars", None)
+    attrs_sources: list[dict[str, Any]] = []
+    resolved_crs_name: str | None = None
+
+    for cname in _resolve_grid_mapping_names(obj):
         if cname in coords:
+            if resolved_crs_name is None:
+                resolved_crs_name = cname
             cattrs = getattr(coords[cname], "attrs", None)
             if cattrs:
                 attrs_sources.append(dict(cattrs))
-    data_vars = getattr(obj, "data_vars", None)
-    if data_vars is not None:
-        for cname in ("crs", "healpix", "grid_mapping", "spatial_ref"):
-            if cname in data_vars:
-                vattrs = getattr(data_vars[cname], "attrs", None)
-                if vattrs:
-                    attrs_sources.append(dict(vattrs))
+        elif data_vars is not None and cname in data_vars:
+            vattrs = getattr(data_vars[cname], "attrs", None)
+            if vattrs:
+                attrs_sources.append(dict(vattrs))
 
     cell_coord: Any = None
     for cname in ("cell_ids", "cell_id", "ipix", "healpix_index"):
@@ -526,29 +561,59 @@ def detect_healpix_grid(obj: Any) -> GridCoords | None:
                 attrs_sources.append(dict(cattrs))
             break
 
+    obj_attrs = getattr(obj, "attrs", None)
+    if obj_attrs:
+        attrs_sources.append(dict(obj_attrs))
+
+    if data_vars is not None:
+        for vval in data_vars.values():
+            vattrs = getattr(vval, "attrs", None)
+            if vattrs:
+                attrs_sources.append(dict(vattrs))
+
     nside: int | None = None
-    nest: bool = True
+    nest: bool | None = None
     is_hp = False
 
     for src in attrs_sources:
-        gm = str(src.get("grid_mapping_name", "")).lower()
-        if gm == "healpix" or "healpix_nside" in src or "healpix_order" in src:
+        gm = str(src.get("grid_mapping_name", "")).strip().lower()
+        grib_gt = str(src.get("GRIB_gridType", "")).strip().lower()
+        if (
+            gm == "healpix"
+            or grib_gt == "healpix"
+            or "healpix_nside" in src
+            or "healpix_order" in src
+            or "GRIB_Nside" in src
+            or "GRIB_orderingConvention" in src
+        ):
             is_hp = True
-        if "nside" in src or "healpix_nside" in src:
-            raw_nside = src.get("healpix_nside", src.get("nside"))
+        if nside is None:
+            raw_nside = None
+            for nkey in ("healpix_nside", "nside", "GRIB_Nside"):
+                if nkey in src and src[nkey] is not None:
+                    raw_nside = src[nkey]
+                    break
             if raw_nside is not None:
                 nside = int(raw_nside)
                 is_hp = True
-        elif "refinement_level" in src or "healpix_level" in src or "level" in src:
-            lvl = src.get("refinement_level", src.get("healpix_level", src.get("level")))
-            if lvl is not None and (gm == "healpix" or cell_coord is not None):
-                nside = 1 << int(lvl)
-                is_hp = True
-        if any(k in src for k in ("healpix_order", "order", "indexing_scheme", "nest", "nested")):
-            nest = _parse_healpix_order(
-                src.get("healpix_order", src.get("indexing_scheme", src.get("order"))),
-                src.get("nest", src.get("nested")),
-            )
+            elif "refinement_level" in src or "healpix_level" in src or "level" in src:
+                lvl = src.get("refinement_level", src.get("healpix_level", src.get("level")))
+                if lvl is not None and (gm == "healpix" or cell_coord is not None):
+                    nside = 1 << int(lvl)
+                    is_hp = True
+        if nest is None:
+            raw_order = None
+            for okey in ("healpix_order", "indexing_scheme", "GRIB_orderingConvention", "ordering", "order"):
+                if okey in src and src[okey] is not None:
+                    raw_order = src[okey]
+                    break
+            raw_nest = None
+            for bkey in ("nest", "nested", "healpix_nest"):
+                if bkey in src and src[bkey] is not None:
+                    raw_nest = src[bkey]
+                    break
+            if raw_order is not None or raw_nest is not None:
+                nest = _parse_healpix_order(raw_order, raw_nest)
 
     if cell_coord is not None:
         is_hp = True
@@ -569,6 +634,13 @@ def detect_healpix_grid(obj: Any) -> GridCoords | None:
                     "HEALPix cell_ids detected without 'nside' or 'healpix_nside' attribute "
                     "and length is not 12 * nside^2"
                 )
+        if nest is None:
+            raise ValueError(
+                "HEALPix grid detected without ordering metadata "
+                "(expected 'indexing_scheme', 'healpix_order', 'GRIB_orderingConvention', "
+                "'order'/'ordering', or 'nest'/'nested'); set ordering metadata explicitly "
+                "or pass nest=True/False to HEALPix APIs."
+            )
         cell_ids: NDArray[np.uint64] | None = (
             None
             if (
@@ -578,7 +650,9 @@ def detect_healpix_grid(obj: Any) -> GridCoords | None:
             else cell_ids_arr
         )
         out_coords: dict[str, Any] = {cell_dim: cell_coord}
-        if "crs" in coords:
+        if resolved_crs_name is not None and resolved_crs_name in coords:
+            out_coords[resolved_crs_name] = coords[resolved_crs_name]
+        elif "crs" in coords:
             out_coords["crs"] = coords["crs"]
         return GridCoords(
             kind="healpix",
@@ -599,11 +673,19 @@ def detect_healpix_grid(obj: Any) -> GridCoords | None:
     if not is_hp or nside is None:
         return None
 
+    if nest is None:
+        raise ValueError(
+            "HEALPix grid detected without ordering metadata "
+            "(expected 'indexing_scheme', 'healpix_order', 'GRIB_orderingConvention', "
+            "'order'/'ordering', or 'nest'/'nested'); set ordering metadata explicitly "
+            "or pass nest=True/False to HEALPix APIs."
+        )
+
     # Pure full-sky HEALPix without explicit cell_ids coordinate: find cell dimension
     n_expected = 12 * nside * nside
     sizes = getattr(obj, "sizes", {})
     full_cell_dim: str | None = None
-    for cand_dim in ("cell", "cells", "ncells", "cell_ids", "ipix"):
+    for cand_dim in ("cell", "cells", "ncells", "cell_ids", "ipix", "values"):
         if sizes.get(cand_dim) == n_expected:
             full_cell_dim = cand_dim
             break
@@ -620,7 +702,9 @@ def detect_healpix_grid(obj: Any) -> GridCoords | None:
     out_coords = {}
     if full_cell_dim in coords:
         out_coords[full_cell_dim] = coords[full_cell_dim]
-    if "crs" in coords:
+    if resolved_crs_name is not None and resolved_crs_name in coords:
+        out_coords[resolved_crs_name] = coords[resolved_crs_name]
+    elif "crs" in coords:
         out_coords["crs"] = coords["crs"]
     return GridCoords(
         kind="healpix",

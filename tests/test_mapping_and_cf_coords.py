@@ -323,3 +323,97 @@ def test_two_arg_numpy_fast_path_does_not_import_cf_xarray() -> None:
         np.testing.assert_array_equal(m, np.array([[0, 1]], dtype=np.int16))
         m_map = regions.mask({"lon": lon, "lat": lat})
         np.testing.assert_array_equal(m_map, np.array([[0, 1]], dtype=np.int16))
+
+
+@pytest.mark.parametrize(("ordering", "expected_nest"), [("nested", True), ("ring", False)])
+def test_gribx_healpix_detection_cf_parity_and_grid_mapping_resolution(
+    ordering: str, expected_nest: bool
+) -> None:
+    from regionmaskx.coords import detect_healpix_grid
+
+    nside = 4
+    n_cells = 12 * nside * nside
+    regions = _sample_regions()
+
+    # 1. Default gribx output (cf_grid_mapping=False): GRIB_* attrs only
+    da_grib = xr.DataArray(
+        np.zeros(n_cells, dtype=np.float32),
+        dims=("values",),
+        attrs={
+            "GRIB_gridType": "healpix",
+            "GRIB_Nside": nside,
+            "GRIB_orderingConvention": ordering,
+        },
+    )
+    grid_grib = detect_healpix_grid(da_grib)
+    assert grid_grib is not None
+    assert grid_grib.kind == "healpix"
+    assert grid_grib.healpix_nside == nside
+    assert grid_grib.healpix_nest is expected_nest
+    assert grid_grib.dims == ("values",)
+
+    # 2. CF-enabled gribx output (cf_grid_mapping=True) with explicit grid_mapping="crs_1"
+    other_ordering = "ring" if ordering == "nested" else "nested"
+    da_cf = xr.DataArray(
+        np.zeros(n_cells, dtype=np.float32),
+        dims=("values",),
+        attrs={"grid_mapping": "crs_1"},
+        coords={
+            "crs": xr.DataArray(
+                0,
+                attrs={
+                    "grid_mapping_name": "healpix",
+                    "healpix_nside": nside,
+                    "indexing_scheme": other_ordering,
+                },
+            ),
+            "crs_1": xr.DataArray(
+                0,
+                attrs={
+                    "grid_mapping_name": "healpix",
+                    "healpix_nside": nside,
+                    "indexing_scheme": ordering,
+                },
+            ),
+        },
+    )
+    grid_cf = detect_healpix_grid(da_cf)
+    assert grid_cf is not None
+    assert grid_cf.kind == "healpix"
+    assert grid_cf.healpix_nside == nside
+    assert grid_cf.healpix_nest is expected_nest
+    assert "crs_1" in grid_cf.coords
+
+    # End-to-end mask parity between default gribx and CF-enabled gribx DataArrays
+    mask_grib = regions.mask(da_grib)
+    mask_cf = regions.mask(da_cf)
+    np.testing.assert_array_equal(mask_grib.values, mask_cf.values)
+
+
+def test_healpix_missing_ordering_raises_value_error() -> None:
+    from regionmaskx.coords import detect_healpix_grid
+
+    nside = 4
+    n_cells = 12 * nside * nside
+
+    da_grib_no_order = xr.DataArray(
+        np.zeros(n_cells, dtype=np.float32),
+        dims=("values",),
+        attrs={"GRIB_gridType": "healpix", "GRIB_Nside": nside},
+    )
+    da_cf_no_order = xr.DataArray(
+        np.zeros(n_cells, dtype=np.float32),
+        dims=("cell",),
+        coords={"crs": xr.DataArray(0, attrs={"grid_mapping_name": "healpix", "healpix_nside": nside})},
+    )
+    da_cells_no_order = xr.DataArray(
+        np.zeros(12, dtype=np.float32),
+        dims=("cell",),
+        coords={"cell_ids": ("cell", np.arange(12), {"nside": 1})},
+    )
+
+    for da_missing in (da_grib_no_order, da_cf_no_order, da_cells_no_order):
+        with pytest.raises(ValueError, match="ordering"):
+            detect_healpix_grid(da_missing)
+        with pytest.raises(ValueError, match="ordering"):
+            extract_grid_coords(da_missing)
