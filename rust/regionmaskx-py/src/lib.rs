@@ -1254,6 +1254,48 @@ impl PyReductionPlan {
         })
     }
 
+    #[classmethod]
+    #[pyo3(signature = (sparse, grid_kind="rectilinear", lat=None, weights=None, cos_lat=false, active_rows=None))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 classmethod mirrors Python from_sparse_mask signature for reduction plan construction"
+    )]
+    fn from_sparse_mask(
+        _cls: &Bound<'_, pyo3::types::PyType>,
+        py: Python<'_>,
+        sparse: &PySparseMask3D,
+        grid_kind: &str,
+        lat: Option<&Bound<'_, PyAny>>,
+        weights: Option<&Bound<'_, PyAny>>,
+        cos_lat: bool,
+        active_rows: Option<Vec<usize>>,
+    ) -> PyResult<Self> {
+        let lat_vec = extract_optional_f64_vec(lat, "lat")?;
+        let w_vec = extract_optional_f64_vec(weights, "weights")?;
+        let sp = Arc::clone(&sparse.inner);
+        let spatial_shape = vec![sp.n_lat, sp.n_lon];
+        let work = sp.nnz().max(sp.n_regions);
+        let plan = maybe_detach(py, work, move || {
+            if let Some(rows) = active_rows {
+                let subset = sp.select_rows(&rows)?;
+                ReductionPlan::from_sparse_mask(
+                    &subset,
+                    lat_vec.as_deref(),
+                    w_vec.as_deref(),
+                    cos_lat,
+                )
+            } else {
+                ReductionPlan::from_sparse_mask(&sp, lat_vec.as_deref(), w_vec.as_deref(), cos_lat)
+            }
+        })
+        .map_err(core_err_to_py)?;
+        Ok(Self {
+            inner: Arc::new(plan),
+            grid_kind: grid_kind.to_string(),
+            grid_shape: spatial_shape,
+        })
+    }
+
     #[pyo3(signature = (meta_json=None))]
     fn to_rmxp_bytes<'py>(
         &self,

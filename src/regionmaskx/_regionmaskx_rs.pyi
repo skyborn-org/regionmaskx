@@ -77,6 +77,16 @@ class ReductionPlan:
         weights: NDArray[np.float32] | NDArray[np.float64] | None = None,
         cos_lat: bool = False,
     ) -> ReductionPlan: ...
+    @classmethod
+    def from_sparse_mask(
+        cls,
+        sparse: SparseMask3D,
+        grid_kind: str = "rectilinear",
+        lat: NDArray[np.float32] | NDArray[np.float64] | None = None,
+        weights: NDArray[np.float32] | NDArray[np.float64] | None = None,
+        cos_lat: bool = False,
+        active_rows: Sequence[int] | None = None,
+    ) -> ReductionPlan: ...
     def to_rmxp_bytes(self, meta_json: str | bytes = "{}") -> bytes: ...
     @classmethod
     def from_rmxp_bytes(
