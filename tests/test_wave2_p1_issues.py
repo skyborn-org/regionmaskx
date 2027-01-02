@@ -16,8 +16,10 @@ from regionmaskx import (
     defined_regions,
     flatten_3D_mask,
     from_geopandas,
+    mask_3D_geopandas,
     mask_geopandas,
     set_options,
+    wgs84_to_gcj02,
 )
 
 
@@ -489,3 +491,194 @@ def test_curvilinear_ar6_all_parallel_serial_parity_and_lazy_imports_issue_36() 
         check=False,
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_geopandas_helpers_forward_crs_gcj02_source_and_mask_kwargs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """from_geopandas, mask_geopandas, and mask_3D_geopandas forward CRS, gcj02, source, and mask kwargs."""
+    import warnings
+
+    xr = pytest.importorskip("xarray")
+    gpd = pytest.importorskip("geopandas")
+    from shapely.geometry import Polygon, box
+
+    import regionmaskx.core as rmx_core
+
+    gdf_wgs = gpd.GeoDataFrame(
+        {
+            "num": [1, 2],
+            "name": ["ZoneA", "ZoneB"],
+            "abbr": ["ZA", "ZB"],
+            "geometry": [box(0.0, 0.0, 10.0, 10.0), box(10.0, 0.0, 20.0, 10.0)],
+        },
+        crs="EPSG:4326",
+    )
+    gdf_3857 = gdf_wgs.to_crs("EPSG:3857")
+
+    lon = np.array([2.5, 7.5, 12.5, 17.5], dtype=np.float64)
+    lat = np.array([2.5, 7.5], dtype=np.float64)
+    da = xr.DataArray(
+        np.ones((lat.size, lon.size), dtype=np.float64),
+        dims=("lat", "lon"),
+        coords={"lat": lat, "lon": lon},
+    )
+
+    ref_2d = mask_geopandas(gdf_wgs, da, numbers="num", names="name", abbrevs="abbr")
+    ref_3d = mask_3D_geopandas(gdf_wgs, da, numbers="num", names="name", abbrevs="abbr")
+
+    # Projected EPSG:3857 with auto_reproject=True, target_crs="EPSG:4326", and both together
+    for crs_kwargs in (
+        {"auto_reproject": True},
+        {"target_crs": "EPSG:4326"},
+        {"auto_reproject": True, "target_crs": "EPSG:4326"},
+    ):
+        with warnings.catch_warnings(record=True) as rec:
+            warnings.simplefilter("always")
+            m2d = mask_geopandas(
+                gdf_3857,
+                da,
+                numbers="num",
+                names="name",
+                abbrevs="abbr",
+                **crs_kwargs,
+            )
+            m3d = mask_3D_geopandas(
+                gdf_3857,
+                da,
+                numbers="num",
+                names="name",
+                abbrevs="abbr",
+                **crs_kwargs,
+            )
+        assert not [w for w in rec if "projected CRS" in str(w.message)]
+        assert np.array_equal(m2d.values, ref_2d.values)
+        assert np.array_equal(m3d.values, ref_3d.values)
+
+    # GCJ-02 polygon in mainland China (Beijing area) shifted from WGS-84
+    wgs_ring = [
+        (116.30, 39.85),
+        (116.45, 39.85),
+        (116.45, 39.95),
+        (116.30, 39.95),
+        (116.30, 39.85),
+    ]
+    gcj_ring = [wgs84_to_gcj02(x, y) for x, y in wgs_ring]
+    gdf_gcj = gpd.GeoDataFrame(
+        {"num": [1], "name": ["BeijingBox"], "abbr": ["BJ"], "geometry": [Polygon(gcj_ring)]},
+        crs="EPSG:4326",
+    )
+
+    regs_gcj = from_geopandas(gdf_gcj, numbers="num", names="name", abbrevs="abbr", gcj02=True)
+    regs_raw = from_geopandas(gdf_gcj, numbers="num", names="name", abbrevs="abbr", gcj02=False)
+    assert np.allclose(
+        regs_gcj.bounds_global,
+        (116.30, 39.85, 116.45, 39.95),
+        atol=1e-4,
+    )
+    assert not np.allclose(
+        regs_raw.bounds_global,
+        (116.30, 39.85, 116.45, 39.95),
+        atol=1e-4,
+    )
+
+    # A WGS-84 point just inside the western edge (GCJ-02 shifts lon east by ~+0.006 deg in Beijing)
+    test_lon = np.array([116.302, 116.375], dtype=np.float64)
+    test_lat = np.array([39.90], dtype=np.float64)
+    m2d_gcj = mask_geopandas(
+        gdf_gcj,
+        test_lon,
+        test_lat,
+        numbers="num",
+        names="name",
+        abbrevs="abbr",
+        gcj02=True,
+        as_numpy=True,
+    )
+    m2d_raw = mask_geopandas(
+        gdf_gcj,
+        test_lon,
+        test_lat,
+        numbers="num",
+        names="name",
+        abbrevs="abbr",
+        gcj02=False,
+        as_numpy=True,
+    )
+    assert m2d_gcj[0, 0] == 1 and m2d_gcj[0, 1] == 1
+    assert m2d_raw[0, 0] == -1 and m2d_raw[0, 1] == 1
+
+    m3d_gcj = mask_3D_geopandas(
+        gdf_gcj,
+        test_lon,
+        test_lat,
+        numbers="num",
+        names="name",
+        abbrevs="abbr",
+        gcj02=True,
+        as_numpy=True,
+    )
+    assert bool(m3d_gcj[0, 0, 0]) is True and bool(m3d_gcj[0, 0, 1]) is True
+
+    # source is forwarded to from_geopandas without raising TypeError
+    seen_sources: list[str | None] = []
+    orig_from_geopandas = rmx_core.from_geopandas
+
+    def _spy_from_geopandas(*args: object, **kwargs: object) -> Regions:
+        seen_sources.append(kwargs.get("source"))  # type: ignore[arg-type]
+        return orig_from_geopandas(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(rmx_core, "from_geopandas", _spy_from_geopandas)
+    m2d_src = mask_geopandas(
+        gdf_3857,
+        da,
+        numbers="num",
+        names="name",
+        abbrevs="abbr",
+        source="natural-earth-custom",
+        auto_reproject=True,
+        name="custom_region_mask",
+    )
+    m3d_src = mask_3D_geopandas(
+        gdf_3857,
+        da,
+        numbers="num",
+        names="name",
+        abbrevs="abbr",
+        source="natural-earth-custom-3d",
+        auto_reproject=True,
+    )
+    assert seen_sources == ["natural-earth-custom", "natural-earth-custom-3d"]
+    assert m2d_src.name == "custom_region_mask"
+    assert np.array_equal(m2d_src.values, ref_2d.values)
+    assert np.array_equal(m3d_src.values, ref_3d.values)
+
+    # name and overlap still forward through **mask_kwargs to Regions.mask / Regions.mask_3D
+    gdf_overlap = gpd.GeoDataFrame(
+        {
+            "num": [1, 2],
+            "name": ["Left", "Right"],
+            "abbr": ["L", "R"],
+            "geometry": [box(0.0, 0.0, 12.0, 10.0), box(8.0, 0.0, 20.0, 10.0)],
+        },
+        crs="EPSG:4326",
+    )
+    m2d_ov = mask_geopandas(
+        gdf_overlap,
+        da,
+        numbers="num",
+        names="name",
+        abbrevs="abbr",
+        name="resolved_mask",
+        overlap=False,
+    )
+    assert m2d_ov.name == "resolved_mask"
+    m3d_ov = mask_3D_geopandas(
+        gdf_overlap,
+        da,
+        numbers="num",
+        names="name",
+        abbrevs="abbr",
+        overlap=True,
+    )
+    assert m3d_ov.shape[0] == 2

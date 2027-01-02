@@ -9611,6 +9611,7 @@ def from_geopandas(
     source: str | None = None,
     overlap: bool | None = None,
     *,
+    gcj02: bool = False,
     auto_reproject: bool = False,
     target_crs: str | None = None,
 ) -> Regions:
@@ -9619,6 +9620,16 @@ def from_geopandas(
     Supports ``abbrevs="_from_name"`` to auto-generate unique abbreviations from region names
     and defaults ``numbers=None`` to ``geodataframe.index``. For lossless round-trips of
     tables created with :meth:`Regions.to_geodataframe`, use :meth:`Regions.from_geodataframe`.
+
+    Parameters
+    ----------
+    gcj02 : bool, default False
+        If ``True``, convert GCJ-02 polygon coordinates to WGS-84 during ingestion.
+    auto_reproject : bool, default False
+        If ``True``, automatically reproject inputs with a CRS to ``target_crs`` (or
+        ``"EPSG:4326"`` when ``target_crs`` is omitted).
+    target_crs : str or None, optional
+        Target CRS passed to ``geodataframe.to_crs()`` during ingestion.
     """
     raw_attrs = getattr(geodataframe, "attrs", None)
     if isinstance(raw_attrs, Mapping) and any(k in raw_attrs for k in ("name", "source", "overlap")):
@@ -9637,6 +9648,7 @@ def from_geopandas(
         name=name,
         source=source,
         overlap=overlap,
+        gcj02=gcj02,
         auto_reproject=auto_reproject,
         target_crs=target_crs,
         stacklevel=3,
@@ -9651,6 +9663,10 @@ def mask_geopandas(
     names: str | Sequence[str] | None = None,
     abbrevs: str | Sequence[str] | None = None,
     *,
+    source: str | None = None,
+    gcj02: bool = False,
+    auto_reproject: bool = False,
+    target_crs: str | None = None,
     method: str | None = None,
     wrap_lon: bool | int | None = None,
     flag: str | None = "abbrevs",
@@ -9660,8 +9676,20 @@ def mask_geopandas(
     """Create a 2D region mask directly from a GeoPandas ``GeoDataFrame`` or ``GeoSeries``.
 
     Supports ``abbrevs="_from_name"`` and defaults ``numbers=None`` to ``geodataframe.index``.
+    Ingestion options (``source``, ``gcj02``, ``auto_reproject``, ``target_crs``) are forwarded
+    to :func:`from_geopandas`, while remaining ``**mask_kwargs`` (such as ``name``, ``overlap``,
+    and ``grid_crs``) are forwarded to :meth:`Regions.mask`.
     """
-    return from_geopandas(geodataframe, numbers=numbers, names=names, abbrevs=abbrevs).mask(
+    return from_geopandas(
+        geodataframe,
+        numbers=numbers,
+        names=names,
+        abbrevs=abbrevs,
+        source=source,
+        gcj02=gcj02,
+        auto_reproject=auto_reproject,
+        target_crs=target_crs,
+    ).mask(
         lon_or_obj,
         lat,
         method=method,
@@ -9680,6 +9708,10 @@ def mask_3D_geopandas(
     names: str | Sequence[str] | None = None,
     abbrevs: str | Sequence[str] | None = None,
     *,
+    source: str | None = None,
+    gcj02: bool = False,
+    auto_reproject: bool = False,
+    target_crs: str | None = None,
     drop: bool = True,
     method: str | None = None,
     wrap_lon: bool | int | None = None,
@@ -9689,8 +9721,20 @@ def mask_3D_geopandas(
     """Create a 3D boolean region mask directly from a GeoPandas ``GeoDataFrame`` or ``GeoSeries``.
 
     Supports ``abbrevs="_from_name"`` and defaults ``numbers=None`` to ``geodataframe.index``.
+    Ingestion options (``source``, ``gcj02``, ``auto_reproject``, ``target_crs``) are forwarded
+    to :func:`from_geopandas`, while remaining ``**mask_kwargs`` (such as ``overlap`` and
+    ``grid_crs``) are forwarded to :meth:`Regions.mask_3D`.
     """
-    return from_geopandas(geodataframe, numbers=numbers, names=names, abbrevs=abbrevs).mask_3D(
+    return from_geopandas(
+        geodataframe,
+        numbers=numbers,
+        names=names,
+        abbrevs=abbrevs,
+        source=source,
+        gcj02=gcj02,
+        auto_reproject=auto_reproject,
+        target_crs=target_crs,
+    ).mask_3D(
         lon_or_obj,
         lat,
         drop=drop,
