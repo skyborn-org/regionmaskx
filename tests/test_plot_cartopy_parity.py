@@ -807,3 +807,102 @@ def test_unused_kws_emit_runtime_warning() -> None:
         plt.close(ax3.figure)
     runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
     assert runtime_warnings == []
+
+
+def test_add_mini_axes_tracks_geoaxes_draw_extent_resize_and_override() -> None:
+    """Verify add_mini_axes stays inside the parent GeoAxes rendered box across draw, set_extent, and resize."""
+    matplotlib = pytest.importorskip("matplotlib")
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    ccrs = pytest.importorskip("cartopy.crs")
+
+    bounds = (0.76, 0.03, 0.22, 0.28)
+    fig, ax = plt.subplots(figsize=(8, 4), subplot_kw={"projection": ccrs.PlateCarree()})
+    try:
+        ax.set_extent([70.0, 140.0, 15.0, 55.0], crs=ccrs.PlateCarree())
+        mini = rmx.add_mini_axes(ax, bounds=bounds, extent=(105.0, 123.0, 2.0, 24.0))
+
+        for size, extent in (
+            ((8, 4), [70.0, 140.0, 15.0, 55.0]),
+            ((8, 4), [73.0, 136.0, 18.0, 54.0]),
+            ((10, 4), [73.0, 136.0, 18.0, 54.0]),
+            ((4, 10), [73.0, 136.0, 18.0, 54.0]),
+        ):
+            ax.set_extent(extent, crs=ccrs.PlateCarree())
+            fig.set_size_inches(*size)
+            fig.canvas.draw()
+
+            parent = ax.get_position(original=False)
+            inset = mini.get_position(original=False)
+            expected_x0 = parent.x0 + bounds[0] * parent.width
+            expected_x1 = expected_x0 + bounds[2] * parent.width
+            expected_y0 = parent.y0 + bounds[1] * parent.height
+            expected_y1 = expected_y0 + bounds[3] * parent.height
+
+            assert inset.x0 >= expected_x0 - 1e-6
+            assert inset.x1 <= expected_x1 + 1e-6
+            assert inset.y0 >= expected_y0 - 1e-6
+            assert inset.y1 <= expected_y1 + 1e-6
+            assert inset.x0 >= parent.x0 - 1e-6
+            assert inset.x1 <= parent.x1 + 1e-6
+            assert inset.y0 >= parent.y0 - 1e-6
+            assert inset.y1 <= parent.y1 + 1e-6
+
+        # Explicit set_position override should be respected across subsequent draws.
+        mini.set_position([0.05, 0.05, 0.2, 0.2])
+        fig.canvas.draw()
+        overridden = mini.get_position(original=False)
+        assert overridden.x0 >= 0.05 - 1e-6
+        assert overridden.x1 <= 0.25 + 1e-6
+        assert overridden.y0 >= 0.05 - 1e-6
+        assert overridden.y1 <= 0.25 + 1e-6
+    finally:
+        plt.close(fig)
+
+
+def test_add_mini_axes_validates_inputs() -> None:
+    """Verify add_mini_axes rejects detached axes and invalid bounds, extent, or frame_lw."""
+    matplotlib = pytest.importorskip("matplotlib")
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    with pytest.raises(TypeError, match="Axes"):
+        rmx.add_mini_axes(object())
+
+    fig, ax = plt.subplots()
+    try:
+        for bad_bounds in (
+            (0.1, 0.1, 0.2),
+            (0.1, 0.1, 0.0, 0.2),
+            (0.1, 0.1, 0.2, -0.1),
+            (float("nan"), 0.1, 0.2, 0.2),
+            (0.1, float("inf"), 0.2, 0.2),
+            (True, 0.1, 0.2, 0.2),
+            "1234",
+            np.zeros((2, 2)),
+        ):
+            with pytest.raises(ValueError, match="bounds"):
+                rmx.add_mini_axes(ax, bounds=bad_bounds)  # type: ignore[arg-type]
+
+        for bad_extent in (
+            (105.0, 123.0, 2.0),
+            (123.0, 105.0, 2.0, 24.0),
+            (105.0, 105.0, 2.0, 24.0),
+            (105.0, 123.0, 24.0, 2.0),
+            (105.0, 123.0, 2.0, float("nan")),
+            (105.0, float("inf"), 2.0, 24.0),
+            (105.0, 123.0, False, 24.0),
+        ):
+            with pytest.raises(ValueError, match="extent"):
+                rmx.add_mini_axes(ax, extent=bad_extent)  # type: ignore[arg-type]
+
+        for bad_lw in (-0.5, float("nan"), float("inf"), float("-inf"), True, np.bool_(True)):
+            with pytest.raises(ValueError, match="frame_lw"):
+                rmx.add_mini_axes(ax, frame_lw=bad_lw)  # type: ignore[arg-type]
+
+        ax.remove()
+        with pytest.raises(ValueError, match="figure"):
+            rmx.add_mini_axes(ax)
+    finally:
+        plt.close(fig)
