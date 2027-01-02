@@ -807,7 +807,6 @@ def test_unused_kws_emit_runtime_warning() -> None:
         plt.close(ax3.figure)
     runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
     assert runtime_warnings == []
-||||||| parent of c80d402 (Use draw-time axes locator and strict validation in add_mini_axes)
 
 
 def test_add_mini_axes_tracks_geoaxes_draw_extent_resize_and_override() -> None:
