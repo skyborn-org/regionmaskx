@@ -284,6 +284,54 @@ jobs:
           np.testing.assert_allclose(means, np.ones((2, 2)), rtol=1e-5)
           PY
 
+      - if: env.FULL_MATRIX == 'true'
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Smoke test Linux cp314t wheel (free-threaded)
+        if: env.FULL_MATRIX == 'true'
+        shell: bash
+        env:
+          WHEEL_GLOB: ${{ matrix.wheel_glob }}
+        run: |
+          set -euo pipefail
+          uv python install --managed-python 3.14t
+          PY314T=$(uv python find --managed-python 3.14t)
+          WHL314T=$(find dist -name "*-cp314-cp314t-*${WHEEL_GLOB#\*manylinux2014}" | head -n 1)
+          [ -n "$WHL314T" ] || WHL314T=$(find dist -name '*-cp314-cp314t-*manylinux2014*.whl' | head -n 1)
+          test -n "$WHL314T"
+          uv venv --python "$PY314T" "$RUNNER_TEMP/smoke-venv-314t"
+          uv pip install --python "$RUNNER_TEMP/smoke-venv-314t/bin/python" numpy
+          uv pip install --python "$RUNNER_TEMP/smoke-venv-314t/bin/python" --no-deps "$WHL314T"
+          SO=$("$RUNNER_TEMP/smoke-venv-314t/bin/python" -B -c 'import regionmaskx._regionmaskx_rs as m; print(m.__file__)')
+          if ldd "$SO" | grep -iE "lib(gdal|geos|proj|sqlite|curl|zstd)"; then
+            exit 1
+          fi
+          "$RUNNER_TEMP/smoke-venv-314t/bin/python" -B - <<'PY'
+          import sys, warnings
+          warnings.simplefilter("error", RuntimeWarning)
+          import numpy as np
+          import regionmaskx as rmx
+          import regionmaskx._regionmaskx_rs
+
+          assert sys._is_gil_enabled() is False, "GIL was re-enabled after importing _regionmaskx_rs"
+          for mod in ("xarray", "pandas", "geopandas", "shapely", "matplotlib", "cartopy", "dask"):
+              assert mod not in sys.modules, f"Forbidden eager import: {mod}"
+
+          print("LINUX_314T_OK", rmx.__version__, rmx.registry_info(), f"gil_enabled={sys._is_gil_enabled()}")
+          countries = rmx.defined_regions.natural_earth.countries_110[["China", "India"]]
+          lon = np.linspace(-179.5, 179.5, 36)
+          lat = np.linspace(-89.5, 89.5, 18)
+          m = countries.mask(lon, lat, as_numpy=True)
+          assert m.shape == (18, 36) and m.dtype == np.int16
+          frac = countries.mask_3D_frac(lon, lat, drop=False, as_numpy=True)
+          assert frac.shape == (2, 18, 36)
+          data = np.ones((2, 18, 36), dtype=np.float32)
+          means = countries.regional_mean(data, lon, lat, weights="cos_lat")
+          np.testing.assert_allclose(means, np.ones((2, 2)), rtol=1e-5)
+          PY
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheels-linux-${{ matrix.arch }}
@@ -405,6 +453,44 @@ jobs:
           means = countries.regional_mean(data, lon, lat, weights="cos_lat")
           np.testing.assert_allclose(means, np.ones((2, 2)), rtol=1e-5)
           PY
+      - name: Smoke test macOS cp314t wheel (free-threaded)
+        if: env.FULL_MATRIX == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY314T=$(uv python find --managed-python 3.14t)
+          WHL314T=$(find dist -name '*-cp314-cp314t-*.whl' | head -n 1)
+          test -n "$WHL314T"
+          uv venv --python "$PY314T" "$RUNNER_TEMP/smoke-venv-314t"
+          uv pip install --python "$RUNNER_TEMP/smoke-venv-314t/bin/python" numpy
+          uv pip install --python "$RUNNER_TEMP/smoke-venv-314t/bin/python" --no-deps "$WHL314T"
+          SO314T=$("$RUNNER_TEMP/smoke-venv-314t/bin/python" -B -c 'import regionmaskx._regionmaskx_rs as m; print(m.__file__)')
+          if otool -L "$SO314T" | grep -iE "lib(gdal|geos|proj|sqlite|curl|zstd)"; then
+            exit 1
+          fi
+          "$RUNNER_TEMP/smoke-venv-314t/bin/python" -B - <<'PY'
+          import sys, warnings
+          warnings.simplefilter("error", RuntimeWarning)
+          import numpy as np
+          import regionmaskx as rmx
+          import regionmaskx._regionmaskx_rs
+
+          assert sys._is_gil_enabled() is False, "GIL was re-enabled after importing _regionmaskx_rs"
+          for mod in ("xarray", "pandas", "geopandas", "shapely", "matplotlib", "cartopy", "dask"):
+              assert mod not in sys.modules, f"Forbidden eager import: {mod}"
+
+          print("MACOS_314T_OK", rmx.__version__, rmx.registry_info(), f"gil_enabled={sys._is_gil_enabled()}")
+          countries = rmx.defined_regions.natural_earth.countries_110[["China", "India"]]
+          lon = np.linspace(-179.5, 179.5, 36)
+          lat = np.linspace(-89.5, 89.5, 18)
+          m = countries.mask(lon, lat, as_numpy=True)
+          assert m.shape == (18, 36) and m.dtype == np.int16
+          frac = countries.mask_3D_frac(lon, lat, drop=False, as_numpy=True)
+          assert frac.shape == (2, 18, 36)
+          data = np.ones((2, 18, 36), dtype=np.float32)
+          means = countries.regional_mean(data, lon, lat, weights="cos_lat")
+          np.testing.assert_allclose(means, np.ones((2, 2)), rtol=1e-5)
+          PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheels-macos-${{ matrix.target }}
@@ -498,6 +584,40 @@ jobs:
               assert mod not in sys.modules, f"Forbidden eager import: {mod}"
 
           print(rmx.__version__, rmx.registry_info())
+          countries = rmx.defined_regions.natural_earth.countries_110[["China", "India"]]
+          lon = np.linspace(-179.5, 179.5, 36)
+          lat = np.linspace(-89.5, 89.5, 18)
+          m = countries.mask(lon, lat, as_numpy=True)
+          assert m.shape == (18, 36) and m.dtype == np.int16
+          frac = countries.mask_3D_frac(lon, lat, drop=False, as_numpy=True)
+          assert frac.shape == (2, 18, 36)
+          data = np.ones((2, 18, 36), dtype=np.float32)
+          means = countries.regional_mean(data, lon, lat, weights="cos_lat")
+          np.testing.assert_allclose(means, np.ones((2, 2)), rtol=1e-5)
+          PY
+      - name: Smoke test Windows cp314t wheel (free-threaded)
+        if: env.FULL_MATRIX == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY314T=$(uv python find --managed-python 3.14t)
+          WHL314T=$(find dist -name '*-cp314-cp314t-*.whl' | head -n 1)
+          test -n "$WHL314T"
+          uv venv --python "$PY314T" "$RUNNER_TEMP/smoke-venv-314t"
+          uv pip install --python "$RUNNER_TEMP/smoke-venv-314t/Scripts/python.exe" numpy
+          uv pip install --python "$RUNNER_TEMP/smoke-venv-314t/Scripts/python.exe" --no-deps "$WHL314T"
+          "$RUNNER_TEMP/smoke-venv-314t/Scripts/python.exe" -B - <<'PY'
+          import sys, warnings
+          warnings.simplefilter("error", RuntimeWarning)
+          import numpy as np
+          import regionmaskx as rmx
+          import regionmaskx._regionmaskx_rs
+
+          assert sys._is_gil_enabled() is False, "GIL was re-enabled after importing _regionmaskx_rs"
+          for mod in ("xarray", "pandas", "geopandas", "shapely", "matplotlib", "cartopy", "dask"):
+              assert mod not in sys.modules, f"Forbidden eager import: {mod}"
+
+          print("WINDOWS_314T_OK", rmx.__version__, rmx.registry_info(), f"gil_enabled={sys._is_gil_enabled()}")
           countries = rmx.defined_regions.natural_earth.countries_110[["China", "India"]]
           lon = np.linspace(-179.5, 179.5, 36)
           lat = np.linspace(-89.5, 89.5, 18)

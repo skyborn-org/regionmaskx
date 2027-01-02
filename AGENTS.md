@@ -46,6 +46,22 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B -m pytest -p no:cacheprovider -v tests/  # 
 # 5. Strict lazy-import check & zero-cache verification (offload import test if running alongside compiled wheel)
 find src tests tools -name "__pycache__" -o -name "*.pyc" -o -name ".pytest_cache" -o -name ".ruff_cache" -o -name ".mypy_cache"
 
+# 5b. Free-threaded Python 3.14t GIL & concurrency verification (mirrors CI free-threaded-test;
+#     run on Linux/CI/compute node, or on macOS strictly via RAM disk)
+./tools/with_ramdisk.sh sh -c '
+  set -euo pipefail
+  uv python install --managed-python 3.14t
+  PY314T=$(uv python find --managed-python 3.14t)
+  uv venv --python "$PY314T" "$TMPDIR/venv-314t"
+  uv pip install --python "$TMPDIR/venv-314t/bin/python" "maturin>=1.0,<2.0" numpy pytest
+  CARGO_TARGET_DIR="$TMPDIR/target-314t" PYTHONDONTWRITEBYTECODE=1 \
+    "$TMPDIR/venv-314t/bin/maturin" build --release --strip --out "$TMPDIR/wheels-314t" -i "$TMPDIR/venv-314t/bin/python"
+  WHL=$(find "$TMPDIR/wheels-314t" -name "regionmaskx-*-cp314-cp314t-*.whl" | head -n 1)
+  uv pip install --python "$TMPDIR/venv-314t/bin/python" --no-deps --force-reinstall "$WHL"
+  PYTHONDONTWRITEBYTECODE=1 "$TMPDIR/venv-314t/bin/python" -B -c "import sys, warnings; warnings.simplefilter(\"error\", RuntimeWarning); import regionmaskx, regionmaskx._regionmaskx_rs; assert sys._is_gil_enabled() is False"
+  PYTHONDONTWRITEBYTECODE=1 "$TMPDIR/venv-314t/bin/python" -B -m pytest -p no:cacheprovider -v tests/test_free_threading_safety.py tests/test_constructor_concurrency.py
+'
+
 # 6. Documentation build (mirrors CI docs-build & .readthedocs.yaml without compiling Rust;
 #    run in Linux CI / an isolated venv on remote compute, or on macOS strictly via RAM disk)
 ./tools/with_ramdisk.sh sh -c '

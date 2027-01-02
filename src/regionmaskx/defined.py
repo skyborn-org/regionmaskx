@@ -5,12 +5,14 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from importlib.metadata import entry_points
 from pathlib import Path
+import threading
 from typing import Any
 
 from . import _regionmaskx_rs as _rs
 from .core import Regions
 from .options import get_options
 
+_CACHE_LOCK = threading.RLock()
 _CUSTOM_PROVIDERS: dict[str, Callable[[], Any]] = {}
 _ENTRY_POINTS_LOADED = False
 _CACHE: dict[str, Regions] = {}
@@ -18,31 +20,34 @@ _CACHE: dict[str, Regions] = {}
 
 def _discover_entry_points() -> None:
     global _ENTRY_POINTS_LOADED
-    if _ENTRY_POINTS_LOADED:
-        return
-    _ENTRY_POINTS_LOADED = True
-    try:
-        eps = entry_points(group="regionmaskx.data_providers")
-    except TypeError:  # pragma: no cover
-        all_eps: Any = entry_points()
-        eps = all_eps.get("regionmaskx.data_providers", ())
-    for ep in eps:
-        if ep.name not in _CUSTOM_PROVIDERS:
-            _CUSTOM_PROVIDERS[ep.name] = ep.load()
+    with _CACHE_LOCK:
+        if _ENTRY_POINTS_LOADED:
+            return
+        _ENTRY_POINTS_LOADED = True
+        try:
+            eps = entry_points(group="regionmaskx.data_providers")
+        except TypeError:  # pragma: no cover
+            all_eps: Any = entry_points()
+            eps = all_eps.get("regionmaskx.data_providers", ())
+        for ep in eps:
+            if ep.name not in _CUSTOM_PROVIDERS:
+                _CUSTOM_PROVIDERS[ep.name] = ep.load()
 
 
 def register_provider(name: str, loader: Callable[[], Any]) -> None:
     """Register an external region pack provider (e.g., China standard boundary packs)."""
     if not callable(loader):
         raise TypeError("provider loader must be callable")
-    _CUSTOM_PROVIDERS[name] = loader
-    _CACHE.pop(f"provider:{name}", None)
+    with _CACHE_LOCK:
+        _CUSTOM_PROVIDERS[name] = loader
+        _CACHE.pop(f"provider:{name}", None)
 
 
 def list_providers() -> list[str]:
     """List registered external region pack providers (including ``regionmaskx.data_providers`` entry points)."""
     _discover_entry_points()
-    return sorted(_CUSTOM_PROVIDERS)
+    with _CACHE_LOCK:
+        return sorted(_CUSTOM_PROVIDERS)
 
 
 def compile_pack(
@@ -85,7 +90,8 @@ def compile_pack(
             abbrev_col=abbrev_col,
             iso_col=iso_col,
         )
-    _CACHE.pop(f"ds:{dataset_id}", None)
+    with _CACHE_LOCK:
+        _CACHE.pop(f"ds:{dataset_id}", None)
     return out
 
 
@@ -98,8 +104,10 @@ def _load_dataset(
 ) -> Regions:
     candidates = (dataset_ids,) if isinstance(dataset_ids, str) else dataset_ids
     cache_key = f"ds:{candidates[0]}"
-    if cache_key in _CACHE:
-        return _CACHE[cache_key]
+    with _CACHE_LOCK:
+        cached = _CACHE.get(cache_key)
+        if cached is not None:
+            return cached
 
     data_dir = get_options().get("data_dir")
     if data_dir:
@@ -109,14 +117,14 @@ def _load_dataset(
                 p = base / fname
                 if p.is_file():
                     reg = Regions.from_pack(p, dataset_id=ds_id, name=display_name, overlap=overlap)
-                    _CACHE[cache_key] = reg
-                    return reg
+                    with _CACHE_LOCK:
+                        return _CACHE.setdefault(cache_key, reg)
             overlay = base / "overlay.rmx.zst"
             if overlay.is_file():
                 try:
                     reg = Regions.from_pack(overlay, dataset_id=ds_id, name=display_name, overlap=overlap)
-                    _CACHE[cache_key] = reg
-                    return reg
+                    with _CACHE_LOCK:
+                        return _CACHE.setdefault(cache_key, reg)
                 except KeyError:
                     pass
 
@@ -134,8 +142,8 @@ def _load_dataset(
                 crs=str(meta.get("crs", "EPSG:4326")),
                 metadata=cols,
             )
-            _CACHE[cache_key] = reg
-            return reg
+            with _CACHE_LOCK:
+                return _CACHE.setdefault(cache_key, reg)
 
     raise KeyError(
         f"Dataset {candidates[0]!r} is not bundled in the core offline registry "
@@ -180,13 +188,14 @@ def _load_provider_candidates(
 ) -> Regions | None:
     """Resolve the first matching custom provider or entry point for candidate keys."""
     _discover_entry_points()
-    for ds_id in candidates:
-        loader = _CUSTOM_PROVIDERS.get(ds_id)
-        if loader is not None:
-            cache_key = f"provider:{ds_id}"
-            if cache_key not in _CACHE:
-                _CACHE[cache_key] = loader()
-            return _CACHE[cache_key]
+    with _CACHE_LOCK:
+        for ds_id in candidates:
+            loader = _CUSTOM_PROVIDERS.get(ds_id)
+            if loader is not None:
+                cache_key = f"provider:{ds_id}"
+                if cache_key not in _CACHE:
+                    _CACHE[cache_key] = loader()
+                return _CACHE[cache_key]
     return None
 
 
@@ -434,13 +443,14 @@ class _DefinedRegions:
         if name.startswith("__") and name.endswith("__"):
             raise AttributeError(f"'{type(self).__name__}' object has no attribute {name!r}")
         _discover_entry_points()
-        loader = _CUSTOM_PROVIDERS.get(name)
-        if loader is not None:
-            cache_key = f"provider:{name}"
-            if cache_key not in _CACHE:
-                res = loader()
-                _CACHE[cache_key] = res
-            return _CACHE[cache_key]
+        with _CACHE_LOCK:
+            loader = _CUSTOM_PROVIDERS.get(name)
+            if loader is not None:
+                cache_key = f"provider:{name}"
+                if cache_key not in _CACHE:
+                    res = loader()
+                    _CACHE[cache_key] = res
+                return _CACHE[cache_key]
         data_dir = get_options().get("data_dir")
         if data_dir:
             base = Path(data_dir)

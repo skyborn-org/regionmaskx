@@ -7082,7 +7082,7 @@ fn bitmask_to_2d_i32<'py>(
     PyArray1::from_vec(py, out).reshape(IxDyn(&spatial_shape))
 }
 
-#[pymodule]
+#[pymodule(gil_used = false)]
 fn _regionmaskx_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("PAR_WORK_THRESHOLD", PAR_WORK_THRESHOLD)?;

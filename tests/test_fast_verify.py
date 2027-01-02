@@ -146,6 +146,23 @@ def test_ci_workflow_gates_macos_verify_and_cancels_stale_pushes() -> None:
     assert 'check_job "macos-verify" "conditional" "$RESULT_MACOS_VERIFY"' in ci_text
 
 
+def test_free_threaded_ci_and_wheel_smoke_tests_configured() -> None:
+    ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "  free-threaded-test:\n" in ci_text
+    ft_section = ci_text.split("  free-threaded-test:\n", 1)[1].split("  macos-verify:\n", 1)[0]
+    assert 'python-version: ["3.14t"]' in ft_section
+    assert "needs.changes.outputs.python_test == 'true'" in ft_section
+    assert 'warnings.simplefilter("error", RuntimeWarning)' in ft_section
+    assert "sys._is_gil_enabled() is False" in ft_section
+    assert "tests/test_free_threading_safety.py" in ft_section
+    assert 'check_job "free-threaded-test" "conditional" "$RESULT_FREE_THREADED_TEST"' in ci_text
+
+    wheels_text = (REPO_ROOT / ".github" / "workflows" / "build-wheels.yml").read_text(encoding="utf-8")
+    for marker in ("LINUX_314T_OK", "MACOS_314T_OK", "WINDOWS_314T_OK"):
+        assert marker in wheels_text
+    assert wheels_text.count("sys._is_gil_enabled() is False") >= 3
+
+
 def test_python_only_edits_route_to_linux_fast_tier() -> None:
     plan = fast_verify.build_verification_plan(
         [
