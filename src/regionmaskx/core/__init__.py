@@ -6527,7 +6527,7 @@ class Regions:
         if sparse:
             if grid.kind != "rectilinear":
                 raise NotImplementedError("sparse=True currently supports 1D rectilinear grids")
-            return self._prepared.mask_rectilinear_3d_sparse(
+            raw_sp = self._prepared.mask_rectilinear_3d_sparse(
                 _rectilinear_eval_lon(grid),
                 grid.lat,
                 fractional=False,
@@ -6538,6 +6538,7 @@ class Regions:
                 parallel=parallel,
                 min_frac=mf,
             )
+            return self._wrap_sparse_mask_3d(raw_sp, grid=grid, drop=drop, as_numpy=as_numpy)
 
         if bitpacked:
             bp_indices: list[int]
@@ -7138,7 +7139,7 @@ class Regions:
                 raise NotImplementedError(
                     "sparse=True fractional mask currently supports 1D rectilinear grids"
                 )
-            return self._prepared.mask_rectilinear_3d_sparse(
+            raw_sp = self._prepared.mask_rectilinear_3d_sparse(
                 _rectilinear_eval_lon(grid),
                 grid.lat,
                 fractional=True,
@@ -7150,6 +7151,7 @@ class Regions:
                 lon_b=lb_arr,
                 lat_b=pb_arr,
             )
+            return self._wrap_sparse_mask_3d(raw_sp, grid=grid, drop=drop, as_numpy=as_numpy)
 
         if grid.kind == "rectilinear":
             rect_lon = _rectilinear_eval_lon(grid)
@@ -9522,6 +9524,29 @@ class Regions:
             label_offset=label_offset,
         )
 
+    def _wrap_sparse_mask_3d(
+        self,
+        raw_sp: _rs.SparseMask3D,
+        *,
+        grid: GridCoords,
+        drop: bool,
+        as_numpy: bool | None,
+    ) -> SparseMask3D:
+        if drop:
+            indptr = raw_sp.indptr
+            active_rows = [int(i) for i in range(int(raw_sp.n_regions)) if indptr[i] < indptr[i + 1]]
+        else:
+            active_rows = list(range(int(raw_sp.n_regions)))
+        return SparseMask3D(
+            raw_sp,
+            active_rows=active_rows if drop else None,
+            numbers=[self._numbers[i] for i in active_rows],
+            abbrevs=[self._abbrevs[i] for i in active_rows],
+            names=[self._names[i] for i in active_rows],
+            grid=grid,
+            is_xarray=bool(grid.is_xarray if as_numpy is None else (not as_numpy)),
+        )
+
     def __repr__(self) -> str:
         max_rows = get_options()["display_max_rows"]
         header = f"<regionmaskx.Regions {self._name!r} ({len(self)} regions)>"
@@ -9696,6 +9721,154 @@ def _flatten_3d_block(
     return out
 
 
+def _resolve_flatten_spec(
+    reg_numbers: list[int],
+    abbrevs: list[str] | None,
+    names: list[str] | None,
+    *,
+    dtype: Any,
+    fill_value: int,
+    flag: str | None,
+) -> tuple[str, int, bool, NDArray[Any], Any, Any]:
+    """Resolve output dtype, region fill values, and sentinel for ``flatten_3D_mask``."""
+    req_dtype, eff_fill = _normalize_mask_dtype(dtype, reg_numbers, fill_value)
+    is_str_dtype = req_dtype == "str"
+
+    if flag is not None and flag not in ("abbrevs", "names"):
+        raise ValueError(f"flag must be 'abbrevs', 'names', or None; got {flag!r}")
+
+    if is_str_dtype:
+        if flag == "names" and names is not None:
+            str_labels = names
+        elif flag in ("abbrevs", None) and abbrevs is not None:
+            str_labels = abbrevs
+        elif names is not None:
+            str_labels = names
+        else:
+            str_labels = [str(n) for n in reg_numbers]
+        reg_vals: NDArray[Any] = np.asarray(str_labels, dtype=np.str_)
+        out_dtype: Any = reg_vals.dtype if reg_vals.size > 0 else np.dtype("<U1")
+        fill_val: Any = ""
+    elif req_dtype == "float64":
+        reg_vals = np.asarray(reg_numbers, dtype=np.float64)
+        out_dtype = np.float64
+        fill_val = np.nan
+    else:
+        out_dtype = np.int32 if req_dtype == "int32" else np.int16
+        reg_vals = np.asarray(reg_numbers, dtype=out_dtype)
+        fill_val = out_dtype(eff_fill)
+
+    return req_dtype, eff_fill, is_str_dtype, reg_vals, out_dtype, fill_val
+
+
+def _flatten_compact_3d_mask(
+    mask_3D: BitpackedMask3D | SparseMask3D | _rs.SparseMask3D,
+    *,
+    dtype: Any,
+    fill_value: int,
+    flag: str | None,
+    name: str | None,
+) -> Any:
+    """Memory-efficiently flatten a ``BitpackedMask3D``, ``SparseMask3D``, or raw ``PySparseMask3D``."""
+    if isinstance(mask_3D, (SparseMask3D, _rs.SparseMask3D)):
+        if mask_3D.is_fractional:
+            raise ValueError(
+                "Cannot flatten a fractional SparseMask3D; flatten_3D_mask requires a boolean 3D mask"
+            )
+        if isinstance(mask_3D, SparseMask3D):
+            reg_numbers = list(mask_3D._numbers)
+            abbrevs: list[str] | None = list(mask_3D._abbrevs)
+            names: list[str] | None = list(mask_3D._names)
+            grid = mask_3D._grid
+            want_xr = bool(mask_3D._is_xarray and grid is not None)
+        else:
+            reg_numbers = list(range(int(mask_3D.n_regions)))
+            abbrevs = None
+            names = None
+            grid = None
+            want_xr = False
+
+        req_dtype, eff_fill, is_str_dtype, reg_vals, out_dtype, fill_val = _resolve_flatten_spec(
+            reg_numbers, abbrevs, names, dtype=dtype, fill_value=fill_value, flag=flag
+        )
+        n_lat = int(mask_3D.n_lat)
+        n_lon = int(mask_3D.n_lon)
+        n_cells = n_lat * n_lon
+        n_reg = int(mask_3D.n_regions)
+        indptr = mask_3D.indptr
+        cells = mask_3D.cell_indices
+
+        out_flat = np.full(n_cells, fill_val, dtype=out_dtype)
+        if n_reg > 0 and cells.size > 0:
+            if n_reg > 1:
+                seen = np.zeros(n_cells, dtype=np.bool_)
+                for i in range(n_reg):
+                    s, e = int(indptr[i]), int(indptr[i + 1])
+                    if s < e:
+                        idx = cells[s:e]
+                        if bool(np.any(seen[idx])):
+                            raise ValueError(
+                                "Cannot flatten overlapping 3D mask where cells belong to multiple regions"
+                            )
+                        seen[idx] = True
+                        out_flat[idx] = reg_vals[i]
+            else:
+                s, e = int(indptr[0]), int(indptr[1])
+                if s < e:
+                    out_flat[cells[s:e]] = reg_vals[0]
+        out: NDArray[Any] = out_flat.reshape((n_lat, n_lon))
+    else:
+        reg_numbers = list(mask_3D._numbers)
+        abbrevs = list(mask_3D._abbrevs)
+        names = list(mask_3D._names)
+        grid = mask_3D._grid
+        want_xr = bool(mask_3D._is_xarray and grid is not None)
+
+        req_dtype, eff_fill, is_str_dtype, reg_vals, out_dtype, fill_val = _resolve_flatten_spec(
+            reg_numbers, abbrevs, names, dtype=dtype, fill_value=fill_value, flag=flag
+        )
+        n_reg = mask_3D._n_regions
+        if n_reg > 1:
+            counts = _rs.bitmask_count(mask_3D._data, n_reg)
+            if bool(np.any(counts > 1)):
+                raise ValueError("Cannot flatten overlapping 3D mask where cells belong to multiple regions")
+        if n_reg == 0:
+            out = np.full(mask_3D.spatial_shape, fill_val, dtype=out_dtype)
+        elif req_dtype == "int32":
+            out = _rs.bitmask_to_2d_i32(mask_3D._data, reg_numbers, fill_value=int(eff_fill))
+        elif req_dtype == "int16":
+            out = _rs.bitmask_to_2d_i32(mask_3D._data, reg_numbers, fill_value=int(eff_fill)).astype(
+                np.int16, copy=False
+            )
+        else:
+            pos_2d = _rs.bitmask_to_2d_i32(mask_3D._data, list(range(n_reg)), fill_value=-1)
+            out = np.full(mask_3D.spatial_shape, fill_val, dtype=out_dtype)
+            hit = pos_2d >= 0
+            if bool(np.any(hit)):
+                out[hit] = reg_vals[pos_2d[hit]]
+
+    if want_xr and grid is not None:
+        xr = _require_xarray()
+        eff_flag: str | None = None
+        if flag == "abbrevs" and abbrevs is not None:
+            eff_flag = "abbrevs"
+        elif flag == "names" and names is not None:
+            eff_flag = "names"
+        eff_name = get_options()["mask_2d_name"] if name is None else name
+        return _wrap_2d_mask_xarray(
+            xr,
+            out,
+            grid,
+            numbers=reg_numbers,
+            abbrevs=abbrevs or [],
+            names=names or [],
+            flag=eff_flag,
+            name=eff_name,
+            fill_value=None if req_dtype in ("float64", "str") else eff_fill,
+        )
+    return out
+
+
 def flatten_3D_mask(
     mask_3D: Any,
     *,
@@ -9705,6 +9878,15 @@ def flatten_3D_mask(
     name: str | None = None,
 ) -> Any:
     """Flatten a 3D ``(..., region, ...)`` boolean mask into a 2D integer/float/str mask."""
+    if isinstance(mask_3D, (BitpackedMask3D, SparseMask3D, _rs.SparseMask3D)):
+        return _flatten_compact_3d_mask(
+            mask_3D,
+            dtype=dtype,
+            fill_value=fill_value,
+            flag=flag,
+            name=name,
+        )
+
     is_xr = is_xarray_object(mask_3D)
     is_lazy = is_dask_collection(mask_3D)
     raw_data = mask_3D.data if is_xr else mask_3D
@@ -9732,9 +9914,6 @@ def flatten_3D_mask(
         reg_nums_arr = np.arange(shape[region_axis], dtype=np.int64)
     reg_numbers = [int(n) for n in reg_nums_arr]
 
-    req_dtype, eff_fill = _normalize_mask_dtype(dtype, reg_numbers, fill_value)
-    is_str_dtype = req_dtype == "str"
-
     abbrevs: list[str] | None = (
         [str(x) for x in np.asarray(mask_3D.coords["abbrevs"].values)]
         if (is_xr and "abbrevs" in mask_3D.coords)
@@ -9746,29 +9925,9 @@ def flatten_3D_mask(
         else None
     )
 
-    if flag is not None and flag not in ("abbrevs", "names"):
-        raise ValueError(f"flag must be 'abbrevs', 'names', or None; got {flag!r}")
-
-    if is_str_dtype:
-        if flag == "names" and names is not None:
-            str_labels = names
-        elif flag in ("abbrevs", None) and abbrevs is not None:
-            str_labels = abbrevs
-        elif names is not None:
-            str_labels = names
-        else:
-            str_labels = [str(n) for n in reg_numbers]
-        reg_vals: NDArray[Any] = np.asarray(str_labels, dtype=np.str_)
-        out_dtype: Any = reg_vals.dtype if reg_vals.size > 0 else np.dtype("<U1")
-        fill_val: Any = ""
-    elif req_dtype == "float64":
-        reg_vals = np.asarray(reg_numbers, dtype=np.float64)
-        out_dtype = np.float64
-        fill_val = np.nan
-    else:
-        out_dtype = np.int32 if req_dtype == "int32" else np.int16
-        reg_vals = np.asarray(reg_numbers, dtype=out_dtype)
-        fill_val = out_dtype(eff_fill)
+    req_dtype, eff_fill, is_str_dtype, reg_vals, out_dtype, fill_val = _resolve_flatten_spec(
+        reg_numbers, abbrevs, names, dtype=dtype, fill_value=fill_value, flag=flag
+    )
 
     if is_lazy:
         da = import_optional_dependency("dask.array", feature="lazy Dask flatten_3D_mask")
@@ -10300,6 +10459,304 @@ class BitpackedMask3D:
             f"<regionmaskx.BitpackedMask3D regions={self._n_regions} "
             f"spatial_shape={self.spatial_shape} packed_shape={self.packed_shape} "
             f"ratio={self.compression_ratio:.2f}x>"
+        )
+
+
+class SparseMask3D:
+    """Metadata-aware CSR sparse 3D ``(region, lat, lon)`` mask wrapper.
+
+    Wraps the Rust ``PySparseMask3D`` CSR buffer with region ``numbers``, ``abbrevs``,
+    ``names``, spatial ``grid`` coordinates, ``drop=True`` active-row filtering,
+    and full interoperability with ``xarray.DataArray`` reductions, ``to_dense()``,
+    ``to_2d()``, ``flatten_3D_mask()``, and ``plot_3D_mask()``.
+    """
+
+    __slots__ = (
+        "_inner",
+        "_active_rows",
+        "_numbers",
+        "_abbrevs",
+        "_names",
+        "_grid",
+        "_is_xarray",
+    )
+
+    def __init__(
+        self,
+        inner: _rs.SparseMask3D,
+        *,
+        active_rows: Sequence[int] | None = None,
+        numbers: Sequence[int] | None = None,
+        abbrevs: Sequence[str] | None = None,
+        names: Sequence[str] | None = None,
+        grid: GridCoords | None = None,
+        is_xarray: bool = False,
+    ) -> None:
+        raw_n = int(inner.n_regions)
+        if active_rows is not None:
+            rows = [int(r) for r in active_rows]
+            for r in rows:
+                if r < 0 or r >= raw_n:
+                    raise ValueError(f"active row index {r} out of range for inner n_regions={raw_n}")
+            if len(rows) == raw_n and rows == list(range(raw_n)):
+                self._active_rows: list[int] | None = None
+            else:
+                kept = set(rows)
+                raw_indptr = inner.indptr
+                for r in range(raw_n):
+                    if r not in kept and int(raw_indptr[r]) != int(raw_indptr[r + 1]):
+                        raise ValueError(
+                            f"Cannot drop non-empty CSR row {r} without re-indexing sparse buffers"
+                        )
+                self._active_rows = rows
+            n_reg = len(rows)
+        else:
+            self._active_rows = None
+            n_reg = raw_n
+
+        self._inner = inner
+        self._numbers = list(range(n_reg)) if numbers is None else [int(v) for v in numbers]
+        self._abbrevs = [f"r{n}" for n in self._numbers] if abbrevs is None else [str(v) for v in abbrevs]
+        self._names = [f"Region{n}" for n in self._numbers] if names is None else [str(v) for v in names]
+        if len(self._numbers) != n_reg or len(self._abbrevs) != n_reg or len(self._names) != n_reg:
+            raise ValueError("numbers, abbrevs, and names must match n_regions")
+        self._grid = grid
+        self._is_xarray = bool(is_xarray)
+
+    @property
+    def n_regions(self) -> int:
+        return len(self._numbers)
+
+    @property
+    def n_lat(self) -> int:
+        return int(self._inner.n_lat)
+
+    @property
+    def n_lon(self) -> int:
+        return int(self._inner.n_lon)
+
+    @property
+    def nnz(self) -> int:
+        return int(self._inner.nnz)
+
+    @property
+    def is_fractional(self) -> bool:
+        return bool(self._inner.is_fractional)
+
+    @property
+    def indptr(self) -> NDArray[np.uintp]:
+        raw_indptr = self._inner.indptr
+        if self._active_rows is None:
+            return raw_indptr
+        out = np.empty(len(self._active_rows) + 1, dtype=raw_indptr.dtype)
+        out[0] = 0
+        for i, r in enumerate(self._active_rows):
+            out[i + 1] = raw_indptr[r + 1]
+        return out
+
+    @property
+    def cell_indices(self) -> NDArray[np.uint32]:
+        return self._inner.cell_indices
+
+    @property
+    def weights(self) -> NDArray[np.float32] | None:
+        return self._inner.weights
+
+    @property
+    def spatial_shape(self) -> tuple[int, int]:
+        return (self.n_lat, self.n_lon)
+
+    @property
+    def shape(self) -> tuple[int, int, int]:
+        return (self.n_regions, self.n_lat, self.n_lon)
+
+    @property
+    def numbers(self) -> list[int]:
+        return list(self._numbers)
+
+    @property
+    def abbrevs(self) -> list[str]:
+        return list(self._abbrevs)
+
+    @property
+    def names(self) -> list[str]:
+        return list(self._names)
+
+    def __len__(self) -> int:
+        return self.n_regions
+
+    def _want_xarray(self, as_xarray: bool | None) -> bool:
+        return self._is_xarray if as_xarray is None else bool(as_xarray)
+
+    def to_dense_bool(self) -> NDArray[np.bool_]:
+        """Materialize a dense ``(n_regions, n_lat, n_lon)`` ``bool`` NumPy array."""
+        if self._active_rows is None:
+            return self._inner.to_dense_bool()
+        n_reg = self.n_regions
+        n_lat = self.n_lat
+        n_lon = self.n_lon
+        out = np.zeros((n_reg, n_lat * n_lon), dtype=np.bool_)
+        indptr = self.indptr
+        cells = self._inner.cell_indices
+        for i in range(n_reg):
+            s, e = int(indptr[i]), int(indptr[i + 1])
+            if s < e:
+                out[i, cells[s:e]] = True
+        return out.reshape((n_reg, n_lat, n_lon))
+
+    def to_dense_frac(self) -> NDArray[np.float32]:
+        """Materialize a dense ``(n_regions, n_lat, n_lon)`` ``float32`` NumPy array."""
+        if self._active_rows is None:
+            return self._inner.to_dense_frac()
+        n_reg = self.n_regions
+        n_lat = self.n_lat
+        n_lon = self.n_lon
+        out = np.zeros((n_reg, n_lat * n_lon), dtype=np.float32)
+        indptr = self.indptr
+        cells = self._inner.cell_indices
+        wts = self._inner.weights
+        for i in range(n_reg):
+            s, e = int(indptr[i]), int(indptr[i + 1])
+            if s < e:
+                out[i, cells[s:e]] = wts[s:e] if wts is not None else 1.0
+        return out.reshape((n_reg, n_lat, n_lon))
+
+    def to_dense(
+        self,
+        as_xarray: bool | None = None,
+        index_coords: bool = False,
+    ) -> Any:
+        """Materialize a dense 3D boolean or fractional mask (NumPy or ``xarray.DataArray``)."""
+        arr: NDArray[Any] = self.to_dense_frac() if self.is_fractional else self.to_dense_bool()
+        if self._want_xarray(as_xarray) and self._grid is not None:
+            xr = _try_import_xarray()
+            if xr is not None:
+                return _wrap_3d_mask_xarray(
+                    xr,
+                    arr,
+                    self._grid,
+                    numbers=self._numbers,
+                    abbrevs=self._abbrevs,
+                    names=self._names,
+                    index_coords=index_coords,
+                )
+        return arr
+
+    def to_2d(
+        self,
+        fill_value: int = -1,
+        as_xarray: bool | None = None,
+    ) -> Any:
+        """Flatten a boolean sparse mask to a 2D ``int32`` region-number mask."""
+        if self.is_fractional:
+            raise ValueError(
+                "Cannot convert a fractional SparseMask3D to a 2D integer region mask; "
+                "use a boolean SparseMask3D instead"
+            )
+        n_lat = self.n_lat
+        n_lon = self.n_lon
+        arr = np.full(n_lat * n_lon, int(fill_value), dtype=np.int32)
+        indptr = self.indptr
+        cells = self._inner.cell_indices
+        for i, num in enumerate(self._numbers):
+            s, e = int(indptr[i]), int(indptr[i + 1])
+            if s < e:
+                arr[cells[s:e]] = num
+        arr2d = arr.reshape((n_lat, n_lon))
+        if self._want_xarray(as_xarray) and self._grid is not None:
+            xr = _try_import_xarray()
+            if xr is not None:
+                return _wrap_2d_mask_xarray(
+                    xr,
+                    arr2d,
+                    self._grid,
+                    numbers=self._numbers,
+                    abbrevs=self._abbrevs,
+                    names=self._names,
+                    flag="abbrevs",
+                    name=str(get_options().get("mask_2d_name", "mask")),
+                    fill_value=int(fill_value),
+                )
+        return arr2d
+
+    def reduce(
+        self,
+        data: Any,
+        weights: Any = None,
+        kind: str = "mean",
+        ddof: int = 0,
+        q: float | None = None,
+        parallel: bool = True,
+        *,
+        index_coords: bool = False,
+    ) -> Any:
+        """Reduce NumPy or ``xarray.DataArray`` data directly over sparse CSR cells."""
+        weights_np: Any = weights
+        if weights is not None and is_xarray_object(weights):
+            if self._grid is not None and all(d in weights.dims for d in self._grid.dims):
+                w_ordered, _ = _order_xarray_for_grid(weights, self._grid)
+                weights_np = _coerce_reduction_array(w_ordered.values)
+            else:
+                weights_np = _coerce_reduction_array(weights.values)
+
+        if is_xarray_object(data):
+            if self._grid is not None and all(d in data.dims for d in self._grid.dims):
+                da_ordered, lead_dims = _order_xarray_for_grid(data, self._grid)
+            elif data.ndim >= 2 and tuple(data.shape[-2:]) == (self.n_lat, self.n_lon):
+                da_ordered = data
+                lead_dims = tuple(str(d) for d in data.dims[:-2])
+            elif self._grid is not None:
+                da_ordered, lead_dims = _order_xarray_for_grid(data, self._grid)
+            else:
+                raise ValueError(
+                    f"data shape {tuple(int(s) for s in data.shape)} must end with {(self.n_lat, self.n_lon)}"
+                )
+            arr_np = _coerce_reduction_array(da_ordered.values)
+            out = self._inner.reduce(
+                arr_np,
+                weights=weights_np,
+                kind=kind,
+                ddof=ddof,
+                q=q,
+                parallel=parallel,
+            )
+            if self._active_rows is not None:
+                out = np.ascontiguousarray(out[..., self._active_rows])
+            xr = _require_xarray()
+            lead_coords = {
+                cname: cval
+                for cname, cval in da_ordered.coords.items()
+                if all(d in lead_dims for d in cval.dims)
+            }
+            lead_coords["region"] = ("region", np.asarray(self._numbers, dtype=np.int64))
+            lead_coords["abbrevs"] = ("region", np.asarray(self._abbrevs))
+            lead_coords["names"] = ("region", np.asarray(self._names))
+            da_out = xr.DataArray(
+                out,
+                dims=(*lead_dims, "region"),
+                coords=lead_coords,
+                name=getattr(data, "name", None),
+                attrs=dict(getattr(data, "attrs", {})),
+            )
+            return set_region_indexes(da_out) if index_coords else da_out
+
+        out = self._inner.reduce(
+            data,
+            weights=weights_np,
+            kind=kind,
+            ddof=ddof,
+            q=q,
+            parallel=parallel,
+        )
+        if self._active_rows is not None:
+            out = np.ascontiguousarray(out[..., self._active_rows])
+        return out
+
+    def __repr__(self) -> str:
+        kind = "fractional" if self.is_fractional else "bool"
+        return (
+            f"<regionmaskx.SparseMask3D regions={self.n_regions} "
+            f"spatial_shape={self.spatial_shape} nnz={self.nnz} kind={kind}>"
         )
 
 

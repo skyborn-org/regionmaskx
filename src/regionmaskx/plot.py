@@ -500,11 +500,18 @@ def plot_3D_mask(mask_3D: Any, *, ax: Any = None, **kwargs: Any) -> Any:
     flat = flatten_3D_mask(mask_3D, dtype="float64")
     if hasattr(flat, "plot"):
         return flat.plot(ax=ax, **kwargs)
+    flat_arr = np.asarray(flat)
+    if flat_arr.ndim < 2:
+        raise ValueError(
+            f"plot_3D_mask requires a 2D spatial grid after flattening, got {flat_arr.ndim}D "
+            f"array with shape {flat_arr.shape}. 1D unstructured or HEALPix NumPy masks cannot be "
+            "plotted with imshow; pass an xarray.DataArray or plot the flattened mask manually."
+        )
     plt = import_optional_dependency("matplotlib.pyplot", feature="plot_3D_mask()", extra="plot")
 
     if ax is None:
         _, ax = plt.subplots()
-    return ax.imshow(flat, origin="lower", **kwargs)
+    return ax.imshow(flat_arr, origin="lower", **kwargs)
 
 
 def _finite_float(value: Any, name: str) -> float:
