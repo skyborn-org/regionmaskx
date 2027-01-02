@@ -12,11 +12,11 @@ use regionmaskx_core::{
     bitpacked_any, bitpacked_count, bitpacked_to_2d_i32, bitpacked_to_u64,
     curvilinear_quad_areas_km2, fill_coastal_halo_f32, fill_coastal_halo_f64, gcj02_to_wgs84,
     healpix_cell_area_km2, infer_curvilinear_bounds, pack_bool_3d, polygonize_2d_mask,
-    read_fgb_bytes, rectilinear_cell_areas_km2, reduce_cell_samples, unpack_bitpacked_3d,
-    unpack_bitpacked_region, wgs84_to_gcj02, write_fgb_polygons, AreaMode, BBox, CoreError,
-    EdgeRule, FgbPropValue, MaskOptions, MomentAccum, PoleMode, PolygonPart, PreparedRegions,
-    ReductionKind, ReductionPlan, RegionArena, RegionArenaBuilder, RegionRecord, RingMeta,
-    EARTH_RADIUS_KM,
+    polygonize_2d_mask_to_arena, read_fgb_bytes, rectilinear_cell_areas_km2, reduce_cell_samples,
+    unpack_bitpacked_3d, unpack_bitpacked_region, wgs84_to_gcj02, write_fgb_polygons, AreaMode,
+    BBox, CoreError, EdgeRule, FgbPropValue, MaskOptions, MomentAccum, PoleMode, PolygonPart,
+    PreparedRegions, ReductionKind, ReductionPlan, RegionArena, RegionArenaBuilder, RegionRecord,
+    RingMeta, EARTH_RADIUS_KM,
 };
 
 fn build_box_regions(boxes: &[(i32, &str, BBox)]) -> PreparedRegions {
@@ -7288,4 +7288,245 @@ fn test_polar_cap_seam_crossing_holes_exact_zero_and_parity() {
             assert_eq!(v, 0.0, "{label}: cell {i} inside hole got frac={v}");
         }
     }
+}
+
+#[test]
+fn test_polygonize_rtree_nested_rings_and_concave_touching_bboxes() {
+    // Grid: 24 rows x 40 cols, all exteriors belong to label 1 (> 16 exteriors to trigger R-tree).
+    // 1) Nested rings (rows 1..14, cols 1..14):
+    //    - Outer continent (13x13) with an 11x11 lake hole (rows 2..13, cols 2..13)
+    //    - Inner island inside the lake (7x7: rows 4..11, cols 4..11)
+    //      with a 3x3 pond hole (rows 6..9, cols 6..9)
+    //    - Tiny 1x1 islet inside the pond at (7, 7)
+    // 2) Concave U-shaped exterior whose AABB encloses a hole belonging to a LARGER exterior:
+    //    - U-shaped island (smaller area, rows 1..7, cols 16..25):
+    //      bottom bar at row 1 (cols 16..25), left wall at col 16 (rows 1..7),
+    //      right wall at col 24 (rows 1..7). AABB is x in [16, 25], y in [1, 7], area = 19.
+    //    - Larger peninsula continent (rows 3..13, cols 18..23 connected to rows 8..13, cols 16..25)
+    //      extending into the U-shape's bay, with a 1x1 hole at (5, 20) strictly inside the
+    //      U-shape's AABB! Because the U-shape has smaller area, the R-tree returns both and
+    //      tests the U-shape first; point_in_ring must reject it and assign the hole to the
+    //      larger peninsula continent.
+    // 3) 20 extra 1x1 islands in rows 16..23 so total exteriors = 3 + 2 + 20 = 25 > 16.
+    let n_lat = 24usize;
+    let n_lon = 40usize;
+    let mut mask = vec![-1_i32; n_lat * n_lon];
+
+    // 1) Nested continent -> lake -> island -> pond -> islet
+    for r in 1..14 {
+        for c in 1..14 {
+            mask[r * n_lon + c] = 1;
+        }
+    }
+    for r in 2..13 {
+        for c in 2..13 {
+            mask[r * n_lon + c] = -1;
+        }
+    }
+    for r in 4..11 {
+        for c in 4..11 {
+            mask[r * n_lon + c] = 1;
+        }
+    }
+    for r in 6..9 {
+        for c in 6..9 {
+            mask[r * n_lon + c] = -1;
+        }
+    }
+    mask[7 * n_lon + 7] = 1;
+
+    // 2a) Concave U-shaped island (area = 9 + 5 + 5 = 19 cells)
+    for c in 16..25 {
+        mask[1 * n_lon + c] = 1;
+    }
+    for r in 2..7 {
+        mask[r * n_lon + 16] = 1;
+        mask[r * n_lon + 24] = 1;
+    }
+
+    // 2b) Larger peninsula continent (area > 19) dipping into the U-shape's bay, with hole at (5, 20)
+    for r in 8..14 {
+        for c in 16..26 {
+            mask[r * n_lon + c] = 1;
+        }
+    }
+    for r in 3..8 {
+        for c in 18..23 {
+            mask[r * n_lon + c] = 1;
+        }
+    }
+    mask[5 * n_lon + 20] = -1;
+
+    // 3) 20 extra isolated 1x1 islands (2 rows x 10 cols, spaced by 2 cells)
+    for i in 0..20 {
+        let r = 16 + (i / 10) * 3;
+        let c = 1 + (i % 10) * 3;
+        mask[r * n_lon + c] = 1;
+    }
+
+    let lon: Vec<f64> = (0..n_lon).map(|c| c as f64 + 0.5).collect();
+    let lat: Vec<f64> = (0..n_lat).map(|r| r as f64 + 0.5).collect();
+    let lon_edges = infer_cell_edges(&lon, None).unwrap();
+    let lat_edges = infer_cell_edges(&lat, None).unwrap();
+
+    let (labels, arena) =
+        polygonize_2d_mask_to_arena(&mask, (n_lat, n_lon), &lon_edges, &lat_edges, -1, None)
+            .unwrap();
+    assert_eq!(labels, vec![1]);
+    // 25 exteriors total: 20 tiny islands + 1 islet + 1 U-shape + 1 inner island + 1 peninsula + 1 outer continent
+    assert_eq!(arena.parts.len(), 25);
+    // 3 holes total: outer lake (on outer continent), inner pond (on inner island), bay hole (on peninsula)
+    assert_eq!(arena.rings.len(), 28);
+
+    // Check per-part hole counts: exactly 3 parts have 1 hole each, and 22 parts have 0 holes.
+    let mut hole_counts: Vec<u32> = arena
+        .parts
+        .iter()
+        .map(|p| p.ring_count.saturating_sub(1))
+        .collect();
+    hole_counts.sort_unstable();
+    let mut expected_holes = vec![0u32; 22];
+    expected_holes.extend([1u32, 1, 1]);
+    assert_eq!(hole_counts, expected_holes);
+
+    // Roundtrip rasterization must reproduce the original mask cell-for-cell.
+    let prepared = PreparedRegions::new(arena).unwrap();
+    let remask = prepared
+        .mask_rectilinear_i32(&lon, &lat, MaskOptions::default())
+        .unwrap();
+    let expected_mapped: Vec<i32> = mask.iter().map(|&v| if v == -1 { -1 } else { 0 }).collect();
+    assert_eq!(remask, expected_mapped);
+
+    // Optional simplification path also succeeds and preserves valid hole assignments.
+    let (labels_simp, simp_arena) = polygonize_2d_mask_to_arena(
+        &mask,
+        (n_lat, n_lon),
+        &lon_edges,
+        &lat_edges,
+        -1,
+        Some(0.05),
+    )
+    .unwrap();
+    assert_eq!(labels_simp, vec![1]);
+    assert_eq!(simp_arena.parts.len(), 25);
+    assert_eq!(simp_arena.rings.len(), 28);
+}
+
+#[test]
+fn test_polygonize_zero_holes_small_and_large() {
+    for &n_islands in &[5usize, 25usize] {
+        let n_lat = 4usize;
+        let n_lon = n_islands * 2 + 1;
+        let mut mask = vec![-1_i32; n_lat * n_lon];
+        for i in 0..n_islands {
+            mask[1 * n_lon + (i * 2 + 1)] = 7;
+        }
+        let lon: Vec<f64> = (0..n_lon).map(|c| c as f64 + 0.5).collect();
+        let lat: Vec<f64> = (0..n_lat).map(|r| r as f64 + 0.5).collect();
+        let lon_edges = infer_cell_edges(&lon, None).unwrap();
+        let lat_edges = infer_cell_edges(&lat, None).unwrap();
+
+        let (labels, arena) =
+            polygonize_2d_mask_to_arena(&mask, (n_lat, n_lon), &lon_edges, &lat_edges, -1, None)
+                .unwrap();
+        assert_eq!(labels, vec![7]);
+        assert_eq!(arena.parts.len(), n_islands);
+        assert_eq!(arena.rings.len(), n_islands);
+
+        let prepared = PreparedRegions::new(arena).unwrap();
+        let remask = prepared
+            .mask_rectilinear_i32(&lon, &lat, MaskOptions::default())
+            .unwrap();
+        let expected_mapped: Vec<i32> =
+            mask.iter().map(|&v| if v == -1 { -1 } else { 0 }).collect();
+        assert_eq!(remask, expected_mapped);
+    }
+}
+
+#[test]
+fn test_polygonize_hole_matching_scaling_no_quadratic_regression() {
+    fn build_mask(
+        n_islands: usize,
+        n_lakes: usize,
+    ) -> (Vec<i32>, (usize, usize), Vec<(f64, f64)>, Vec<(f64, f64)>) {
+        let cols_per_row = 50usize;
+        let island_rows = n_islands.div_ceil(cols_per_row);
+        let lake_rows = if n_lakes == 0 {
+            1
+        } else {
+            n_lakes.div_ceil(cols_per_row)
+        };
+        let n_lon = cols_per_row * 5 + 4;
+        let island_section_h = island_rows * 5 + 2;
+        let continent_section_h = lake_rows * 3 + 4;
+        let n_lat = island_section_h + continent_section_h;
+        let mut mask = vec![-1_i32; n_lat * n_lon];
+
+        // Jagged 6-cell islands (12 vertices each)
+        for i in 0..n_islands {
+            let r0 = (i / cols_per_row) * 5 + 1;
+            let c0 = (i % cols_per_row) * 5 + 1;
+            for (dr, dc) in [(0, 1), (1, 0), (1, 1), (1, 2), (2, 1), (2, 2)] {
+                mask[(r0 + dr) * n_lon + (c0 + dc)] = 1;
+            }
+        }
+
+        // Large continent with n_lakes interior holes
+        let cont_r0 = island_section_h + 1;
+        for r in cont_r0..(n_lat - 1) {
+            for c in 1..(n_lon - 1) {
+                mask[r * n_lon + c] = 1;
+            }
+        }
+        for i in 0..n_lakes {
+            let r = cont_r0 + 1 + (i / cols_per_row) * 3;
+            let c = 2 + (i % cols_per_row) * 3;
+            mask[r * n_lon + c] = -1;
+        }
+
+        let lon_edges: Vec<(f64, f64)> = (0..n_lon).map(|c| (c as f64, (c + 1) as f64)).collect();
+        let lat_edges: Vec<(f64, f64)> = (0..n_lat).map(|r| (r as f64, (r + 1) as f64)).collect();
+        (mask, (n_lat, n_lon), lon_edges, lat_edges)
+    }
+
+    let n = 1_500usize;
+    let (mask_no_lakes, shape0, lon0, lat0) = build_mask(n, 0);
+    let (mask_lakes, shape1, lon1, lat1) = build_mask(n, n);
+
+    let t0 = std::time::Instant::now();
+    let (labels0, arena0) =
+        polygonize_2d_mask_to_arena(&mask_no_lakes, shape0, &lon0, &lat0, -1, None).unwrap();
+    let elapsed_no_lakes = t0.elapsed().as_secs_f64();
+
+    let t1 = std::time::Instant::now();
+    let (labels1, arena1) =
+        polygonize_2d_mask_to_arena(&mask_lakes, shape1, &lon1, &lat1, -1, None).unwrap();
+    let elapsed_with_lakes = t1.elapsed().as_secs_f64();
+
+    assert_eq!(labels0, vec![1]);
+    assert_eq!(arena0.parts.len(), n + 1);
+    assert_eq!(arena0.rings.len(), n + 1);
+
+    assert_eq!(labels1, vec![1]);
+    assert_eq!(arena1.parts.len(), n + 1);
+    assert_eq!(arena1.rings.len(), n + 1 + n);
+
+    // Every lake must be assigned to the single largest (continent) part.
+    let continent_holes = arena1
+        .parts
+        .last()
+        .map(|p| p.ring_count.saturating_sub(1))
+        .unwrap_or(0);
+    assert_eq!(continent_holes as usize, n);
+    for p in &arena1.parts[..n] {
+        assert_eq!(p.ring_count, 1);
+    }
+
+    // With R-tree hole matching, adding n lakes increases runtime by ~1.5x (tracing + indexing),
+    // whereas unindexed quadratic hole matching takes > 4x-6x.
+    let ratio = elapsed_with_lakes / elapsed_no_lakes.max(1e-6);
+    assert!(
+        ratio < 3.5,
+        "hole matching regressed toward quadratic scaling: no_lakes={elapsed_no_lakes:.4}s, with_lakes={elapsed_with_lakes:.4}s, ratio={ratio:.2}x"
+    );
 }

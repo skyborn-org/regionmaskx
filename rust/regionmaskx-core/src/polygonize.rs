@@ -2,8 +2,41 @@
 
 use std::collections::HashMap;
 
+use rstar::{Envelope, PointDistance, RTree, RTreeObject, AABB};
+
 use crate::geometry::{PolygonPartInput, RegionArenaBuilder};
 use crate::{CoreError, PreparedRegions, RegionArena};
+
+/// Minimum exterior ring count before building an `rstar::RTree` for hole matching.
+const HOLE_RTREE_EXTERIOR_THRESHOLD: usize = 16;
+
+#[derive(Clone, Copy)]
+struct IndexedExterior {
+    ext_idx: usize,
+    area2: f64,
+    bbox: AABB<[f64; 2]>,
+}
+
+impl RTreeObject for IndexedExterior {
+    type Envelope = AABB<[f64; 2]>;
+
+    #[inline]
+    fn envelope(&self) -> Self::Envelope {
+        self.bbox
+    }
+}
+
+impl PointDistance for IndexedExterior {
+    #[inline]
+    fn distance_2(&self, point: &[f64; 2]) -> f64 {
+        self.bbox.distance_2(point)
+    }
+
+    #[inline]
+    fn contains_point(&self, point: &[f64; 2]) -> bool {
+        self.bbox.contains_point(point)
+    }
+}
 
 /// Traces closed boundaries from a discrete 2D `i32` region label grid into a [`RegionArena`].
 ///
@@ -269,22 +302,58 @@ pub fn polygonize_2d_mask_to_arena(
             }
         }
 
+        if exteriors.is_empty() {
+            continue;
+        }
+
         // Assign each hole ring to its smallest enclosing exterior ring.
         exteriors.sort_by(|a, b| a.1.total_cmp(&b.1));
         let mut part_holes: Vec<Vec<Vec<(f64, f64)>>> = vec![Vec::new(); exteriors.len()];
-        for h in holes {
-            if let Some(test_pt) = ring_test_point(&h) {
-                for (e_idx, (ext, _)) in exteriors.iter().enumerate() {
-                    if point_in_ring(test_pt.0, test_pt.1, ext) {
-                        part_holes[e_idx].push(h);
-                        break;
+        if !holes.is_empty() {
+            if exteriors.len() <= HOLE_RTREE_EXTERIOR_THRESHOLD {
+                for h in holes {
+                    if let Some(test_pt) = ring_test_point(&h) {
+                        for (e_idx, (ext, _)) in exteriors.iter().enumerate() {
+                            if point_in_ring(test_pt.0, test_pt.1, ext) {
+                                part_holes[e_idx].push(h);
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else {
+                let entries: Vec<IndexedExterior> = exteriors
+                    .iter()
+                    .enumerate()
+                    .map(|(ext_idx, (ext, area2))| IndexedExterior {
+                        ext_idx,
+                        area2: *area2,
+                        bbox: ring_aabb(ext),
+                    })
+                    .collect();
+                let tree = RTree::bulk_load(entries);
+                let mut candidates: Vec<(usize, f64)> = Vec::new();
+                for h in holes {
+                    if let Some(test_pt) = ring_test_point(&h) {
+                        candidates.clear();
+                        candidates.extend(
+                            tree.locate_all_at_point([test_pt.0, test_pt.1])
+                                .map(|entry| (entry.ext_idx, entry.area2)),
+                        );
+                        if candidates.len() > 1 {
+                            candidates.sort_unstable_by(|a, b| {
+                                a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0))
+                            });
+                        }
+                        for &(e_idx, _) in &candidates {
+                            if point_in_ring(test_pt.0, test_pt.1, &exteriors[e_idx].0) {
+                                part_holes[e_idx].push(h);
+                                break;
+                            }
+                        }
                     }
                 }
             }
-        }
-
-        if exteriors.is_empty() {
-            continue;
         }
         type PartCoords = (Vec<f64>, Vec<f64>, Vec<(Vec<f64>, Vec<f64>)>);
         let part_storage: Vec<PartCoords> = exteriors
@@ -347,6 +416,30 @@ fn signed_area_2(ring: &[(f64, f64)]) -> f64 {
         sum += w[0].0 * w[1].1 - w[1].0 * w[0].1;
     }
     sum
+}
+
+#[inline]
+fn ring_aabb(ring: &[(f64, f64)]) -> AABB<[f64; 2]> {
+    let Some(&(x0, y0)) = ring.first() else {
+        return AABB::from_corners([0.0, 0.0], [0.0, 0.0]);
+    };
+    let mut min_x = x0;
+    let mut max_x = x0;
+    let mut min_y = y0;
+    let mut max_y = y0;
+    for &(x, y) in &ring[1..] {
+        if x < min_x {
+            min_x = x;
+        } else if x > max_x {
+            max_x = x;
+        }
+        if y < min_y {
+            min_y = y;
+        } else if y > max_y {
+            max_y = y;
+        }
+    }
+    AABB::from_corners([min_x, min_y], [max_x, max_y])
 }
 
 #[inline]
