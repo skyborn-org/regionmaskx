@@ -8,6 +8,7 @@ pub mod fractional;
 pub mod geometry;
 pub mod healpix;
 mod overlap;
+pub mod parallel;
 pub mod points;
 pub mod polygonize;
 pub mod reduce;

@@ -220,7 +220,7 @@ jobs:
           built_tags = set()
           for whl in whls:
               assert fnmatch.fnmatch(whl.name, wheel_glob), f"Unexpected wheel tag: {whl.name}"
-              assert whl.stat().st_size <= 5242880, f"Wheel exceeds 5.0 MiB: {whl.name} ({whl.stat().st_size} bytes)"
+              assert whl.stat().st_size <= 4194304, f"Wheel exceeds 4.0 MiB: {whl.name} ({whl.stat().st_size} bytes)"
               parts = whl.name.split("-")
               built_tags.add(f"{parts[2]}-{parts[3]}")
               with zipfile.ZipFile(whl) as zf:
@@ -244,6 +244,12 @@ jobs:
           if ldd "$SO" | grep -iE "lib(gdal|geos|proj|sqlite|curl|zstd)"; then
             exit 1
           fi
+          python -B tools/profile_rust_symbols.py \
+            --so "$SO" \
+            --wheel "$WHL" \
+            --max-rayon-syms 120 \
+            --max-wheel-bytes 4194304 \
+            --summary "$GITHUB_STEP_SUMMARY"
           python -B - <<'PY'
           import sys
           import numpy as np
@@ -345,7 +351,7 @@ jobs:
           built_tags = set()
           for whl in whls:
               assert fnmatch.fnmatch(whl.name, plat_glob), f"Unexpected wheel tag for {target}: {whl.name}"
-              assert whl.stat().st_size <= 5242880, f"Wheel exceeds 5.0 MiB: {whl.name} ({whl.stat().st_size} bytes)"
+              assert whl.stat().st_size <= 4194304, f"Wheel exceeds 4.0 MiB: {whl.name} ({whl.stat().st_size} bytes)"
               parts = whl.name.split("-")
               built_tags.add(f"{parts[2]}-{parts[3]}")
               with zipfile.ZipFile(whl) as zf:
@@ -453,7 +459,7 @@ jobs:
           built_tags = set()
           for whl in whls:
               assert fnmatch.fnmatch(whl.name, "*win_amd64.whl"), f"Unexpected wheel tag: {whl.name}"
-              assert whl.stat().st_size <= 5242880, f"Wheel exceeds 5.0 MiB: {whl.name} ({whl.stat().st_size} bytes)"
+              assert whl.stat().st_size <= 4194304, f"Wheel exceeds 4.0 MiB: {whl.name} ({whl.stat().st_size} bytes)"
               parts = whl.name.split("-")
               built_tags.add(f"{parts[2]}-{parts[3]}")
               with zipfile.ZipFile(whl) as zf:

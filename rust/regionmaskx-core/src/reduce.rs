@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::f64::consts::PI;
 
-use rayon::prelude::*;
+use crate::parallel;
 
 use crate::fractional::{
     curvi_quad_vertices, mask_rectilinear_3d_sparse_frac,
@@ -810,7 +810,9 @@ impl ReductionPlan {
         };
 
         let per_region: Vec<(Vec<u32>, Vec<f64>)> = if n_regions >= 4 && expected_len >= 16_384 {
-            mask.par_chunks_exact(n_cells).map(eval_plane).collect()
+            parallel::par_map_collect(n_regions, |r| {
+                eval_plane(&mask[r * n_cells..(r + 1) * n_cells])
+            })
         } else {
             mask.chunks_exact(n_cells).map(eval_plane).collect()
         };
@@ -951,7 +953,7 @@ impl ReductionPlan {
         };
 
         let per_region: Vec<(Vec<u32>, Vec<f64>)> = if n_regions >= 4 && expected_len >= 16_384 {
-            (0..n_regions).into_par_iter().map(eval_region).collect()
+            parallel::par_map_collect(n_regions, eval_region)
         } else {
             (0..n_regions).map(eval_region).collect()
         };
@@ -1249,7 +1251,7 @@ impl ReductionPlan {
         };
 
         let chunk_hits: Vec<Vec<(u32, u32, f64)>> = if opts.parallel && n_cells >= 4096 {
-            (0..n_chunks).into_par_iter().map(eval_chunk).collect()
+            parallel::par_map_collect(n_chunks, eval_chunk)
         } else {
             (0..n_chunks).map(eval_chunk).collect()
         };
@@ -1454,10 +1456,7 @@ impl ReductionPlan {
         };
 
         let strip_hits: Vec<Vec<(u32, u32, f64)>> = if opts.parallel && n_cells >= 4096 {
-            (0..n_tile_rows)
-                .into_par_iter()
-                .map(eval_tile_row)
-                .collect()
+            parallel::par_map_collect(n_tile_rows, eval_tile_row)
         } else {
             (0..n_tile_rows).map(eval_tile_row).collect()
         };
@@ -1697,21 +1696,19 @@ impl ReductionPlan {
         };
 
         let strip_hits: Vec<Vec<(u32, u32, f64)>> = if opts.parallel && n_cells >= 4096 {
-            (0..n_tile_rows)
-                .into_par_iter()
-                .map_init(
-                    || {
-                        (
-                            Vec::<u32>::new(),
-                            Vec::<(u32, u32)>::new(),
-                            CurvilinearTileClipScratch::default(),
-                        )
-                    },
-                    |(candidates, reg_parts, clip_scratch), tr| {
-                        eval_tile_row(tr, candidates, reg_parts, clip_scratch)
-                    },
-                )
-                .collect()
+            parallel::par_map_collect_with_init(
+                n_tile_rows,
+                || {
+                    (
+                        Vec::<u32>::new(),
+                        Vec::<(u32, u32)>::new(),
+                        CurvilinearTileClipScratch::default(),
+                    )
+                },
+                |(candidates, reg_parts, clip_scratch), tr| {
+                    eval_tile_row(tr, candidates, reg_parts, clip_scratch)
+                },
+            )
         } else {
             let mut candidates = Vec::new();
             let mut reg_parts = Vec::new();
@@ -2046,24 +2043,26 @@ impl ReductionPlan {
                     return f64::NAN;
                 }
             }
+            let n_chunks = cells.len().div_ceil(REDUCE_REGION_PAR_CHUNK);
             match kind {
                 ReductionKind::Mean => {
-                    let (num, den) = cells
-                        .par_chunks(REDUCE_REGION_PAR_CHUNK)
-                        .zip(ws.par_chunks(REDUCE_REGION_PAR_CHUNK))
-                        .map(|(c_chunk, w_chunk)| {
-                            let mut n = 0.0_f64;
-                            let mut d = 0.0_f64;
-                            for (&idx, &w) in c_chunk.iter().zip(w_chunk.iter()) {
-                                let v = grid[idx as usize].to_f64();
-                                if v.is_finite() {
-                                    n += v * w;
-                                    d += w;
-                                }
+                    let partials = parallel::par_map_collect(n_chunks, |ci| {
+                        let lo = ci * REDUCE_REGION_PAR_CHUNK;
+                        let hi = (lo + REDUCE_REGION_PAR_CHUNK).min(cells.len());
+                        let mut n = 0.0_f64;
+                        let mut d = 0.0_f64;
+                        for (&idx, &w) in cells[lo..hi].iter().zip(ws[lo..hi].iter()) {
+                            let v = grid[idx as usize].to_f64();
+                            if v.is_finite() {
+                                n += v * w;
+                                d += w;
                             }
-                            (n, d)
-                        })
-                        .reduce(|| (0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
+                        }
+                        (n, d)
+                    });
+                    let (num, den) = partials
+                        .into_iter()
+                        .fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
                     if coverage_insufficient(den, total_w, need_mvf.then_some(mvf.unwrap_or(0.0))) {
                         f64::NAN
                     } else if den > 0.0 {
@@ -2073,24 +2072,25 @@ impl ReductionPlan {
                     }
                 }
                 ReductionKind::Sum => {
-                    let (sum, vw) = cells
-                        .par_chunks(REDUCE_REGION_PAR_CHUNK)
-                        .zip(ws.par_chunks(REDUCE_REGION_PAR_CHUNK))
-                        .map(|(c_chunk, w_chunk)| {
-                            let mut s = 0.0_f64;
-                            let mut d = 0.0_f64;
-                            for (&idx, &w) in c_chunk.iter().zip(w_chunk.iter()) {
-                                let v = grid[idx as usize].to_f64();
-                                if v.is_finite() {
-                                    s += v * w;
-                                    if need_mvf && w.is_finite() && w > 0.0 {
-                                        d += w;
-                                    }
+                    let partials = parallel::par_map_collect(n_chunks, |ci| {
+                        let lo = ci * REDUCE_REGION_PAR_CHUNK;
+                        let hi = (lo + REDUCE_REGION_PAR_CHUNK).min(cells.len());
+                        let mut s = 0.0_f64;
+                        let mut d = 0.0_f64;
+                        for (&idx, &w) in cells[lo..hi].iter().zip(ws[lo..hi].iter()) {
+                            let v = grid[idx as usize].to_f64();
+                            if v.is_finite() {
+                                s += v * w;
+                                if need_mvf && w.is_finite() && w > 0.0 {
+                                    d += w;
                                 }
                             }
-                            (s, d)
-                        })
-                        .reduce(|| (0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
+                        }
+                        (s, d)
+                    });
+                    let (sum, vw) = partials
+                        .into_iter()
+                        .fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
                     if need_mvf && coverage_insufficient(vw, total_w, mvf) {
                         f64::NAN
                     } else {
@@ -2098,32 +2098,33 @@ impl ReductionPlan {
                     }
                 }
                 ReductionKind::Count => {
-                    let cnt: usize = cells
-                        .par_chunks(REDUCE_REGION_PAR_CHUNK)
-                        .map(|c_chunk| {
-                            let mut c = 0usize;
-                            for &idx in c_chunk {
-                                if grid[idx as usize].to_f64().is_finite() {
-                                    c += 1;
-                                }
+                    let partials = parallel::par_map_collect(n_chunks, |ci| {
+                        let lo = ci * REDUCE_REGION_PAR_CHUNK;
+                        let hi = (lo + REDUCE_REGION_PAR_CHUNK).min(cells.len());
+                        let mut c = 0usize;
+                        for &idx in &cells[lo..hi] {
+                            if grid[idx as usize].to_f64().is_finite() {
+                                c += 1;
                             }
-                            c
-                        })
-                        .sum();
+                        }
+                        c
+                    });
+                    let cnt: usize = partials.into_iter().sum();
                     cnt as f64
                 }
                 ReductionKind::Var { ddof } | ReductionKind::Std { ddof } => {
-                    let acc = cells
-                        .par_chunks(REDUCE_REGION_PAR_CHUNK)
-                        .zip(ws.par_chunks(REDUCE_REGION_PAR_CHUNK))
-                        .map(|(c_chunk, w_chunk)| {
-                            let mut a = VarAccum::default();
-                            for (&idx, &w) in c_chunk.iter().zip(w_chunk.iter()) {
-                                a.push(grid[idx as usize].to_f64(), w);
-                            }
-                            a
-                        })
-                        .reduce(VarAccum::default, VarAccum::merge);
+                    let partials = parallel::par_map_collect(n_chunks, |ci| {
+                        let lo = ci * REDUCE_REGION_PAR_CHUNK;
+                        let hi = (lo + REDUCE_REGION_PAR_CHUNK).min(cells.len());
+                        let mut a = VarAccum::default();
+                        for (&idx, &w) in cells[lo..hi].iter().zip(ws[lo..hi].iter()) {
+                            a.push(grid[idx as usize].to_f64(), w);
+                        }
+                        a
+                    });
+                    let acc = partials
+                        .into_iter()
+                        .fold(VarAccum::default(), VarAccum::merge);
                     if need_mvf && coverage_insufficient(acc.w_sum, total_w, mvf) {
                         f64::NAN
                     } else if matches!(kind, ReductionKind::Std { .. }) {
@@ -2133,26 +2134,27 @@ impl ReductionPlan {
                     }
                 }
                 ReductionKind::Min => {
-                    let (m, vw) = cells
-                        .par_chunks(REDUCE_REGION_PAR_CHUNK)
-                        .zip(ws.par_chunks(REDUCE_REGION_PAR_CHUNK))
-                        .map(|(c_chunk, w_chunk)| {
-                            let mut local = f64::INFINITY;
-                            let mut d = 0.0_f64;
-                            for (&idx, &w) in c_chunk.iter().zip(w_chunk.iter()) {
-                                let v = grid[idx as usize].to_f64();
-                                if v.is_finite() {
-                                    if v < local {
-                                        local = v;
-                                    }
-                                    if need_mvf && w.is_finite() && w > 0.0 {
-                                        d += w;
-                                    }
+                    let partials = parallel::par_map_collect(n_chunks, |ci| {
+                        let lo = ci * REDUCE_REGION_PAR_CHUNK;
+                        let hi = (lo + REDUCE_REGION_PAR_CHUNK).min(cells.len());
+                        let mut local = f64::INFINITY;
+                        let mut d = 0.0_f64;
+                        for (&idx, &w) in cells[lo..hi].iter().zip(ws[lo..hi].iter()) {
+                            let v = grid[idx as usize].to_f64();
+                            if v.is_finite() {
+                                if v < local {
+                                    local = v;
+                                }
+                                if need_mvf && w.is_finite() && w > 0.0 {
+                                    d += w;
                                 }
                             }
-                            (local, d)
-                        })
-                        .reduce(|| (f64::INFINITY, 0.0), |a, b| (a.0.min(b.0), a.1 + b.1));
+                        }
+                        (local, d)
+                    });
+                    let (m, vw) = partials
+                        .into_iter()
+                        .fold((f64::INFINITY, 0.0), |a, b| (a.0.min(b.0), a.1 + b.1));
                     if (need_mvf && coverage_insufficient(vw, total_w, mvf)) || !m.is_finite() {
                         f64::NAN
                     } else {
@@ -2160,29 +2162,27 @@ impl ReductionPlan {
                     }
                 }
                 ReductionKind::Max => {
-                    let (m, vw) = cells
-                        .par_chunks(REDUCE_REGION_PAR_CHUNK)
-                        .zip(ws.par_chunks(REDUCE_REGION_PAR_CHUNK))
-                        .map(|(c_chunk, w_chunk)| {
-                            let mut local = f64::NEG_INFINITY;
-                            let mut d = 0.0_f64;
-                            for (&idx, &w) in c_chunk.iter().zip(w_chunk.iter()) {
-                                let v = grid[idx as usize].to_f64();
-                                if v.is_finite() {
-                                    if v > local {
-                                        local = v;
-                                    }
-                                    if need_mvf && w.is_finite() && w > 0.0 {
-                                        d += w;
-                                    }
+                    let partials = parallel::par_map_collect(n_chunks, |ci| {
+                        let lo = ci * REDUCE_REGION_PAR_CHUNK;
+                        let hi = (lo + REDUCE_REGION_PAR_CHUNK).min(cells.len());
+                        let mut local = f64::NEG_INFINITY;
+                        let mut d = 0.0_f64;
+                        for (&idx, &w) in cells[lo..hi].iter().zip(ws[lo..hi].iter()) {
+                            let v = grid[idx as usize].to_f64();
+                            if v.is_finite() {
+                                if v > local {
+                                    local = v;
+                                }
+                                if need_mvf && w.is_finite() && w > 0.0 {
+                                    d += w;
                                 }
                             }
-                            (local, d)
-                        })
-                        .reduce(
-                            || (f64::NEG_INFINITY, 0.0),
-                            |a, b| (a.0.max(b.0), a.1 + b.1),
-                        );
+                        }
+                        (local, d)
+                    });
+                    let (m, vw) = partials
+                        .into_iter()
+                        .fold((f64::NEG_INFINITY, 0.0), |a, b| (a.0.max(b.0), a.1 + b.1));
                     if (need_mvf && coverage_insufficient(vw, total_w, mvf)) || !m.is_finite() {
                         f64::NAN
                     } else {
@@ -2203,24 +2203,25 @@ impl ReductionPlan {
                     if need_mvf && coverage_insufficient(vw, total_w, mvf) {
                         f64::NAN
                     } else if scratch.len() >= REDUCE_REGION_PAR_CHUNK {
-                        scratch.par_sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                        scratch.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
                         compute_quantile_presorted(scratch, q)
                     } else {
                         compute_quantile_unsorted(scratch, q)
                     }
                 }
                 ReductionKind::Skew | ReductionKind::Kurtosis => {
-                    let acc = cells
-                        .par_chunks(REDUCE_REGION_PAR_CHUNK)
-                        .zip(ws.par_chunks(REDUCE_REGION_PAR_CHUNK))
-                        .map(|(c_chunk, w_chunk)| {
-                            let mut a = MomentAccum::default();
-                            for (&idx, &w) in c_chunk.iter().zip(w_chunk.iter()) {
-                                a.push(grid[idx as usize].to_f64(), w);
-                            }
-                            a
-                        })
-                        .reduce(MomentAccum::default, MomentAccum::merge);
+                    let partials = parallel::par_map_collect(n_chunks, |ci| {
+                        let lo = ci * REDUCE_REGION_PAR_CHUNK;
+                        let hi = (lo + REDUCE_REGION_PAR_CHUNK).min(cells.len());
+                        let mut a = MomentAccum::default();
+                        for (&idx, &w) in cells[lo..hi].iter().zip(ws[lo..hi].iter()) {
+                            a.push(grid[idx as usize].to_f64(), w);
+                        }
+                        a
+                    });
+                    let acc = partials
+                        .into_iter()
+                        .fold(MomentAccum::default(), MomentAccum::merge);
                     if need_mvf && coverage_insufficient(acc.w_sum, total_w, mvf) {
                         f64::NAN
                     } else if matches!(kind, ReductionKind::Skew) {
@@ -2230,37 +2231,36 @@ impl ReductionPlan {
                     }
                 }
                 ReductionKind::ArgMin => {
-                    let (m, idx, vw) = cells
-                        .par_chunks(REDUCE_REGION_PAR_CHUNK)
-                        .zip(ws.par_chunks(REDUCE_REGION_PAR_CHUNK))
-                        .map(|(c_chunk, w_chunk)| {
-                            let mut local = f64::INFINITY;
-                            let mut local_idx = -1_i64;
-                            let mut d = 0.0_f64;
-                            for (&cidx, &w) in c_chunk.iter().zip(w_chunk.iter()) {
-                                let v = grid[cidx as usize].to_f64();
-                                if v.is_finite() {
-                                    let ci = cidx as i64;
-                                    if v < local
-                                        || (v == local && (local_idx < 0 || ci < local_idx))
-                                    {
-                                        local = v;
-                                        local_idx = ci;
-                                    }
-                                    if need_mvf && w.is_finite() && w > 0.0 {
-                                        d += w;
-                                    }
+                    let partials = parallel::par_map_collect(n_chunks, |ci| {
+                        let lo = ci * REDUCE_REGION_PAR_CHUNK;
+                        let hi = (lo + REDUCE_REGION_PAR_CHUNK).min(cells.len());
+                        let mut local = f64::INFINITY;
+                        let mut local_idx = -1_i64;
+                        let mut d = 0.0_f64;
+                        for (&cidx, &w) in cells[lo..hi].iter().zip(ws[lo..hi].iter()) {
+                            let v = grid[cidx as usize].to_f64();
+                            if v.is_finite() {
+                                let ci_val = cidx as i64;
+                                if v < local
+                                    || (v == local && (local_idx < 0 || ci_val < local_idx))
+                                {
+                                    local = v;
+                                    local_idx = ci_val;
+                                }
+                                if need_mvf && w.is_finite() && w > 0.0 {
+                                    d += w;
                                 }
                             }
-                            (local, local_idx, d)
-                        })
-                        .reduce(
-                            || (f64::INFINITY, -1_i64, 0.0),
-                            |a, b| {
+                        }
+                        (local, local_idx, d)
+                    });
+                    let (m, idx, vw) =
+                        partials
+                            .into_iter()
+                            .fold((f64::INFINITY, -1_i64, 0.0), |a, b| {
                                 let (bv, bi) = pick_min_pair(a.0, a.1, b.0, b.1);
                                 (bv, bi, a.2 + b.2)
-                            },
-                        );
+                            });
                     if (need_mvf && coverage_insufficient(vw, total_w, mvf))
                         || !m.is_finite()
                         || idx < 0
@@ -2271,37 +2271,36 @@ impl ReductionPlan {
                     }
                 }
                 ReductionKind::ArgMax => {
-                    let (m, idx, vw) = cells
-                        .par_chunks(REDUCE_REGION_PAR_CHUNK)
-                        .zip(ws.par_chunks(REDUCE_REGION_PAR_CHUNK))
-                        .map(|(c_chunk, w_chunk)| {
-                            let mut local = f64::NEG_INFINITY;
-                            let mut local_idx = -1_i64;
-                            let mut d = 0.0_f64;
-                            for (&cidx, &w) in c_chunk.iter().zip(w_chunk.iter()) {
-                                let v = grid[cidx as usize].to_f64();
-                                if v.is_finite() {
-                                    let ci = cidx as i64;
-                                    if v > local
-                                        || (v == local && (local_idx < 0 || ci < local_idx))
-                                    {
-                                        local = v;
-                                        local_idx = ci;
-                                    }
-                                    if need_mvf && w.is_finite() && w > 0.0 {
-                                        d += w;
-                                    }
+                    let partials = parallel::par_map_collect(n_chunks, |ci| {
+                        let lo = ci * REDUCE_REGION_PAR_CHUNK;
+                        let hi = (lo + REDUCE_REGION_PAR_CHUNK).min(cells.len());
+                        let mut local = f64::NEG_INFINITY;
+                        let mut local_idx = -1_i64;
+                        let mut d = 0.0_f64;
+                        for (&cidx, &w) in cells[lo..hi].iter().zip(ws[lo..hi].iter()) {
+                            let v = grid[cidx as usize].to_f64();
+                            if v.is_finite() {
+                                let ci_val = cidx as i64;
+                                if v > local
+                                    || (v == local && (local_idx < 0 || ci_val < local_idx))
+                                {
+                                    local = v;
+                                    local_idx = ci_val;
+                                }
+                                if need_mvf && w.is_finite() && w > 0.0 {
+                                    d += w;
                                 }
                             }
-                            (local, local_idx, d)
-                        })
-                        .reduce(
-                            || (f64::NEG_INFINITY, -1_i64, 0.0),
-                            |a, b| {
+                        }
+                        (local, local_idx, d)
+                    });
+                    let (m, idx, vw) =
+                        partials
+                            .into_iter()
+                            .fold((f64::NEG_INFINITY, -1_i64, 0.0), |a, b| {
                                 let (bv, bi) = pick_max_pair(a.0, a.1, b.0, b.1);
                                 (bv, bi, a.2 + b.2)
-                            },
-                        );
+                            });
                     if (need_mvf && coverage_insufficient(vw, total_w, mvf))
                         || !m.is_finite()
                         || idx < 0
@@ -2312,22 +2311,18 @@ impl ReductionPlan {
                     }
                 }
                 ReductionKind::WeightSum => {
-                    let vw: f64 = cells
-                        .par_chunks(REDUCE_REGION_PAR_CHUNK)
-                        .zip(ws.par_chunks(REDUCE_REGION_PAR_CHUNK))
-                        .map(|(c_chunk, w_chunk)| {
-                            let mut d = 0.0_f64;
-                            for (&idx, &w) in c_chunk.iter().zip(w_chunk.iter()) {
-                                if grid[idx as usize].to_f64().is_finite()
-                                    && w.is_finite()
-                                    && w > 0.0
-                                {
-                                    d += w;
-                                }
+                    let partials = parallel::par_map_collect(n_chunks, |ci| {
+                        let lo = ci * REDUCE_REGION_PAR_CHUNK;
+                        let hi = (lo + REDUCE_REGION_PAR_CHUNK).min(cells.len());
+                        let mut d = 0.0_f64;
+                        for (&idx, &w) in cells[lo..hi].iter().zip(ws[lo..hi].iter()) {
+                            if grid[idx as usize].to_f64().is_finite() && w.is_finite() && w > 0.0 {
+                                d += w;
                             }
-                            d
-                        })
-                        .sum();
+                        }
+                        d
+                    });
+                    let vw: f64 = partials.into_iter().sum();
                     if need_mvf && coverage_insufficient(vw, total_w, mvf) {
                         f64::NAN
                     } else {
@@ -2338,27 +2333,32 @@ impl ReductionPlan {
         };
 
         if parallel && leading_len >= 4 {
-            out.par_chunks_exact_mut(self.n_regions)
-                .enumerate()
-                .for_each_init(Vec::<(f64, f64)>::new, |scratch, (t, out_row)| {
+            parallel::par_for_each_chunk_mut_with_init(
+                out,
+                self.n_regions,
+                Vec::<(f64, f64)>::new,
+                |scratch, t, out_row| {
                     let grid = &data[t * self.n_cells..(t + 1) * self.n_cells];
                     for (r, dst) in out_row.iter_mut().enumerate() {
                         *dst = reduce_one_region(grid, r, scratch);
                     }
-                });
+                },
+            );
         } else if parallel
             && self.nnz() >= REDUCE_PAR_NNZ_THRESHOLD
-            && rayon::current_num_threads() > 1
+            && parallel::current_num_threads() > 1
         {
-            let enough_regions = self.n_regions >= rayon::current_num_threads() * 2;
+            let enough_regions = self.n_regions >= parallel::current_num_threads() * 2;
             let mut seq_scratch = Vec::new();
             for (t, out_row) in out.chunks_exact_mut(self.n_regions).enumerate() {
                 let grid = &data[t * self.n_cells..(t + 1) * self.n_cells];
                 if enough_regions {
-                    out_row.par_iter_mut().enumerate().for_each_init(
+                    parallel::par_for_each_chunk_mut_with_init(
+                        out_row,
+                        1,
                         Vec::<(f64, f64)>::new,
-                        |scratch, (r, dst)| {
-                            *dst = reduce_one_region(grid, r, scratch);
+                        |scratch, r, slot| {
+                            slot[0] = reduce_one_region(grid, r, scratch);
                         },
                     );
                 } else {
@@ -2456,14 +2456,15 @@ impl ReductionPlan {
                 }
             };
 
-        let threads = rayon::current_num_threads();
+        let threads = parallel::current_num_threads();
         let use_par = parallel && threads > 1;
         let out_ptr = out.as_mut_ptr() as usize;
 
         if use_par && leading_len >= 4 {
-            (0..leading_len)
-                .into_par_iter()
-                .for_each_init(Vec::<(f64, f64)>::new, |scratch, t| {
+            parallel::par_for_each_index_with_init(
+                leading_len,
+                Vec::<(f64, f64)>::new,
+                |scratch, t| {
                     let grid = &data[t * self.n_cells..(t + 1) * self.n_cells];
                     let ptr = out_ptr as *mut f64;
                     let mut tmp = vec![0.0_f64; n_stats];
@@ -2488,11 +2489,13 @@ impl ReductionPlan {
                             }
                         }
                     }
-                });
+                },
+            );
         } else if use_par && self.nnz() >= REDUCE_PAR_NNZ_THRESHOLD && self.n_regions >= 2 {
             for t in 0..leading_len {
                 let grid = &data[t * self.n_cells..(t + 1) * self.n_cells];
-                (0..self.n_regions).into_par_iter().for_each_init(
+                parallel::par_for_each_index_with_init(
+                    self.n_regions,
                     Vec::<(f64, f64)>::new,
                     |scratch, r| {
                         let (acc, has_samples) = eval_slice_region(grid, r, scratch);
@@ -2597,19 +2600,17 @@ impl ReductionPlan {
             sorted
         };
 
-        let threads = rayon::current_num_threads();
+        let threads = parallel::current_num_threads();
         let use_par = parallel && threads > 1;
         let mut out = vec![Vec::new(); out_len];
 
         if use_par && leading_len >= 4 {
-            out.par_chunks_exact_mut(self.n_regions)
-                .enumerate()
-                .for_each(|(t, out_slice)| {
-                    let grid = &data[t * self.n_cells..(t + 1) * self.n_cells];
-                    for (r, dst) in out_slice.iter_mut().enumerate() {
-                        *dst = eval_cell_counts(grid, r, region_totals[r]);
-                    }
-                });
+            parallel::par_for_each_chunk_mut(&mut out, self.n_regions, |t, out_slice| {
+                let grid = &data[t * self.n_cells..(t + 1) * self.n_cells];
+                for (r, dst) in out_slice.iter_mut().enumerate() {
+                    *dst = eval_cell_counts(grid, r, region_totals[r]);
+                }
+            });
         } else {
             for t in 0..leading_len {
                 let grid = &data[t * self.n_cells..(t + 1) * self.n_cells];
@@ -2763,40 +2764,38 @@ impl ReductionPlan {
             if need_mvf && total_w <= 0.0 {
                 return (f64::NAN, -1);
             }
-            let (best, best_idx, vw) = cells
-                .par_chunks(REDUCE_REGION_PAR_CHUNK)
-                .zip(ws.par_chunks(REDUCE_REGION_PAR_CHUNK))
-                .map(|(c_chunk, w_chunk)| {
-                    let mut local = init_val;
-                    let mut local_idx = -1_i64;
-                    let mut d = 0.0_f64;
-                    for (&cidx, &w) in c_chunk.iter().zip(w_chunk.iter()) {
-                        let v = grid[cidx as usize].to_f64();
-                        if v.is_finite() {
-                            let ci = cidx as i64;
-                            let better = if is_max { v > local } else { v < local };
-                            if better || (v == local && (local_idx < 0 || ci < local_idx)) {
-                                local = v;
-                                local_idx = ci;
-                            }
-                            if need_mvf && w.is_finite() && w > 0.0 {
-                                d += w;
-                            }
+            let n_chunks = cells.len().div_ceil(REDUCE_REGION_PAR_CHUNK);
+            let partials = parallel::par_map_collect(n_chunks, |ci| {
+                let lo = ci * REDUCE_REGION_PAR_CHUNK;
+                let hi = (lo + REDUCE_REGION_PAR_CHUNK).min(cells.len());
+                let mut local = init_val;
+                let mut local_idx = -1_i64;
+                let mut d = 0.0_f64;
+                for (&cidx, &w) in cells[lo..hi].iter().zip(ws[lo..hi].iter()) {
+                    let v = grid[cidx as usize].to_f64();
+                    if v.is_finite() {
+                        let ci_val = cidx as i64;
+                        let better = if is_max { v > local } else { v < local };
+                        if better || (v == local && (local_idx < 0 || ci_val < local_idx)) {
+                            local = v;
+                            local_idx = ci_val;
+                        }
+                        if need_mvf && w.is_finite() && w > 0.0 {
+                            d += w;
                         }
                     }
-                    (local, local_idx, d)
-                })
-                .reduce(
-                    || (init_val, -1_i64, 0.0),
-                    |a, b| {
-                        let (bv, bi) = if is_max {
-                            pick_max_pair(a.0, a.1, b.0, b.1)
-                        } else {
-                            pick_min_pair(a.0, a.1, b.0, b.1)
-                        };
-                        (bv, bi, a.2 + b.2)
-                    },
-                );
+                }
+                (local, local_idx, d)
+            });
+            let (best, best_idx, vw) =
+                partials.into_iter().fold((init_val, -1_i64, 0.0), |a, b| {
+                    let (bv, bi) = if is_max {
+                        pick_max_pair(a.0, a.1, b.0, b.1)
+                    } else {
+                        pick_min_pair(a.0, a.1, b.0, b.1)
+                    };
+                    (bv, bi, a.2 + b.2)
+                });
             if (need_mvf && coverage_insufficient(vw, total_w, mvf))
                 || !best.is_finite()
                 || best_idx < 0
@@ -2807,19 +2806,21 @@ impl ReductionPlan {
             }
         };
 
-        let threads = rayon::current_num_threads();
+        let threads = parallel::current_num_threads();
         if parallel && leading_len >= 4 {
-            vals.par_chunks_exact_mut(self.n_regions)
-                .zip(idxs.par_chunks_exact_mut(self.n_regions))
-                .enumerate()
-                .for_each(|(t, (val_row, idx_row))| {
+            parallel::par_for_each_chunk_mut_pair(
+                &mut vals,
+                &mut idxs,
+                self.n_regions,
+                |t, val_row, idx_row| {
                     let grid = &data[t * self.n_cells..(t + 1) * self.n_cells];
                     for r in 0..self.n_regions {
                         let (v, i) = eval_region_seq(grid, r);
                         val_row[r] = v;
                         idx_row[r] = i;
                     }
-                });
+                },
+            );
         } else if parallel && self.nnz() >= REDUCE_PAR_NNZ_THRESHOLD && threads > 1 {
             let enough_regions = self.n_regions >= threads * 2;
             for (t, (val_row, idx_row)) in vals
@@ -2829,15 +2830,11 @@ impl ReductionPlan {
             {
                 let grid = &data[t * self.n_cells..(t + 1) * self.n_cells];
                 if enough_regions {
-                    val_row
-                        .par_iter_mut()
-                        .zip(idx_row.par_iter_mut())
-                        .enumerate()
-                        .for_each(|(r, (vdst, idst))| {
-                            let (v, i) = eval_region_seq(grid, r);
-                            *vdst = v;
-                            *idst = i;
-                        });
+                    parallel::par_for_each_chunk_mut_pair(val_row, idx_row, 1, |r, vdst, idst| {
+                        let (v, i) = eval_region_seq(grid, r);
+                        vdst[0] = v;
+                        idst[0] = i;
+                    });
                 } else {
                     for r in 0..self.n_regions {
                         let (v, i) = eval_region_par(grid, r);
@@ -3565,10 +3562,8 @@ pub fn curvilinear_quad_areas_km2(
             *dst = if area.is_finite() { area } else { 0.0 };
         }
     };
-    if n_cells >= REDUCE_PAR_NNZ_THRESHOLD && rayon::current_num_threads() > 1 {
-        out.par_chunks_exact_mut(n_lon)
-            .enumerate()
-            .for_each(compute_row);
+    if n_cells >= REDUCE_PAR_NNZ_THRESHOLD && parallel::current_num_threads() > 1 {
+        parallel::par_for_each_chunk_mut(&mut out, n_lon, |r, row_out| compute_row((r, row_out)));
     } else {
         for (r, row_out) in out.chunks_exact_mut(n_lon).enumerate() {
             compute_row((r, row_out));

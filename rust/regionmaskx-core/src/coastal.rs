@@ -2,7 +2,7 @@
 
 use std::f64::consts::FRAC_1_SQRT_2;
 
-use rayon::prelude::*;
+use crate::parallel;
 
 use crate::CoreError;
 
@@ -143,15 +143,11 @@ fn fill_halo_slice<T: HaloFloat>(
             (&b, &mut a)
         };
         if parallel_rows {
-            write_buf
-                .par_chunks_exact_mut(n_lon)
-                .enumerate()
-                .for_each(|(r, out_row)| {
-                    for (c, slot) in out_row.iter_mut().enumerate() {
-                        *slot =
-                            fill_halo_cell(read_buf, n_lat, n_lon, r, c, wrap_lon, include_diag);
-                    }
-                });
+            parallel::par_for_each_chunk_mut(write_buf, n_lon, |r, out_row| {
+                for (c, slot) in out_row.iter_mut().enumerate() {
+                    *slot = fill_halo_cell(read_buf, n_lat, n_lon, r, c, wrap_lon, include_diag);
+                }
+            });
         } else {
             for (r, out_row) in write_buf.chunks_exact_mut(n_lon).enumerate() {
                 for (c, slot) in out_row.iter_mut().enumerate() {
@@ -203,12 +199,15 @@ fn fill_coastal_halo_impl<T: HaloFloat>(
 
     let include_diag = connectivity == 8;
     let mut out = vec![T::from_f64(f64::NAN); expected];
-    let use_par = parallel && rayon::current_num_threads() > 1;
+    let use_par = parallel && parallel::current_num_threads() > 1;
 
     if use_par && leading_len >= 2 && expected >= PAR_HALO_CELL_THRESHOLD {
-        out.par_chunks_exact_mut(plane)
-            .zip(data.par_chunks_exact(plane))
-            .for_each(|(dst_slice, src_slice)| {
+        parallel::par_for_each_chunk_mut_and_ref(
+            &mut out,
+            plane,
+            data,
+            plane,
+            |_, dst_slice, src_slice| {
                 fill_halo_slice(
                     src_slice,
                     dst_slice,
@@ -219,7 +218,8 @@ fn fill_coastal_halo_impl<T: HaloFloat>(
                     include_diag,
                     false,
                 );
-            });
+            },
+        );
     } else {
         let par_rows = use_par && plane >= PAR_HALO_CELL_THRESHOLD;
         for (dst_slice, src_slice) in out.chunks_exact_mut(plane).zip(data.chunks_exact(plane)) {

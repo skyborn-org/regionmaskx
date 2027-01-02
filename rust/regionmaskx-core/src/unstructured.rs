@@ -4,7 +4,7 @@
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use rayon::prelude::*;
+use crate::parallel;
 
 use crate::geometry::{lon_wrap_shift_range, normalize_lon};
 use crate::scanline::{compute_region_ranks, point_in_nonpolar_part_unwrapped, point_in_part};
@@ -513,9 +513,11 @@ pub fn mask_curvilinear_i32(
     };
 
     if opts.parallel && total >= PAR_CELL_THRESHOLD {
-        out.par_chunks_mut(strip_elems).enumerate().for_each_init(
+        parallel::par_for_each_chunk_mut_with_init(
+            &mut out,
+            strip_elems,
             PointScratch::default,
-            |scratch, (strip_idx, strip_out)| {
+            |scratch, strip_idx, strip_out| {
                 process_strip(strip_idx, strip_out, scratch);
             },
         );
@@ -717,6 +719,7 @@ pub(crate) fn dispatch_curvilinear_3d_strips<Out, Scratch, InitScratch, EvalTile
             &mut [Out],
         ) + Send
         + Sync,
+    Scratch: Send,
 {
     if !grid.global_box.any_finite {
         out.fill(zero);
@@ -820,7 +823,7 @@ pub(crate) fn dispatch_curvilinear_3d_strips<Out, Scratch, InitScratch, EvalTile
         }
     };
 
-    let n_threads = rayon::current_num_threads();
+    let n_threads = parallel::current_num_threads();
     let use_par = opts.parallel
         && n_threads > 1
         && (out_regions >= 8 || (plane >= par_cell_threshold && out_regions * n_tile_rows >= 2));
@@ -874,7 +877,8 @@ pub(crate) fn dispatch_curvilinear_3d_strips<Out, Scratch, InitScratch, EvalTile
                 });
             }
         }
-        work_items.into_par_iter().for_each_init(
+        parallel::par_for_each_owned_with_init(
+            work_items,
             || {
                 (
                     init_scratch(),
@@ -957,6 +961,7 @@ where
         ) -> bool
         + Send
         + Sync,
+    Scratch: Send,
 {
     let n_regions = regions.len();
     let n_tile_rows = grid.strip_boxes.len();
@@ -1055,34 +1060,32 @@ where
     };
 
     if opts.parallel && candidate_regions.len() >= 8 {
+        let flags = parallel::par_map_collect_with_init(
+            candidate_regions.len(),
+            || {
+                (
+                    init_scratch(),
+                    Vec::<u32>::new(),
+                    Vec::<u32>::new(),
+                    Vec::<u32>::new(),
+                )
+            },
+            |(scratch, strip_parts, tile_parts, bp), i| {
+                is_region_active(candidate_regions[i], scratch, strip_parts, tile_parts, bp)
+            },
+        );
         candidate_regions
-            .par_iter()
-            .map_init(
-                || {
-                    (
-                        init_scratch(),
-                        Vec::<u32>::new(),
-                        Vec::<u32>::new(),
-                        Vec::<u32>::new(),
-                    )
-                },
-                |(scratch, strip_parts, tile_parts, bp), &reg_idx| {
-                    if is_region_active(reg_idx, scratch, strip_parts, tile_parts, bp) {
-                        Some(reg_idx)
-                    } else {
-                        None
-                    }
-                },
-            )
-            .flatten()
+            .into_iter()
+            .zip(flags)
+            .filter_map(|(reg_idx, active)| active.then_some(reg_idx))
             .collect()
-    } else if opts.parallel && plane >= par_cell_threshold && rayon::current_num_threads() > 1 {
+    } else if opts.parallel && plane >= par_cell_threshold && parallel::current_num_threads() > 1 {
         let mut active = Vec::new();
         for reg_idx in candidate_regions {
             let rec = &arena.regions[reg_idx];
             let p_start = rec.part_start as usize;
             let p_end = p_start + rec.part_count as usize;
-            let hit = (0..n_tile_rows).into_par_iter().any(|tr| {
+            let hit = parallel::par_any(n_tile_rows, |tr| {
                 let mut scratch = init_scratch();
                 let mut sp = Vec::new();
                 let mut tp = Vec::new();
@@ -1488,11 +1491,14 @@ pub fn mask_unstructured_i32(
     };
 
     if opts.parallel && n >= PAR_CELL_THRESHOLD {
-        out.par_chunks_mut(UNSTRUCTURED_CHUNK)
-            .enumerate()
-            .for_each_init(PointScratch::default, |scratch, (chunk_idx, chunk_out)| {
+        parallel::par_for_each_chunk_mut_with_init(
+            &mut out,
+            UNSTRUCTURED_CHUNK,
+            PointScratch::default,
+            |scratch, chunk_idx, chunk_out| {
                 process_chunk(chunk_idx, chunk_out, scratch);
-            });
+            },
+        );
     } else {
         let mut scratch = PointScratch::default();
         for (chunk_idx, chunk_out) in out.chunks_mut(UNSTRUCTURED_CHUNK).enumerate() {
@@ -1791,7 +1797,7 @@ fn eval_unstructured_3d_bitpacked_chunk(
 
 #[inline]
 fn parallel_chunk_group_size(n_chunks: usize) -> usize {
-    let n_threads = rayon::current_num_threads().max(1);
+    let n_threads = parallel::current_num_threads().max(1);
     let target_tasks = n_threads * 4;
     // Prefer >= 128 chunks (4,096 cells = one 4 KiB OS page per plane) when enough chunks exist
     // to prevent concurrent page-fault and cache-line contention across region planes.
@@ -1806,6 +1812,7 @@ fn parallel_chunk_group_size(n_chunks: usize) -> usize {
 #[inline]
 fn for_each_chunk_group<S, I, F>(n: usize, use_par: bool, init: I, f: F)
 where
+    S: Send,
     I: Fn() -> S + Sync + Send,
     F: Fn(&mut S, usize, usize) + Sync + Send,
 {
@@ -1813,13 +1820,11 @@ where
     if use_par {
         let group_chunks = parallel_chunk_group_size(n_chunks);
         let n_groups = n_chunks.div_ceil(group_chunks);
-        (0..n_groups)
-            .into_par_iter()
-            .for_each_init(init, |state, group_idx| {
-                let chunk_start = group_idx * group_chunks;
-                let chunk_end = (chunk_start + group_chunks).min(n_chunks);
-                f(state, chunk_start, chunk_end);
-            });
+        parallel::par_for_each_index_with_init(n_groups, init, |state, group_idx| {
+            let chunk_start = group_idx * group_chunks;
+            let chunk_end = (chunk_start + group_chunks).min(n_chunks);
+            f(state, chunk_start, chunk_end);
+        });
     } else {
         let mut state = init();
         f(&mut state, 0, n_chunks);
@@ -1915,11 +1920,10 @@ fn mask_unstructured_3d_bool_planes_into(
         return Ok(());
     }
 
-    let use_par = opts.parallel && n >= PAR_CELL_THRESHOLD && rayon::current_num_threads() > 1;
+    let use_par = opts.parallel && n >= PAR_CELL_THRESHOLD && parallel::current_num_threads() > 1;
     if zero_out {
         if use_par && total >= PAR_ZERO_CHUNK_BYTES {
-            out.par_chunks_mut(PAR_ZERO_CHUNK_BYTES)
-                .for_each(|c| c.fill(0));
+            parallel::par_for_each_chunk_mut(out, PAR_ZERO_CHUNK_BYTES, |_, c| c.fill(0));
         } else {
             out.fill(0);
         }
@@ -2005,7 +2009,7 @@ pub(crate) fn mask_unstructured_3d_bitpacked_subset_into(
         return Ok(());
     }
 
-    let use_par = opts.parallel && n >= PAR_CELL_THRESHOLD && rayon::current_num_threads() > 1;
+    let use_par = opts.parallel && n >= PAR_CELL_THRESHOLD && parallel::current_num_threads() > 1;
     let ctx = UnstructuredBoolCtx {
         query: UnstructuredQuery::new(regions, lon, lat, opts),
         plane_lookup: &plane_lookup,
@@ -2123,19 +2127,21 @@ pub fn active_unstructured_bool_regions(
     let query = UnstructuredQuery::new(regions, lon, lat, opts);
     let n_chunks = n.div_ceil(UNSTRUCTURED_CHUNK);
 
-    if opts.parallel && n >= PAR_CELL_THRESHOLD && rayon::current_num_threads() > 1 {
+    if opts.parallel && n >= PAR_CELL_THRESHOLD && parallel::current_num_threads() > 1 {
         let active: Vec<AtomicBool> = (0..n_regions).map(|_| AtomicBool::new(false)).collect();
         let active_count = AtomicUsize::new(0);
 
-        (0..n_chunks)
-            .into_par_iter()
-            .for_each_init(Vec::<u32>::new, |candidates, chunk_idx| {
+        parallel::par_for_each_index_with_init(
+            n_chunks,
+            Vec::<u32>::new,
+            |candidates, chunk_idx| {
                 let mut sink = (active.as_slice(), &active_count);
                 let base = chunk_idx * UNSTRUCTURED_CHUNK;
                 let chunk_len = (n - base).min(UNSTRUCTURED_CHUNK);
                 let _ =
                     eval_active_unstructured_chunk(query, base, chunk_len, candidates, &mut sink);
-            });
+            },
+        );
 
         Ok((0..n_regions)
             .filter(|&r| active[r].load(Ordering::Relaxed))

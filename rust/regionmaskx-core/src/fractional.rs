@@ -3,7 +3,7 @@
 
 use std::f64::consts::PI;
 
-use rayon::prelude::*;
+use crate::parallel;
 
 use crate::geometry::{
     infer_cell_edges, infer_lat_edges, lon_wrap_shift_range, wrap_delta_lon_180,
@@ -1489,7 +1489,9 @@ pub fn mask_rectilinear_i32_min_frac_into(
     };
 
     if should_parallelize_work(n_lat, total, opts) {
-        out.par_chunks_exact_mut(n_lon).enumerate().for_each_init(
+        parallel::par_for_each_chunk_mut_with_init(
+            out,
+            n_lon,
             || {
                 (
                     FracScratch::default(),
@@ -1498,7 +1500,7 @@ pub fn mask_rectilinear_i32_min_frac_into(
                     Vec::<u32>::new(),
                 )
             },
-            |(scratch, candidates, reg_parts, best_rank), (row_idx, row_out)| {
+            |(scratch, candidates, reg_parts, best_rank), row_idx, row_out| {
                 eval_row(row_idx, row_out, scratch, candidates, reg_parts, best_rank);
             },
         );
@@ -1781,9 +1783,11 @@ where
     let region_at = |plane_idx: usize| -> usize { subset.map_or(plane_idx, |s| s[plane_idx]) };
 
     if opts.parallel && out_regions >= 8 {
-        out.par_chunks_exact_mut(plane).enumerate().for_each_init(
+        parallel::par_for_each_chunk_mut_with_init(
+            out,
+            plane,
             FracScratch::default,
-            |scratch, (plane_idx, plane_out)| {
+            |scratch, plane_idx, plane_out| {
                 let reg_idx = region_at(plane_idx);
                 if !region_may_intersect_grid(
                     regions,
@@ -1846,18 +1850,17 @@ where
                 opts.wrap_lon,
             ) {
                 let chunk = n_lon.max(4096);
-                plane_out
-                    .par_chunks_mut(chunk)
-                    .for_each(|c| c.fill(target.zero()));
+                parallel::par_for_each_chunk_mut(plane_out, chunk, |_, c| c.fill(target.zero()));
                 continue;
             }
             let rec = &arena.regions[reg_idx];
             let p_start = rec.part_start as usize;
             let p_end = p_start + rec.part_count as usize;
-            plane_out
-                .par_chunks_exact_mut(n_lon)
-                .enumerate()
-                .for_each_init(FracScratch::default, |scratch, (row_idx, row_out)| {
+            parallel::par_for_each_chunk_mut_with_init(
+                plane_out,
+                n_lon,
+                FracScratch::default,
+                |scratch, row_idx, row_out| {
                     let (cy0, cy1) = lat_edges[row_idx];
                     let row_hits_any_part = (p_start..p_end).any(|p_idx| {
                         let part = &spatial.parts()[p_idx];
@@ -1887,7 +1890,8 @@ where
                     for (dst, &val) in row_out.iter_mut().zip(scratch.region_frac.iter()) {
                         *dst = target.convert(val);
                     }
-                });
+                },
+            );
         }
     } else {
         let mut scratch = FracScratch::default();
@@ -2089,16 +2093,15 @@ where
     };
 
     if opts.parallel && candidate_regions.len() >= 8 {
+        let flags = parallel::par_map_collect_with_init(
+            candidate_regions.len(),
+            FracScratch::default,
+            |scratch, i| is_region_active(candidate_regions[i], scratch),
+        );
         Ok(candidate_regions
-            .par_iter()
-            .map_init(FracScratch::default, |scratch, &reg_idx| {
-                if is_region_active(reg_idx, scratch) {
-                    Some(reg_idx)
-                } else {
-                    None
-                }
-            })
-            .flatten()
+            .into_iter()
+            .zip(flags)
+            .filter_map(|(reg_idx, active)| active.then_some(reg_idx))
             .collect())
     } else {
         let mut scratch = FracScratch::default();
@@ -2260,12 +2263,9 @@ fn mask_rectilinear_3d_sparse_frac_inner(
     };
 
     let per_region: Vec<(Vec<u32>, Vec<f32>)> = if opts.parallel && n_regions >= 4 {
-        (0..n_regions)
-            .into_par_iter()
-            .map_init(FracScratch::default, |scratch, reg_idx| {
-                compute_region(reg_idx, scratch)
-            })
-            .collect()
+        parallel::par_map_collect_with_init(n_regions, FracScratch::default, |scratch, reg_idx| {
+            compute_region(reg_idx, scratch)
+        })
     } else {
         let mut scratch = FracScratch::default();
         (0..n_regions)
@@ -3893,8 +3893,10 @@ pub fn mask_curvilinear_i32_min_frac_into(
         }
     };
 
-    if opts.parallel && plane >= PAR_WORK_THRESHOLD && rayon::current_num_threads() > 1 {
-        out.par_chunks_mut(strip_elems).enumerate().for_each_init(
+    if opts.parallel && plane >= PAR_WORK_THRESHOLD && parallel::current_num_threads() > 1 {
+        parallel::par_for_each_chunk_mut_with_init(
+            out,
+            strip_elems,
             || {
                 (
                     Vec::<u32>::new(),
@@ -3902,7 +3904,7 @@ pub fn mask_curvilinear_i32_min_frac_into(
                     CurvilinearTileClipScratch::default(),
                 )
             },
-            |(candidates, ranked_parts, clip_scratch), (tr, strip_out)| {
+            |(candidates, ranked_parts, clip_scratch), tr, strip_out| {
                 eval_strip(tr, strip_out, candidates, ranked_parts, clip_scratch);
             },
         );
@@ -4115,9 +4117,11 @@ pub fn mask_quads_3d_frac_f64_into(
     };
 
     if opts.parallel && n_regions >= 4 && n_cells >= 256 {
-        out.par_chunks_exact_mut(n_cells).enumerate().for_each_init(
+        parallel::par_for_each_chunk_mut_with_init(
+            out,
+            n_cells,
             || (Vec::<(f64, f64)>::new(), Vec::<(f64, f64)>::new()),
-            |(buf_a, buf_b), (reg_idx, plane_out)| {
+            |(buf_a, buf_b), reg_idx, plane_out| {
                 eval_region(reg_idx, plane_out, buf_a, buf_b);
             },
         );

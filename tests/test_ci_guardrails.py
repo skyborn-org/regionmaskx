@@ -352,3 +352,50 @@ def test_build_wheels_sdist_workflow_guardrail() -> None:
         "            SHA256SUMS.txt\n"
     )
     assert guardrails.check_sdist_workflow_source(valid_wf) == []
+
+
+def test_bare_rayon_dispatch_and_symbol_profiler_guardrails() -> None:
+    import profile_rust_symbols as profiler
+
+    assert guardrails.scan_bare_rayon_usage(REPO_ROOT) == []
+
+    bad = guardrails.check_bare_rayon_source(
+        "fn run(xs: &mut [f64]) {\n"
+        "    xs.par_iter_mut().for_each(|x| *x += 1.0);\n"
+        "    let n = rayon::current_num_threads();\n"
+        "    let _ = n;\n"
+        "}\n",
+        "rust/regionmaskx-core/src/demo.rs",
+    )
+    assert len(bad) == 2
+
+    allowed_test = guardrails.check_bare_rayon_source(
+        "#[cfg(test)]\nmod tests {\n    fn ok(xs: &[f64]) { let _ = xs.par_iter(); }\n}\n",
+        "rust/regionmaskx-core/src/demo.rs",
+    )
+    assert allowed_test == []
+
+    allowed_dispatcher = guardrails.check_bare_rayon_source(
+        "pub fn w() { let _ = rayon::current_num_threads(); }\n",
+        "rust/regionmaskx-core/src/parallel.rs",
+    )
+    assert allowed_dispatcher == []
+
+    sample_nm = (
+        "0000000000100000 00004096 T regionmaskx_core::scanline::run\n"
+        "0000000000101000 00001024 t rayon_core::registry::spawn\n"
+        "0000000000101400 00000512 t rayon::iter::for_each\n"
+    )
+    prof = profiler.parse_nm_output(sample_nm, top_n=2)
+    assert prof.total_syms == 3
+    assert prof.total_bytes == 5632
+    assert prof.rayon_syms == 2
+    assert prof.rayon_bytes == 1536
+    assert prof.top_prefixes[0] == ("regionmaskx_core::scanline", 4096, 1)
+
+    secs = profiler.parse_section_sizes(
+        ".text                3742175     96000\n"
+        ".eh_frame             272788   5333696\n"
+        ".comment                  42         0\n"
+    )
+    assert secs == {".text": 3742175, ".eh_frame": 272788}

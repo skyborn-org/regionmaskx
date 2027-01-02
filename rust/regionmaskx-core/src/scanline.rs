@@ -1,7 +1,7 @@
 //! Scanline (Active Edge Table) rasterization for 1D rectilinear grids
 //! and shared exact point-in-polygon primitives.
 
-use rayon::prelude::*;
+use crate::parallel;
 
 use crate::geometry::{infer_cell_edges, infer_lat_edges, inspect_1d_coords, lon_wrap_shift_range};
 use crate::overlap::{
@@ -15,16 +15,19 @@ pub const PAR_ROW_THRESHOLD: usize = 64;
 /// Minimum total cell work before engaging `rayon` for mid-sized grids (`n_rows >= 32`).
 pub const PAR_WORK_THRESHOLD: usize = 4096;
 
-/// Returns whether a scanline job should execute in parallel via `rayon` (zero-dispatch check).
+/// Returns whether a scanline job should execute in parallel (zero-dispatch check).
 #[inline]
 pub fn should_parallelize(n_rows: usize, opts: MaskOptions) -> bool {
-    opts.parallel && n_rows >= PAR_ROW_THRESHOLD && rayon::current_num_threads() > 1
+    opts.parallel && n_rows >= PAR_ROW_THRESHOLD && parallel::current_num_threads() > 1
 }
 
-/// Returns whether a grid job with `(n_rows, work)` should execute in parallel via `rayon`.
+/// Returns whether a grid job with `(n_rows, work)` should execute in parallel.
 #[inline]
 pub fn should_parallelize_work(n_rows: usize, work: usize, opts: MaskOptions) -> bool {
-    opts.parallel && n_rows >= 32 && work >= PAR_WORK_THRESHOLD && rayon::current_num_threads() > 1
+    opts.parallel
+        && n_rows >= 32
+        && work >= PAR_WORK_THRESHOLD
+        && parallel::current_num_threads() > 1
 }
 
 /// Fast 1D longitude column lookup helper (supports ascending, descending, or unsorted 1D `lon`).
@@ -1192,9 +1195,11 @@ pub fn mask_rectilinear_i32_into(
     }
 
     if should_parallelize_work(n_lat, total, opts) {
-        out.par_chunks_exact_mut(n_lon).enumerate().for_each_init(
+        parallel::par_for_each_chunk_mut_with_init(
+            out,
+            n_lon,
             || (ScanlineScratch::default(), Vec::new()),
-            |(scratch, best_rank), (row_idx, row_out)| {
+            |(scratch, best_rank), row_idx, row_out| {
                 eval_row(row_idx, row_out, scratch, best_rank);
             },
         );
@@ -1268,13 +1273,13 @@ pub(crate) fn region_may_intersect_grid(
     false
 }
 
-/// Zeroes a single plane buffer in parallel via `par_chunks_mut` when large enough,
+/// Zeroes a single plane buffer in parallel when large enough,
 /// avoiding single-threaded full-buffer `fill(0)`.
 #[inline]
 fn zero_slice_u8(buf: &mut [u8], chunk_hint: usize, parallel: bool) {
-    if parallel && buf.len() >= PAR_WORK_THRESHOLD && rayon::current_num_threads() > 1 {
+    if parallel && buf.len() >= PAR_WORK_THRESHOLD && parallel::current_num_threads() > 1 {
         let chunk = chunk_hint.max(4096);
-        buf.par_chunks_mut(chunk).for_each(|c| c.fill(0));
+        parallel::par_for_each_chunk_mut(buf, chunk, |_, c| c.fill(0));
     } else {
         buf.fill(0);
     }
@@ -1394,9 +1399,11 @@ fn mask_rectilinear_3d_bool_planes_into(
         };
 
         if opts.parallel && out_regions >= 4 && should_parallelize(out_regions * n_lat, opts) {
-            out.par_chunks_exact_mut(plane).enumerate().for_each_init(
+            parallel::par_for_each_chunk_mut_with_init(
+                out,
+                plane,
                 ScanlineScratch::default,
-                |scratch, (plane_idx, plane_out)| {
+                |scratch, plane_idx, plane_out| {
                     plane_out.fill(0);
                     fill_region(region_at(plane_idx), plane_out, scratch);
                 },
@@ -1412,9 +1419,11 @@ fn mask_rectilinear_3d_bool_planes_into(
     }
 
     if opts.parallel && out_regions >= 8 {
-        out.par_chunks_exact_mut(plane).enumerate().for_each_init(
+        parallel::par_for_each_chunk_mut_with_init(
+            out,
+            plane,
             ScanlineScratch::default,
-            |scratch, (plane_idx, plane_out)| {
+            |scratch, plane_idx, plane_out| {
                 let reg_idx = region_at(plane_idx);
                 plane_out.fill(0);
                 if !region_may_intersect_grid(
@@ -1472,10 +1481,11 @@ fn mask_rectilinear_3d_bool_planes_into(
             let rec = &arena.regions[reg_idx];
             let p_start = rec.part_start as usize;
             let p_end = p_start + rec.part_count as usize;
-            plane_out
-                .par_chunks_exact_mut(n_lon)
-                .enumerate()
-                .for_each_init(ScanlineScratch::default, |scratch, (row_idx, row_out)| {
+            parallel::par_for_each_chunk_mut_with_init(
+                plane_out,
+                n_lon,
+                ScanlineScratch::default,
+                |scratch, row_idx, row_out| {
                     row_out.fill(0);
                     let y = lat[row_idx];
                     for p_idx in p_start..p_end {
@@ -1496,7 +1506,8 @@ fn mask_rectilinear_3d_bool_planes_into(
                             |c| row_out[c] = 1,
                         );
                     }
-                });
+                },
+            );
         }
     } else {
         let mut scratch = ScanlineScratch::default();
@@ -1818,16 +1829,15 @@ pub fn active_rectilinear_regions(
     };
 
     if opts.parallel && candidate_regions.len() >= 8 {
+        let flags = parallel::par_map_collect_with_init(
+            candidate_regions.len(),
+            ScanlineScratch::default,
+            |scratch, i| is_region_active(candidate_regions[i], scratch),
+        );
         Ok(candidate_regions
-            .par_iter()
-            .map_init(ScanlineScratch::default, |scratch, &reg_idx| {
-                if is_region_active(reg_idx, scratch) {
-                    Some(reg_idx)
-                } else {
-                    None
-                }
-            })
-            .flatten()
+            .into_iter()
+            .zip(flags)
+            .filter_map(|(reg_idx, active)| active.then_some(reg_idx))
             .collect())
     } else {
         let mut scratch = ScanlineScratch::default();
@@ -1972,9 +1982,11 @@ pub fn mask_rectilinear_3d_bitpacked_subset_into(
             };
 
         if opts.parallel && n_bytes >= 8 && should_parallelize(n_bytes * n_lat, opts) {
-            out.par_chunks_exact_mut(plane).enumerate().for_each_init(
+            parallel::par_for_each_chunk_mut_with_init(
+                out,
+                plane,
                 ScanlineScratch::default,
-                |scratch, (byte_idx, byte_plane)| {
+                |scratch, byte_idx, byte_plane| {
                     fill_byte_plane(byte_idx, byte_plane, scratch);
                 },
             );
@@ -2040,10 +2052,8 @@ pub fn mask_rectilinear_3d_bitpacked_subset_into(
         }
     };
 
-    if opts.parallel && n_bytes >= 8 && rayon::current_num_threads() > 1 {
-        out.par_chunks_exact_mut(plane)
-            .enumerate()
-            .for_each(|(byte_idx, byte_plane)| eval_byte_plane(byte_idx, byte_plane));
+    if opts.parallel && n_bytes >= 8 && parallel::current_num_threads() > 1 {
+        parallel::par_for_each_chunk_mut(out, plane, eval_byte_plane);
     } else if should_parallelize_work(n_lat, plane, opts) {
         for (byte_idx, byte_plane) in out.chunks_exact_mut(plane).enumerate() {
             let pos_start = byte_idx * 8;
@@ -2069,10 +2079,11 @@ pub fn mask_rectilinear_3d_bitpacked_subset_into(
             if active_slots.is_empty() {
                 continue;
             }
-            byte_plane
-                .par_chunks_exact_mut(n_lon)
-                .enumerate()
-                .for_each_init(ScanlineScratch::default, |scratch, (row_idx, row_out)| {
+            parallel::par_for_each_chunk_mut_with_init(
+                byte_plane,
+                n_lon,
+                ScanlineScratch::default,
+                |scratch, row_idx, row_out| {
                     let y = lat[row_idx];
                     for &(reg_idx, bit_mask) in &active_slots {
                         let rec = &arena.regions[reg_idx];
@@ -2097,7 +2108,8 @@ pub fn mask_rectilinear_3d_bitpacked_subset_into(
                             );
                         }
                     }
-                });
+                },
+            );
         }
     } else {
         for (byte_idx, byte_plane) in out.chunks_exact_mut(plane).enumerate() {
@@ -2259,12 +2271,11 @@ pub fn mask_rectilinear_3d_sparse_bool(
     };
 
     let per_region: Vec<Vec<u32>> = if opts.parallel && n_regions >= 4 {
-        (0..n_regions)
-            .into_par_iter()
-            .map_init(ScanlineScratch::default, |scratch, reg_idx| {
-                build_region_cells(reg_idx, scratch)
-            })
-            .collect()
+        parallel::par_map_collect_with_init(
+            n_regions,
+            ScanlineScratch::default,
+            |scratch, reg_idx| build_region_cells(reg_idx, scratch),
+        )
     } else {
         let mut scratch = ScanlineScratch::default();
         (0..n_regions)

@@ -4,7 +4,6 @@
 use std::ops::{Range, RangeInclusive};
 use std::sync::OnceLock;
 
-use rayon::prelude::*;
 use rstar::{ParentNode, RTree, RTreeNode, RTreeObject, AABB};
 
 use crate::geometry::{
@@ -13,6 +12,7 @@ use crate::geometry::{
     ring_signed_area, ring_unwrapped_dlon_sum, unit_arc_cross, unwrap_nonpolar_ring_lons,
     unwrap_ring_lons_with_pole, wrap_delta_lon_180, SphericalAabb3, DEGENERATE_CROSS_NORM2_EPS,
 };
+use crate::parallel;
 use crate::scanline::segment_intersects_aabb;
 use crate::{BBox, EdgeRule, PoleMode, RegionArena};
 
@@ -859,17 +859,14 @@ impl RegionSpatialIndex {
             };
         }
 
-        let per_part: Vec<(PreparedPart, IndexedPart, bool, PartBuildBuffers)> = arena
-            .parts
-            .par_iter()
-            .enumerate()
-            .map(|(part_idx, part)| {
+        let per_part: Vec<(PreparedPart, IndexedPart, bool, PartBuildBuffers)> =
+            parallel::par_map_collect(arena.parts.len(), |part_idx| {
                 let mut buf = PartBuildBuffers::default();
+                let part = &arena.parts[part_idx];
                 let (prepared, indexed, is_polar) =
                     build_part_into(arena, part_idx, part, arena_is_projected, &mut buf);
                 (prepared, indexed, is_polar, buf)
-            })
-            .collect();
+            });
 
         let mut total_rings = 0usize;
         let mut total_edges = 0usize;
