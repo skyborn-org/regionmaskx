@@ -15,6 +15,7 @@ use crate::fractional::{
 use crate::healpix::build_healpix_plan_parts;
 use crate::points::EARTH_RADIUS_KM;
 use crate::scanline::{mask_rectilinear_3d_sparse_bool, point_in_part};
+use crate::spatial::RegionSpatialIndex;
 use crate::unstructured::{tile_strictly_inside_part, CurvilinearTileBox, TILE_DIM};
 use crate::{CoreError, MaskOptions, PreparedRegions, ReductionKind, SparseMask3D};
 
@@ -26,6 +27,71 @@ const RMXP_MAGIC: [u8; 4] = *b"RMXP";
 const RMXP_VERSION: u16 = 1;
 const RMXP_HEADER_LEN: usize = 40;
 const RMXP_CHECKSUM_LEN: usize = 32;
+
+/// Evaluates weighted point-in-part hits for a contiguous range of cell indices.
+///
+/// Each cell's `(lon, lat)` coordinate is supplied by `point_at(c_idx)` so both
+/// unstructured arrays and HEALPix subset decoders share identical weight finiteness,
+/// `cos(lat)` scaling, candidate query, and per-cell region deduplication semantics.
+#[inline]
+pub(crate) fn eval_weighted_point_chunk<F>(
+    spatial: &RegionSpatialIndex,
+    cell_range: std::ops::Range<usize>,
+    weights: Option<&[f64]>,
+    cos_lat: bool,
+    opts: MaskOptions,
+    point_at: F,
+) -> Vec<(u32, u32, f64)>
+where
+    F: Fn(usize) -> (f64, f64),
+{
+    let mut candidates = Vec::new();
+    let mut hit_regions = Vec::new();
+    let mut out = Vec::new();
+
+    for c_idx in cell_range {
+        let (px, py) = point_at(c_idx);
+        if !px.is_finite() || !py.is_finite() {
+            continue;
+        }
+        let user_w = match weights {
+            Some(w) => w[c_idx],
+            None => 1.0,
+        };
+        if !user_w.is_finite() || user_w <= 0.0 {
+            continue;
+        }
+        let cos_w = if cos_lat {
+            (py * DEG2RAD).cos().max(0.0)
+        } else {
+            1.0
+        };
+        let combined = user_w * cos_w;
+        if !combined.is_finite() || combined <= 0.0 {
+            continue;
+        }
+
+        spatial.query_candidates_into(px, py, px, py, opts.wrap_lon, &mut candidates);
+        if candidates.is_empty() {
+            continue;
+        }
+        hit_regions.clear();
+        for &p_idx in &candidates {
+            let part = &spatial.parts()[p_idx as usize];
+            if point_in_part(spatial, part, px, py, opts) {
+                hit_regions.push(part.region_idx);
+            }
+        }
+        if !hit_regions.is_empty() {
+            hit_regions.sort_unstable();
+            hit_regions.dedup();
+            for &r_idx in &hit_regions {
+                out.push((r_idx, c_idx as u32, combined));
+            }
+        }
+    }
+    out
+}
 
 /// Validates optional `min_valid_frac` threshold (`None` or finite within `[0.0, 1.0]`).
 #[inline]
@@ -40,8 +106,9 @@ pub fn validate_min_valid_frac(min_valid_frac: Option<f64>) -> Result<Option<f64
     Ok(min_valid_frac)
 }
 
+/// Returns `true` when `valid_w / total_w` falls below `min_valid_frac` (within `1e-12` tolerance).
 #[inline]
-fn coverage_insufficient(valid_w: f64, total_w: f64, min_valid_frac: Option<f64>) -> bool {
+pub fn coverage_insufficient(valid_w: f64, total_w: f64, min_valid_frac: Option<f64>) -> bool {
     let Some(mvf) = min_valid_frac else {
         return false;
     };
@@ -51,8 +118,9 @@ fn coverage_insufficient(valid_w: f64, total_w: f64, min_valid_frac: Option<f64>
     total_w <= 0.0 || !valid_w.is_finite() || (valid_w + 1e-12 * total_w < mvf * total_w)
 }
 
+/// Selects the smaller `(value, index)` pair, breaking ties toward the smallest non-negative index.
 #[inline]
-fn pick_min_pair(a_val: f64, a_idx: i64, b_val: f64, b_idx: i64) -> (f64, i64) {
+pub fn pick_min_pair(a_val: f64, a_idx: i64, b_val: f64, b_idx: i64) -> (f64, i64) {
     if a_val < b_val {
         return (a_val, a_idx);
     }
@@ -69,8 +137,9 @@ fn pick_min_pair(a_val: f64, a_idx: i64, b_val: f64, b_idx: i64) -> (f64, i64) {
     (a_val, idx)
 }
 
+/// Selects the larger `(value, index)` pair, breaking ties toward the smallest non-negative index.
 #[inline]
-fn pick_max_pair(a_val: f64, a_idx: i64, b_val: f64, b_idx: i64) -> (f64, i64) {
+pub fn pick_max_pair(a_val: f64, a_idx: i64, b_val: f64, b_idx: i64) -> (f64, i64) {
     if a_val > b_val {
         return (a_val, a_idx);
     }
@@ -1174,53 +1243,9 @@ impl ReductionPlan {
         let eval_chunk = |chunk_idx: usize| -> Vec<(u32, u32, f64)> {
             let start = chunk_idx * UNSTRUCTURED_PLAN_CHUNK;
             let end = (start + UNSTRUCTURED_PLAN_CHUNK).min(n_cells);
-            let mut candidates = Vec::new();
-            let mut hit_regions = Vec::new();
-            let mut out = Vec::new();
-
-            for c_idx in start..end {
-                let px = lon[c_idx];
-                let py = lat[c_idx];
-                if !px.is_finite() || !py.is_finite() {
-                    continue;
-                }
-                let user_w = match weights {
-                    Some(w) => w[c_idx],
-                    None => 1.0,
-                };
-                if !user_w.is_finite() || user_w <= 0.0 {
-                    continue;
-                }
-                let cos_w = if cos_lat {
-                    (py * DEG2RAD).cos().max(0.0)
-                } else {
-                    1.0
-                };
-                let combined = user_w * cos_w;
-                if !combined.is_finite() || combined <= 0.0 {
-                    continue;
-                }
-
-                spatial.query_candidates_into(px, py, px, py, opts.wrap_lon, &mut candidates);
-                if candidates.is_empty() {
-                    continue;
-                }
-                hit_regions.clear();
-                for &p_idx in &candidates {
-                    let part = &spatial.parts()[p_idx as usize];
-                    if point_in_part(spatial, part, px, py, opts) {
-                        hit_regions.push(part.region_idx);
-                    }
-                }
-                if !hit_regions.is_empty() {
-                    hit_regions.sort_unstable();
-                    hit_regions.dedup();
-                    for &r_idx in &hit_regions {
-                        out.push((r_idx, c_idx as u32, combined));
-                    }
-                }
-            }
-            out
+            eval_weighted_point_chunk(spatial, start..end, weights, cos_lat, opts, |c_idx| {
+                (lon[c_idx], lat[c_idx])
+            })
         };
 
         let chunk_hits: Vec<Vec<(u32, u32, f64)>> = if opts.parallel && n_cells >= 4096 {

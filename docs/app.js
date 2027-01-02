@@ -278,6 +278,7 @@
       'btn.copy': 'COPY',
       'btn.copied': 'COPIED',
       'status.copied': 'Copied to clipboard',
+      'aria.contrastToggle': 'Toggle high contrast mode',
       'aria.themeToggle': 'Toggle color theme',
       'aria.langSwitch': 'Language switcher',
       'aria.mobileNav': 'Toggle navigation menu',
@@ -288,6 +289,8 @@
       'aria.benchMode': 'Benchmark metric mode',
       'aria.benchTable': 'Benchmark comparison table',
       'aria.installExtras': 'Optional installation commands',
+      'aria.sectionShortcuts': 'Section shortcuts',
+      'aria.scrollRuler': 'Page scroll ruler',
       'eye.ref': '06 / API & INSTALL',
       'eye.refMeta': '4-CRATE ARCHITECTURE · PYPI · APACHE-2.0',
       'ref.title': 'API &amp; <span class="accent">installation.</span>',
@@ -379,6 +382,7 @@
       'btn.copy': '复制',
       'btn.copied': '已复制',
       'status.copied': '已复制到剪贴板',
+      'aria.contrastToggle': '切换高对比度模式',
       'aria.themeToggle': '切换深浅色主题',
       'aria.langSwitch': '语言切换',
       'aria.mobileNav': '切换导航菜单',
@@ -389,6 +393,8 @@
       'aria.benchMode': '基准指标模式',
       'aria.benchTable': '性能基准对比表',
       'aria.installExtras': '可选依赖安装命令',
+      'aria.sectionShortcuts': '章节快捷导航',
+      'aria.scrollRuler': '页面滚动标尺',
       'eye.ref': '06 / 接口与安装',
       'eye.refMeta': '4-CRATE 架构 · PYPI · APACHE-2.0',
       'ref.title': 'API 概览与 <span class="accent">安装。</span>',
@@ -483,6 +489,7 @@
     document.documentElement.setAttribute('data-theme', state.theme);
     try {
       localStorage.setItem('regionmaskx-theme', state.theme);
+      localStorage.setItem('regionmaskx-atlas-theme', state.theme);
     } catch (e) {}
 
     var benchPlate = document.getElementById('bench-plate');
@@ -610,6 +617,14 @@
       var ariaKey = ariaNodes[a].getAttribute('data-i18n-aria');
       if (dict[ariaKey] !== undefined) {
         ariaNodes[a].setAttribute('aria-label', dict[ariaKey]);
+      }
+    }
+
+    var titleNodes = document.querySelectorAll('[data-i18n-title]');
+    for (var k = 0; k < titleNodes.length; k++) {
+      var titleKey = titleNodes[k].getAttribute('data-i18n-title');
+      if (dict[titleKey] !== undefined) {
+        titleNodes[k].setAttribute('title', dict[titleKey]);
       }
     }
 

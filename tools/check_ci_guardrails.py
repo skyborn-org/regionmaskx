@@ -8,6 +8,7 @@ import ast
 from bisect import bisect_right
 import concurrent.futures
 from dataclasses import dataclass
+import fnmatch
 import os
 import pathlib
 import re
@@ -36,7 +37,7 @@ BINARY_MEDIA_SUFFIXES = frozenset(
 )
 
 FORBIDDEN_HEAVY_TOP_IMPORTS = frozenset(
-    {"xarray", "dask", "pandas", "geopandas", "shapely", "matplotlib", "cartopy"}
+    {"xarray", "cf_xarray", "dask", "pandas", "geopandas", "shapely", "matplotlib", "cartopy"}
 )
 NO_NUMPY_TOP_MODULES = frozenset(
     {
@@ -837,16 +838,226 @@ UNVERIFIED_PIPE_SH_RE = re.compile(
     r"\b(?:curl|wget)\b[^|\n]*\|\s*(?:env\s+)?(?:ba)?sh\b|https?://sh\.rustup\.rs\b"
 )
 GH_RELEASE_DOWNLOAD_RE = re.compile(r"\bgh\s+release\s+download\b(?P<args>.*)")
+UBUNTU_LATEST_RE = re.compile(r"\bubuntu-latest\b")
+DOCKER_PULL_RE = re.compile(r"\bdocker\s+pull\b")
+DOCKER_PULL_GUARDED_RE = re.compile(r"\b(?:if|until)\b.*\bdocker\s+pull\b|\bdocker\s+pull\b.*(?:&&|\|\|)")
+SHELL_LOOP_START_RE = re.compile(r"^\s*(?:for|while|until)\b")
+SHELL_LOOP_DONE_RE = re.compile(r"^\s*done\b")
+SHELL_SLEEP_RE = re.compile(r"\bsleep\b")
+PR_LABEL_GUARD_RE = re.compile(r"\bgithub\.event\.pull_request\.labels\b")
+YAML_KEY_RE = re.compile(r"^(?P<indent> *)(?P<key>[A-Za-z0-9_-]+):(?P<rest>.*)$")
+LABELED_WORD_RE = re.compile(r"\blabeled\b")
+
+
+def _is_retried_docker_pull(lines: list[str], pull_idx: int) -> bool:
+    """Return True if the docker pull at pull_idx is guarded inside a retry loop with sleep."""
+    raw_line = lines[pull_idx]
+    code_part = raw_line.split("#", 1)[0]
+    if not DOCKER_PULL_GUARDED_RE.search(code_part):
+        return False
+    pull_indent = len(raw_line) - len(raw_line.lstrip(" "))
+
+    loop_start: int | None = None
+    loop_indent: int | None = None
+    if SHELL_LOOP_START_RE.match(code_part):
+        loop_start = pull_idx
+        loop_indent = pull_indent
+    else:
+        for idx in range(pull_idx - 1, max(-1, pull_idx - 25), -1):
+            candidate = lines[idx]
+            stripped = candidate.lstrip(" ")
+            if not stripped or stripped.startswith("#"):
+                continue
+            cand_code = candidate.split("#", 1)[0]
+            cand_indent = len(candidate) - len(stripped)
+            if cand_indent <= pull_indent and SHELL_LOOP_DONE_RE.match(cand_code):
+                break
+            if cand_indent < pull_indent and SHELL_LOOP_START_RE.match(cand_code):
+                loop_start = idx
+                loop_indent = cand_indent
+                break
+            if cand_indent < pull_indent and (stripped.startswith("- ") or stripped.startswith("run:")):
+                break
+
+    if loop_start is None or loop_indent is None:
+        return False
+
+    done_idx: int | None = None
+    for idx in range(pull_idx + 1, min(len(lines), pull_idx + 25)):
+        candidate = lines[idx]
+        stripped = candidate.lstrip(" ")
+        if not stripped or stripped.startswith("#"):
+            continue
+        cand_code = candidate.split("#", 1)[0]
+        cand_indent = len(candidate) - len(stripped)
+        if cand_indent == loop_indent and SHELL_LOOP_DONE_RE.match(cand_code):
+            done_idx = idx
+            break
+        if cand_indent < loop_indent:
+            break
+
+    if done_idx is None:
+        return False
+
+    return any(
+        SHELL_SLEEP_RE.search(lines[idx].split("#", 1)[0])
+        for idx in range(loop_start, done_idx + 1)
+        if not lines[idx].lstrip().startswith("#")
+    )
+
+
+def _check_workflow_job_timeouts(lines: list[str], label: str) -> list[str]:
+    """Return errors for any job under top-level 'jobs:' that omits job-level 'timeout-minutes'."""
+    errors: list[str] = []
+    in_jobs = False
+    job_indent: int | None = None
+    current_job: str | None = None
+    current_job_lineno = 0
+    prop_indent: int | None = None
+    has_timeout = False
+    is_reusable_call = False
+
+    def _finalize_job() -> None:
+        if current_job is not None and not has_timeout and not is_reusable_call:
+            errors.append(f"{label}:{current_job_lineno}: job {current_job!r} must declare 'timeout-minutes'")
+
+    for lineno, raw_line in enumerate(lines, 1):
+        stripped = raw_line.lstrip(" ")
+        if not stripped or stripped.startswith("#"):
+            continue
+        code_part = raw_line.split("#", 1)[0]
+        indent = len(raw_line) - len(stripped)
+
+        if not in_jobs:
+            if indent == 0 and re.match(r"^jobs:\s*$", code_part):
+                in_jobs = True
+            continue
+
+        if indent == 0:
+            _finalize_job()
+            in_jobs = False
+            current_job = None
+            break
+
+        if job_indent is None:
+            job_indent = indent
+
+        if indent == job_indent:
+            _finalize_job()
+            m = YAML_KEY_RE.match(code_part)
+            if m:
+                current_job = m.group("key")
+                current_job_lineno = lineno
+                prop_indent = None
+                has_timeout = False
+                is_reusable_call = False
+            else:
+                current_job = None
+            continue
+
+        if current_job is not None and indent > job_indent:
+            if prop_indent is None:
+                prop_indent = indent
+            if indent == prop_indent:
+                m = YAML_KEY_RE.match(code_part)
+                if m:
+                    key = m.group("key")
+                    rest = m.group("rest").strip()
+                    if key == "timeout-minutes" and rest:
+                        has_timeout = True
+                    elif key == "uses" and rest:
+                        is_reusable_call = True
+
+    if in_jobs:
+        _finalize_job()
+    return errors
+
+
+def _check_workflow_pr_labeled_trigger(lines: list[str], label: str) -> list[str]:
+    """Require 'labeled' in on.pull_request.types when a workflow checks PR labels."""
+    first_guard_lineno: int | None = None
+    for lineno, raw_line in enumerate(lines, 1):
+        if raw_line.lstrip().startswith("#"):
+            continue
+        if PR_LABEL_GUARD_RE.search(raw_line.split("#", 1)[0]):
+            first_guard_lineno = lineno
+            break
+    if first_guard_lineno is None:
+        return []
+
+    in_on = False
+    on_child_indent: int | None = None
+    pr_lineno: int | None = None
+    pr_indent: int | None = None
+    in_pr = False
+    in_types = False
+    types_indent: int | None = None
+    has_labeled = False
+
+    for lineno, raw_line in enumerate(lines, 1):
+        stripped = raw_line.lstrip(" ")
+        if not stripped or stripped.startswith("#"):
+            continue
+        code_part = raw_line.split("#", 1)[0]
+        indent = len(raw_line) - len(stripped)
+
+        if not in_on:
+            if indent == 0 and re.match(r"^['\"]?on['\"]?:\s*$", code_part):
+                in_on = True
+            continue
+
+        if indent == 0:
+            break
+
+        if on_child_indent is None:
+            on_child_indent = indent
+
+        if in_types and types_indent is not None:
+            if indent > types_indent:
+                if re.match(r"^-\s*['\"]?labeled['\"]?\s*$", stripped.split("#", 1)[0]):
+                    has_labeled = True
+                continue
+            in_types = False
+
+        if in_pr and pr_indent is not None:
+            if indent <= pr_indent:
+                in_pr = False
+            else:
+                m = YAML_KEY_RE.match(code_part)
+                if m and m.group("key") == "types":
+                    rest = m.group("rest").strip()
+                    if rest:
+                        if LABELED_WORD_RE.search(rest):
+                            has_labeled = True
+                    else:
+                        in_types = True
+                        types_indent = indent
+                continue
+
+        if indent == on_child_indent:
+            m = YAML_KEY_RE.match(code_part)
+            if m and m.group("key") == "pull_request":
+                pr_lineno = lineno
+                pr_indent = indent
+                in_pr = True
+
+    if has_labeled:
+        return []
+
+    report_lineno = pr_lineno if pr_lineno is not None else first_guard_lineno
+    return [
+        f"{label}:{report_lineno}: workflow checks github.event.pull_request.labels "
+        "but 'on.pull_request.types' omits 'labeled'"
+    ]
 
 
 def check_workflow_pinning_source(source: str, label: str) -> list[str]:
-    """Reject unpinned GitHub Actions, :latest container tags, and unverified downloads."""
+    """Reject unpinned GitHub Actions, :latest container tags, unverified downloads, and workflow drift."""
     errors: list[str] = []
-    non_comment_lines = [
-        line.split("#", 1)[0] for line in source.splitlines() if not line.lstrip().startswith("#")
-    ]
+    lines = source.splitlines()
+    non_comment_lines = [line.split("#", 1)[0] for line in lines if not line.lstrip().startswith("#")]
     has_sha256_check = any("sha256sum" in line for line in non_comment_lines)
-    for lineno, raw_line in enumerate(source.splitlines(), 1):
+    for lineno, raw_line in enumerate(lines, 1):
         if raw_line.lstrip().startswith("#"):
             continue
         code_part = raw_line.split("#", 1)[0]
@@ -883,6 +1094,17 @@ def check_workflow_pinning_source(source: str, label: str) -> list[str]:
                 errors.append(
                     f"{label}:{lineno}: 'gh release download' must verify downloaded artifacts with sha256sum"
                 )
+        if UBUNTU_LATEST_RE.search(code_part):
+            errors.append(
+                f"{label}:{lineno}: floating 'ubuntu-latest' runner is forbidden — "
+                "pin an explicit version such as 'ubuntu-24.04'"
+            )
+        if DOCKER_PULL_RE.search(code_part) and not _is_retried_docker_pull(lines, lineno - 1):
+            errors.append(
+                f"{label}:{lineno}: bare 'docker pull' must be wrapped in a retry loop with backoff"
+            )
+    errors.extend(_check_workflow_job_timeouts(lines, label))
+    errors.extend(_check_workflow_pr_labeled_trigger(lines, label))
     return errors
 
 
@@ -901,6 +1123,200 @@ def scan_workflow_pinning(root: pathlib.Path) -> list[str]:
     return errors
 
 
+def _parse_pyproject_readme_and_excludes(source: str) -> tuple[str | None, list[str]]:
+    """Extract [project].readme path and [tool.maturin].exclude patterns using stdlib only."""
+    if sys.version_info >= (3, 11):
+        import tomllib
+
+        data = tomllib.loads(source)
+        raw_readme = data.get("project", {}).get("readme")
+        readme: str | None = None
+        if isinstance(raw_readme, str):
+            readme = raw_readme.strip()
+        elif isinstance(raw_readme, dict) and isinstance(raw_readme.get("file"), str):
+            readme = raw_readme["file"].strip()
+        raw_excludes = data.get("tool", {}).get("maturin", {}).get("exclude", [])
+        excludes: list[str] = []
+        if isinstance(raw_excludes, list):
+            for item in raw_excludes:
+                if isinstance(item, str) and item.strip():
+                    excludes.append(item.strip())
+                elif isinstance(item, dict) and isinstance(item.get("path"), str) and item["path"].strip():
+                    excludes.append(item["path"].strip())
+        return readme, excludes
+    readme = None
+    excludes = []
+    section = ""
+    collecting = False
+    buf: list[str] = []
+    for raw_line in source.splitlines():
+        code = raw_line.split("#", 1)[0].strip()
+        if not code:
+            continue
+        if code.startswith("[") and not collecting:
+            section = code
+            continue
+        if section == "[project]" and readme is None and code.startswith("readme"):
+            m = re.search(r'"([^"]+)"|\'([^\']+)\'', code)
+            if m:
+                readme = (m.group(1) or m.group(2) or "").strip()
+        elif section == "[tool.maturin]":
+            if not collecting and re.match(r"^exclude\s*=", code):
+                rhs = code.split("=", 1)[1].strip()
+                buf = [rhs]
+                collecting = "]" not in rhs
+                if not collecting:
+                    for g1, g2 in re.findall(r'"([^"]+)"|\'([^\']+)\'', " ".join(buf)):
+                        val = (g1 or g2).strip()
+                        if val:
+                            excludes.append(val)
+            elif collecting:
+                buf.append(code)
+                if "]" in code:
+                    collecting = False
+                    for g1, g2 in re.findall(r'"([^"]+)"|\'([^\']+)\'', " ".join(buf)):
+                        val = (g1 or g2).strip()
+                        if val:
+                            excludes.append(val)
+    return readme, excludes
+
+
+def _maturin_exclude_matches_path(pattern: str, rel_path: str) -> bool:
+    """Return True if a [tool.maturin].exclude glob pattern matches a normalized relative path."""
+    pat = pattern.strip().lstrip("./")
+    if not pat:
+        return False
+    if pat == rel_path or fnmatch.fnmatchcase(rel_path, pat):
+        return True
+    if pat.startswith("**/") and fnmatch.fnmatchcase(rel_path, pat[3:]):
+        return True
+    return False
+
+
+def check_pyproject_sdist_source(source: str, label: str = "pyproject.toml") -> list[str]:
+    """Reject [tool.maturin].exclude patterns that exclude [project].readme from sdists."""
+    readme, excludes = _parse_pyproject_readme_and_excludes(source)
+    if not readme:
+        return []
+    readme_norm = readme.lstrip("./")
+    errors: list[str] = []
+    for pat in excludes:
+        if _maturin_exclude_matches_path(pat, readme_norm):
+            errors.append(
+                f"{label}: [tool.maturin].exclude pattern {pat!r} excludes [project].readme "
+                f"({readme_norm!r}) — remove it or exclude specific non-package files instead"
+            )
+    return errors
+
+
+def scan_pyproject_sdist(root: pathlib.Path) -> list[str]:
+    """Fail if pyproject.toml excludes [project].readme via [tool.maturin].exclude."""
+    pyproject = root / "pyproject.toml"
+    if not pyproject.is_file():
+        return []
+    return check_pyproject_sdist_source(
+        pyproject.read_text(encoding="utf-8", errors="ignore"), "pyproject.toml"
+    )
+
+
+def _extract_workflow_job_blocks(source: str) -> dict[str, list[str]]:
+    """Extract top-level job blocks under `jobs:` keyed by job ID."""
+    blocks: dict[str, list[str]] = {}
+    in_jobs = False
+    current_job: str | None = None
+    for raw_line in source.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if indent == 0:
+            in_jobs = stripped == "jobs:"
+            current_job = None
+            continue
+        if not in_jobs:
+            continue
+        if indent == 2 and stripped.endswith(":"):
+            current_job = stripped[:-1].strip()
+            blocks[current_job] = []
+            continue
+        if current_job is not None:
+            blocks[current_job].append(raw_line)
+    return blocks
+
+
+def _job_needs_includes(job_lines: list[str], target: str) -> bool:
+    """Return True if a workflow job's `needs:` clause references `target`."""
+    for idx, line in enumerate(job_lines):
+        stripped = line.split("#", 1)[0].strip()
+        if not stripped.startswith("needs:"):
+            continue
+        rest = stripped.split(":", 1)[1].strip()
+        if rest:
+            if rest.startswith("[") and rest.endswith("]"):
+                items = [item.strip().strip("\"'") for item in rest[1:-1].split(",")]
+                return target in items
+            return rest.strip("\"'") == target
+        base_indent = len(line) - len(line.lstrip(" "))
+        for follow in job_lines[idx + 1 :]:
+            f_stripped = follow.split("#", 1)[0].strip()
+            if not f_stripped:
+                continue
+            f_indent = len(follow) - len(follow.lstrip(" "))
+            if f_indent <= base_indent:
+                break
+            if f_stripped.startswith("-"):
+                item = f_stripped[1:].strip().strip("\"'")
+                if item == target:
+                    return True
+    return False
+
+
+def check_sdist_workflow_source(
+    source: str,
+    label: str = ".github/workflows/build-wheels.yml",
+) -> list[str]:
+    """Verify build-wheels.yml builds/uploads sdist and wires publish + provenance attestation."""
+    errors: list[str] = []
+    jobs = _extract_workflow_job_blocks(source)
+    sdist_lines = jobs.get("build_sdist")
+    if sdist_lines is None:
+        errors.append(f"{label}: missing required 'build_sdist' job")
+    else:
+        sdist_text = "\n".join(sdist_lines)
+        if "maturin sdist" not in sdist_text:
+            errors.append(f"{label}: job 'build_sdist' must run 'maturin sdist'")
+        if not re.search(r"(?m)^\s*name:\s*sdist\s*$", sdist_text):
+            errors.append(f"{label}: job 'build_sdist' must upload artifact named 'sdist'")
+        if "dist/*.tar.gz" not in sdist_text:
+            errors.append(f"{label}: job 'build_sdist' must upload 'dist/*.tar.gz'")
+
+    publish_lines = jobs.get("publish")
+    if publish_lines is None:
+        errors.append(f"{label}: missing required 'publish' job")
+    else:
+        if not _job_needs_includes(publish_lines, "build_sdist"):
+            errors.append(f"{label}: job 'publish' must include 'build_sdist' in 'needs'")
+        publish_text = "\n".join(publish_lines)
+        if "actions/attest-build-provenance" not in publish_text:
+            errors.append(f"{label}: job 'publish' must attest build provenance")
+        elif "artifacts/*.tar.gz" not in publish_text:
+            errors.append(
+                f"{label}: job 'publish' actions/attest-build-provenance must include 'artifacts/*.tar.gz'"
+            )
+    return errors
+
+
+def scan_sdist_workflow(root: pathlib.Path) -> list[str]:
+    """Fail if .github/workflows/build-wheels.yml omits sdist build, publish, or attestation wiring."""
+    wf = root / ".github" / "workflows" / "build-wheels.yml"
+    if not wf.is_file():
+        return []
+    return check_sdist_workflow_source(
+        wf.read_text(encoding="utf-8", errors="ignore"),
+        ".github/workflows/build-wheels.yml",
+    )
+
+
 def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     """Run all guardrail checks and return diagnostic messages."""
     errors: list[str] = []
@@ -912,6 +1328,8 @@ def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     errors.extend(scan_roadmap_stage_filenames(root))
     errors.extend(scan_rust_allow_attributes(root))
     errors.extend(scan_workflow_pinning(root))
+    errors.extend(scan_pyproject_sdist(root))
+    errors.extend(scan_sdist_workflow(root))
     if base_ref:
         errors.extend(scan_pr_diff(root, base_ref))
     return errors

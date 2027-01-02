@@ -91,7 +91,7 @@ jobs:
       matrix:
         include:
           - arch: x86_64
-            runs-on: ubuntu-latest
+            runs-on: ubuntu-24.04
             image: quay.io/pypa/manylinux2014_x86_64:2026.12.26-1@sha256:f81113e126974508e12937930bb5a5bcee46584068c63bad39b0c2f55b9ed302
             wheel_glob: "*manylinux2014_x86_64*.whl"
             rustup_target: x86_64-unknown-linux-gnu
@@ -135,7 +135,15 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/manylinux-cache/cargo" "$RUNNER_TEMP/manylinux-cache/rustup" "$RUNNER_TEMP/manylinux-cache/target"
-          docker pull "$IMAGE"
+          for attempt in 1 2 3; do
+            if docker pull "$IMAGE"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
           docker run --rm \
             -e FULL_MATRIX="${{ env.FULL_MATRIX }}" \
             -e CARGO_HOME="/cache/cargo" \
@@ -488,11 +496,137 @@ jobs:
           path: dist/*.whl
           if-no-files-found: error
 
+  build_sdist:
+    needs: [preflight]
+    name: Build and verify source distribution (sdist)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "sdist-linux-x86_64"
+
+      - name: Build source distribution
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m pip install --no-cache-dir --upgrade pip "maturin>=1.0,<2.0"
+          maturin sdist --out dist
+
+      - name: Verify sdist archive contents
+        shell: bash
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          python -B - <<'PY'
+          import os, pathlib, tarfile, tomllib
+
+          version = os.environ["VERSION"]
+          sdists = sorted(pathlib.Path("dist").glob("*.tar.gz"))
+          expected_name = f"regionmaskx-{version}.tar.gz"
+          assert len(sdists) == 1 and sdists[0].name == expected_name, (
+              f"Expected exactly 1 sdist ({expected_name}), found {[p.name for p in sdists]}"
+          )
+          cargo = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          workspace_members = cargo["workspace"]["members"]
+          prefix = f"regionmaskx-{version}/"
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              members = [m.name for m in tf.getmembers()]
+          assert members, "sdist archive is empty"
+          rel_paths: set[str] = set()
+          for name in members:
+              assert name.startswith(prefix), f"Unexpected sdist entry outside {prefix}: {name}"
+              rel = name[len(prefix):]
+              if not rel:
+                  continue
+              parts = rel.split("/")
+              assert not rel.endswith(".pyc") and "__pycache__" not in parts, (
+                  f"Disallowed bytecode entry in sdist: {rel}"
+              )
+              assert "target" not in parts, f"Disallowed target/ entry in sdist: {rel}"
+              rel_paths.add(rel)
+          required = {
+              "PKG-INFO",
+              "pyproject.toml",
+              "README.md",
+              "LICENSE",
+              "NOTICE",
+              "Cargo.toml",
+              "Cargo.lock",
+              "src/regionmaskx/__init__.py",
+              "src/regionmaskx/py.typed",
+              *(f"{member}/Cargo.toml" for member in workspace_members),
+          }
+          missing = sorted(required - rel_paths)
+          assert not missing, f"Missing required sdist entries: {missing}"
+          print(f"Verified sdist archive contents: {sdists[0].name} ({len(rel_paths)} entries)")
+          PY
+
+      - name: Rebuild and smoke test from unpacked sdist
+        shell: bash
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          SDIST=$(realpath "$(find dist -maxdepth 1 -name '*.tar.gz' | head -n 1)")
+          WORKDIR="$RUNNER_TEMP/sdist-verify"
+          rm -rf "$WORKDIR"
+          mkdir -p "$WORKDIR/src" "$WORKDIR/target"
+          tar -xzf "$SDIST" -C "$WORKDIR/src"
+          UNPACKED_DIR=$(find "$WORKDIR/src" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+          cd "$WORKDIR"
+          python -B -m venv "$WORKDIR/venv"
+          "$WORKDIR/venv/bin/python" -B -m pip install --no-cache-dir --upgrade pip "maturin>=1.0,<2.0" numpy
+          CARGO_TARGET_DIR="$WORKDIR/target" "$WORKDIR/venv/bin/python" -B -m pip install --no-cache-dir --no-build-isolation --no-deps "$UNPACKED_DIR"
+          "$WORKDIR/venv/bin/python" -B - <<'PY'
+          import os, sys
+          import numpy as np
+          import regionmaskx as rmx
+
+          for mod in ("xarray", "pandas", "geopandas", "shapely", "matplotlib", "cartopy", "dask"):
+              assert mod not in sys.modules, f"Forbidden eager import: {mod}"
+
+          assert rmx.__version__ == os.environ["VERSION"], (
+              f"Version mismatch: {rmx.__version__!r} != {os.environ['VERSION']!r}"
+          )
+          print("SDIST_REBUILD_OK", rmx.__version__, rmx.registry_info())
+          countries = rmx.defined_regions.natural_earth.countries_110[["China", "India"]]
+          lon = np.linspace(-179.5, 179.5, 36)
+          lat = np.linspace(-89.5, 89.5, 18)
+          m = countries.mask(lon, lat, as_numpy=True)
+          assert m.shape == (18, 36) and m.dtype == np.int16
+          frac = countries.mask_3D_frac(lon, lat, drop=False, as_numpy=True)
+          assert frac.shape == (2, 18, 36)
+          data = np.ones((2, 18, 36), dtype=np.float32)
+          means = countries.regional_mean(data, lon, lat, weights="cos_lat")
+          np.testing.assert_allclose(means, np.ones((2, 2)), rtol=1e-5)
+          PY
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
   publish:
     name: Publish release & PyPI
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [preflight, build_linux, build_macos, build_windows]
+    needs: [preflight, build_linux, build_macos, build_windows, build_sdist]
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     environment: pypi
     permissions:
       contents: write
@@ -509,12 +643,14 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Verify full 35-wheel cross-platform matrix parity
+      - name: Verify full 35-wheel cross-platform matrix parity and sdist
         shell: bash
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
         run: |
           set -euo pipefail
           python3 -B - <<'PY'
-          import fnmatch, pathlib
+          import fnmatch, os, pathlib
           whls = sorted(pathlib.Path("artifacts").glob("*.whl"))
           expected_tags = {
               "cp310-cp310",
@@ -539,7 +675,12 @@ jobs:
                   f"Publish matrix mismatch for {plat}: expected {sorted(expected_tags)}, got {sorted(tags)} ({len(matched)} files)"
               )
           assert len(whls) == 35, f"Expected 35 wheels, found {len(whls)}"
-          print("Publish matrix parity verified (35 wheels across 5 platforms x cp310-cp315 + cp314t)")
+          sdists = sorted(pathlib.Path("artifacts").glob("*.tar.gz"))
+          expected_sdist = f"regionmaskx-{os.environ['VERSION']}.tar.gz"
+          assert len(sdists) == 1 and sdists[0].name == expected_sdist, (
+              f"Expected 1 sdist ({expected_sdist}), found {[p.name for p in sdists]}"
+          )
+          print(f"Publish matrix parity verified (35 wheels across 5 platforms x cp310-cp315 + cp314t + {sdists[0].name})")
           PY
 
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
@@ -556,6 +697,7 @@ jobs:
         with:
           subject-path: |
             artifacts/*.whl
+            artifacts/*.tar.gz
             SHA256SUMS.txt
 
       - name: Prepare release notes from CHANGELOG.md

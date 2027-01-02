@@ -17,7 +17,7 @@
   <script>
     (function () {
       try {
-        var saved = localStorage.getItem('regionmaskx-theme');
+        var saved = localStorage.getItem('regionmaskx-theme') || localStorage.getItem('regionmaskx-atlas-theme');
         var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
         document.documentElement.setAttribute('data-theme', saved || (prefersDark ? 'dark' : 'light'));
         var savedContrast = localStorage.getItem('regionmaskx-contrast');
@@ -58,8 +58,8 @@
           <button type="button" id="lang-en" class="seg-btn hud-label is-active" aria-pressed="true" data-lang="en">EN</button>
           <button type="button" id="lang-zh" class="seg-btn hud-label" aria-pressed="false" data-lang="zh">中文</button>
         </div>
-        <button type="button" id="contrast-toggle" class="tool-btn tool-btn--contrast" aria-label="Toggle high contrast mode" aria-pressed="false" title="Toggle high contrast">
-          <span id="contrast-icon" aria-hidden="true">HC</span>
+        <button type="button" id="contrast-toggle" class="tool-btn tool-btn--contrast" aria-label="Toggle high contrast mode" data-i18n-aria="aria.contrastToggle" data-i18n-title="aria.contrastToggle" aria-pressed="false" title="Toggle high contrast mode">
+          <span id="contrast-icon" aria-hidden="true"><svg class="contrast-glyph" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><rect x="2" y="2" width="12" height="12" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M2.5 13.5 L13.5 2.5 L13.5 13.5 Z" fill="currentColor"/></svg></span>
         </button>
         <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" data-i18n-aria="aria.themeToggle" aria-pressed="false" title="Toggle theme">
           <span id="theme-icon" aria-hidden="true">◐</span>
@@ -447,6 +447,7 @@
                 <button type="button" id="copy-install-btn" class="invert-block hud-label" data-i18n="btn.copy">COPY</button>
               </div>
               <pre class="install-extras" tabindex="0" role="region" aria-label="Optional installation commands" data-i18n-aria="aria.installExtras"><code>pip install "regionmaskx[xarray]"     # xarray integration
+pip install "regionmaskx[cf]"         # xarray + cf-xarray CF coordinates
 pip install "regionmaskx[dask]"       # xarray + Dask workflows
 pip install "regionmaskx[plot]"       # matplotlib, cartopy &amp; shapely helpers
 pip install "regionmaskx[geopandas]"  # GeoDataFrame interop
@@ -480,6 +481,16 @@ pip install "regionmaskx[all]"        # all optional dependencies</code></pre>
         <span class="tick tick--left"></span>
         <span class="tick tick--right"></span>
       </div>
+      <nav class="footer-ecosystem" aria-label="Skyborn ecosystem">
+        <span class="footer-ecosystem__label hud-label">SKYBORN ECOSYSTEM</span>
+        <div class="footer-ecosystem__links hud-label">
+          <a href="https://gribx.readthedocs.io/en/latest/" target="_blank" rel="noopener noreferrer">gribx</a>
+          <a href="https://netcdf-rust.readthedocs.io/en/latest/" target="_blank" rel="noopener noreferrer">netcdf-rust <span>(netcdfrust)</span></a>
+          <a href="https://regionmaskx.readthedocs.io/en/latest/" aria-current="page">regionmaskx</a>
+          <a href="https://skyborn-plot.readthedocs.io/en/latest/" target="_blank" rel="noopener noreferrer">skyborn-plot <span>(skybornplot)</span></a>
+          <a href="https://github.com/skyborn-org/skyborn-tutorials" target="_blank" rel="noopener noreferrer">skyborn-tutorials ↗</a>
+        </div>
+      </nav>
       <div class="footer-inner">
         <span class="hud-label" data-i18n="foot.copy">REGIONMASKX · APACHE-2.0 · SKYBORN-ORG</span>
         <div class="footer-links hud-label">
@@ -494,12 +505,14 @@ pip install "regionmaskx[all]"        # all optional dependencies</code></pre>
 
   <!-- Interactive Right-Hand Vertical Scroll Ruler (Desktop >= 1024px) -->
   <div class="ruler-frost" aria-hidden="true"></div>
-  <div id="ruler-labels" class="ruler-labels" aria-label="Section shortcuts"></div>
+  <div id="ruler-labels" class="ruler-labels" aria-label="Section shortcuts" data-i18n-aria="aria.sectionShortcuts"></div>
   <div
     id="scroll-ruler"
     class="scroll-ruler"
     role="scrollbar"
     aria-label="Page scroll ruler"
+    data-i18n-aria="aria.scrollRuler"
+    aria-controls="main-content"
     aria-orientation="vertical"
     aria-valuemin="0"
     aria-valuemax="100"

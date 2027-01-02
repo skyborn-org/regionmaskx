@@ -196,3 +196,159 @@ def test_fast_verify_hygiene_and_rust_quality_match_ci():
     )
     assert any("--all-features --all-targets" in cmd for cmd in rust_cmds)
     assert any("--no-default-features --lib --bins" in cmd for cmd in rust_cmds)
+
+
+def test_workflow_hardening_guardrails():
+    assert guardrails.scan_workflow_pinning(REPO_ROOT) == []
+
+    missing_timeout = guardrails.check_workflow_pinning_source(
+        "jobs:\n  publish:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo ok\n",
+        ".github/workflows/build-wheels.yml",
+    )
+    assert any("timeout-minutes" in e and "publish" in e for e in missing_timeout)
+
+    step_only_timeout = guardrails.check_workflow_pinning_source(
+        "jobs:\n"
+        "  publish:\n"
+        "    runs-on: ubuntu-24.04\n"
+        "    steps:\n"
+        "      - run: echo ok\n"
+        "        timeout-minutes: 5\n",
+        ".github/workflows/build-wheels.yml",
+    )
+    assert any("timeout-minutes" in e and "publish" in e for e in step_only_timeout)
+
+    floating_ubuntu = guardrails.check_workflow_pinning_source(
+        "jobs:\n  build:\n    runs-on: ubuntu-latest\n    timeout-minutes: 10\n",
+        ".github/workflows/build-wheels.yml",
+    )
+    assert any("ubuntu-latest" in e for e in floating_ubuntu)
+
+    bare_docker_pull = guardrails.check_workflow_pinning_source(
+        "jobs:\n"
+        "  build:\n"
+        "    runs-on: ubuntu-24.04\n"
+        "    timeout-minutes: 10\n"
+        "    steps:\n"
+        "      - run: |\n"
+        '          docker pull "$IMAGE"\n',
+        ".github/workflows/build-wheels.yml",
+    )
+    assert any("docker pull" in e for e in bare_docker_pull)
+
+    missing_labeled = guardrails.check_workflow_pinning_source(
+        "on:\n"
+        "  pull_request:\n"
+        "    branches: [main]\n"
+        "jobs:\n"
+        "  build_macos:\n"
+        "    if: contains(github.event.pull_request.labels.*.name, 'full-ci')\n"
+        "    runs-on: macos-15\n"
+        "    timeout-minutes: 45\n",
+        ".github/workflows/build-wheels.yml",
+    )
+    assert any("labeled" in e for e in missing_labeled)
+
+    valid_flow = (
+        "on:\n"
+        "  pull_request:\n"
+        "    branches: [main]\n"
+        "    types: [opened, synchronize, reopened, labeled]\n"
+        "jobs:\n"
+        "  build_linux:\n"
+        "    if: contains(github.event.pull_request.labels.*.name, 'full-ci')\n"
+        "    runs-on: ubuntu-24.04\n"
+        "    timeout-minutes: 45\n"
+        "    steps:\n"
+        "      - run: |\n"
+        "          for attempt in 1 2 3; do\n"
+        '            if docker pull "$IMAGE"; then\n'
+        "              break\n"
+        "            fi\n"
+        "            sleep $((attempt * 5))\n"
+        "          done\n"
+        "  build_windows:\n"
+        "    runs-on: windows-latest\n"
+        "    timeout-minutes: 45\n"
+    )
+    assert guardrails.check_workflow_pinning_source(valid_flow, ".github/workflows/build-wheels.yml") == []
+
+    valid_block = (
+        "on:\n"
+        "  pull_request:\n"
+        "    types:\n"
+        "      - opened\n"
+        "      - labeled\n"
+        "jobs:\n"
+        "  build_macos:\n"
+        "    if: contains(github.event.pull_request.labels.*.name, 'full-ci')\n"
+        "    runs-on: macos-15\n"
+        "    timeout-minutes: 45\n"
+    )
+    assert guardrails.check_workflow_pinning_source(valid_block, ".github/workflows/build-wheels.yml") == []
+
+
+def test_pyproject_sdist_readme_exclusion_guardrail() -> None:
+    assert guardrails.scan_pyproject_sdist(REPO_ROOT) == []
+
+    wildcard_conflict = (
+        '[project]\nname = "regionmaskx"\nreadme = "README.md"\n'
+        '[tool.maturin]\nexclude = ["docs/**", "*.md"]\n'
+    )
+    errs = guardrails.check_pyproject_sdist_source(wildcard_conflict)
+    assert len(errs) == 1 and "*.md" in errs[0] and "README.md" in errs[0]
+
+    direct_conflict = (
+        '[project]\nname = "regionmaskx"\nreadme = { file = "README.md", content-type = "text/markdown" }\n'
+        '[tool.maturin]\nexclude = ["README.md", "**/*.md"]\n'
+    )
+    errs_direct = guardrails.check_pyproject_sdist_source(direct_conflict)
+    assert len(errs_direct) == 2
+
+    clean = (
+        '[project]\nname = "regionmaskx"\nreadme = "README.md"\n'
+        '[tool.maturin]\nexclude = ["docs/**", "AGENTS.md", "CHANGELOG.md"]\n'
+    )
+    assert guardrails.check_pyproject_sdist_source(clean) == []
+
+
+def test_build_wheels_sdist_workflow_guardrail() -> None:
+    assert guardrails.scan_sdist_workflow(REPO_ROOT) == []
+
+    missing_sdist = (
+        "jobs:\n"
+        "  publish:\n"
+        "    needs: [preflight, build_linux]\n"
+        "    steps:\n"
+        "      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8\n"
+        "        with:\n"
+        "          subject-path: |\n"
+        "            artifacts/*.whl\n"
+        "            SHA256SUMS.txt\n"
+    )
+    errs = guardrails.check_sdist_workflow_source(missing_sdist)
+    assert any("missing required 'build_sdist' job" in e for e in errs)
+    assert any("include 'build_sdist' in 'needs'" in e for e in errs)
+    assert any("artifacts/*.tar.gz" in e for e in errs)
+
+    valid_wf = (
+        "jobs:\n"
+        "  build_sdist:\n"
+        "    needs: [preflight]\n"
+        "    steps:\n"
+        "      - run: maturin sdist --out dist\n"
+        "      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9\n"
+        "        with:\n"
+        "          name: sdist\n"
+        "          path: dist/*.tar.gz\n"
+        "  publish:\n"
+        "    needs: [preflight, build_linux, build_sdist]\n"
+        "    steps:\n"
+        "      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8\n"
+        "        with:\n"
+        "          subject-path: |\n"
+        "            artifacts/*.whl\n"
+        "            artifacts/*.tar.gz\n"
+        "            SHA256SUMS.txt\n"
+    )
+    assert guardrails.check_sdist_workflow_source(valid_wf) == []

@@ -57,10 +57,10 @@
   <text x="172" y="270" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#38bdf8">56×</text>
 
   <!-- Left X-axis labels -->
-  <text x="28" y="298" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.45">1×</text>
-  <text x="106" y="298" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.45">10×</text>
-  <text x="184" y="298" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.45">100×</text>
-  <text x="262" y="298" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.45">1,000×</text>
+  <text x="28" y="298" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.55">1×</text>
+  <text x="106" y="298" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.55">10×</text>
+  <text x="184" y="298" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.55">100×</text>
+  <text x="262" y="298" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.55">1,000×</text>
 
   <!-- ==================== RIGHT: Peak RSS (GiB) & Native HEALPix ==================== -->
   <text x="478" y="34" font-family="'Archivo', 'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="700" letter-spacing="-0.01em" fill="#f2f1ee">Peak Subprocess RSS (GiB)</text>
@@ -68,7 +68,7 @@
   <!-- Right legend -->
   <rect x="720" y="25" width="8" height="8" fill="#f4a82c"/>
   <text x="732" y="33" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#f2f1ee" fill-opacity="0.62">regionmaskx</text>
-  <rect x="810" y="25" width="8" height="8" fill="#3f434e"/>
+  <rect x="810" y="25" width="8" height="8" fill="#6e7382"/>
   <text x="822" y="33" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#f2f1ee" fill-opacity="0.62">regionmask</text>
 
   <!-- Right gridlines -->
@@ -82,7 +82,7 @@
   <text x="872" y="65" text-anchor="end" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#f4a82c">27.2× less</text>
   <rect x="478" y="72" width="10.3" height="10" fill="#f4a82c"/>
   <text x="495" y="81" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#f4a82c">630 MiB</text>
-  <rect x="478" y="86" width="279.2" height="10" fill="#3f434e"/>
+  <rect x="478" y="86" width="279.2" height="10" fill="#6e7382"/>
   <text x="764" y="95" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#f2f1ee" fill-opacity="0.56">16.8 GiB</text>
 
   <!-- RSS Row 2 -->
@@ -90,7 +90,7 @@
   <text x="872" y="118" text-anchor="end" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#f4a82c">23.0× less</text>
   <rect x="478" y="125" width="9.4" height="10" fill="#f4a82c"/>
   <text x="494" y="134" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#f4a82c">576 MiB</text>
-  <rect x="478" y="139" width="216.0" height="10" fill="#3f434e"/>
+  <rect x="478" y="139" width="216.0" height="10" fill="#6e7382"/>
   <text x="701" y="148" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#f2f1ee" fill-opacity="0.56">13.0 GiB</text>
 
   <!-- RSS Row 3 -->
@@ -98,14 +98,14 @@
   <text x="872" y="171" text-anchor="end" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#f4a82c">5.1× less</text>
   <rect x="478" y="178" width="7.5" height="10" fill="#f4a82c"/>
   <text x="492" y="187" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#f4a82c">462 MiB</text>
-  <rect x="478" y="192" width="38.6" height="10" fill="#3f434e"/>
+  <rect x="478" y="192" width="38.6" height="10" fill="#6e7382"/>
   <text x="523" y="201" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#f2f1ee" fill-opacity="0.56">2.31 GiB</text>
 
   <!-- Right X-axis labels -->
-  <text x="478" y="229" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.45">0</text>
-  <text x="578" y="229" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.45">6</text>
-  <text x="678" y="229" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.45">12</text>
-  <text x="778" y="229" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.45">18 GiB</text>
+  <text x="478" y="229" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.55">0</text>
+  <text x="578" y="229" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.55">6</text>
+  <text x="678" y="229" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.55">12</text>
+  <text x="778" y="229" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.55">18 GiB</text>
 
   <!-- Native HEALPix Callout Box (bottom right) -->
   <rect x="478" y="244" width="394" height="58" fill="#18191e" stroke="#f2f1ee" stroke-opacity="0.16" stroke-width="1"/>

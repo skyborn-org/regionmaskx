@@ -234,7 +234,8 @@ def test_geoseries_and_all_geopandas_entrypoints() -> None:
         crs="EPSG:4326",
     )
 
-    r_cls = rmx.Regions.from_geodataframe(gs)
+    r_cls = rmx.Regions.from_geodataframe(gs, names=None, abbrevs=None)
+    r_fn_default = rmx.from_geopandas(gs)
     r_fn = rmx.from_geopandas(gs, names=["North Basin", "North Bank"], abbrevs="_from_name")
 
     assert r_cls.numbers == [10, 20]
@@ -243,6 +244,9 @@ def test_geoseries_and_all_geopandas_entrypoints() -> None:
     assert r_cls.iso_a3s == [None, None]
     assert r_cls.metadata == {}
     assert r_cls.crs == "EPSG:4326"
+    assert r_fn_default.numbers == r_cls.numbers
+    assert r_fn_default.names == r_cls.names
+    assert r_fn_default.abbrevs == r_cls.abbrevs
 
     assert r_fn.numbers == [10, 20]
     assert len(set(r_fn.abbrevs)) == 2
@@ -368,6 +372,103 @@ def test_from_geodataframe_default_numbers_index_validation() -> None:
         rmx.from_geopandas(gdf_dup, names="label")
 
 
+def test_geopandas_roundtrip_contract() -> None:
+    """Verify upstream regionmask GeoPandas round-trip contract, index, attrs, and warning."""
+    gpd = pytest.importorskip("geopandas")
+    from shapely.geometry import Polygon
+
+    polys = [
+        Polygon([(0, 0), (10, 0), (10, 10), (0, 10)]),
+        Polygon([(5, 0), (15, 0), (15, 10), (5, 10)]),
+        Polygon([(20, 0), (25, 0), (25, 5), (20, 5)]),
+    ]
+    r = rmx.Regions(
+        polys,
+        numbers=[-10, 5, 42],
+        names=["West Overlap", "East Overlap", "Isolated"],
+        abbrevs=["WO", "EO", "ISO"],
+        name="CustomRegions",
+        source="unit-test-source",
+        overlap=True,
+        crs="EPSG:4326",
+        iso_a3s=["AAA", "BBB", None],
+        metadata={"tag": ["t1", "t2", "t3"], "rank": [100, 200, 300], "numbers": [0, 1, 2]},
+    )
+
+    df = r.to_dataframe()
+    assert df.index.name == "numbers"
+    assert list(df.index) == [-10, 5, 42]
+    assert "numbers" not in df.columns
+    assert list(df["names"]) == ["West Overlap", "East Overlap", "Isolated"]
+    assert list(df["abbrevs"]) == ["WO", "EO", "ISO"]
+    assert list(df["tag"]) == ["t1", "t2", "t3"]
+    assert list(df["rank"]) == [100, 200, 300]
+
+    gs = r.to_geoseries()
+    assert gs.index.name == "numbers"
+    assert list(gs.index) == [-10, 5, 42]
+    assert gs.attrs == {"name": "CustomRegions", "source": "unit-test-source", "overlap": True}
+
+    gdf = r.to_geodataframe()
+    assert gdf.index.name == "numbers"
+    assert list(gdf.index) == [-10, 5, 42]
+    assert "numbers" not in gdf.columns
+    assert gdf.attrs == {"name": "CustomRegions", "source": "unit-test-source", "overlap": True}
+
+    # Lossless round-trip via Regions.from_geodataframe
+    r_rt = rmx.Regions.from_geodataframe(gdf)
+    assert r_rt.numbers == [-10, 5, 42]
+    assert r_rt.names == ["West Overlap", "East Overlap", "Isolated"]
+    assert r_rt.abbrevs == ["WO", "EO", "ISO"]
+    assert r_rt.name == "CustomRegions"
+    assert r_rt.source == "unit-test-source"
+    assert r_rt.overlap is True
+    assert r_rt.crs == "EPSG:4326"
+    assert r_rt.iso_a3s == ["AAA", "BBB", None]
+    assert r_rt.metadata["tag"] == ["t1", "t2", "t3"]
+    assert r_rt.metadata["rank"] == [100, 200, 300]
+
+    # Explicit arguments override values in gdf.attrs
+    r_override = rmx.Regions.from_geodataframe(
+        gdf,
+        name="OverrideName",
+        source="override-source",
+        overlap=False,
+    )
+    assert r_override.name == "OverrideName"
+    assert r_override.source == "override-source"
+    assert r_override.overlap is False
+
+    # Stripping gdf.attrs still preserves numbers, names, and abbrevs, falling back name to "unnamed"
+    gdf_no_attrs = gdf.copy()
+    gdf_no_attrs.attrs.clear()
+    r_no_attrs = rmx.Regions.from_geodataframe(gdf_no_attrs)
+    assert r_no_attrs.numbers == [-10, 5, 42]
+    assert r_no_attrs.names == ["West Overlap", "East Overlap", "Isolated"]
+    assert r_no_attrs.abbrevs == ["WO", "EO", "ISO"]
+    assert r_no_attrs.name == "unnamed"
+    assert r_no_attrs.source is None
+
+    # from_geopandas warns when given a GeoDataFrame or GeoSeries carrying round-trip attrs
+    with pytest.warns(UserWarning, match=r"Regions\.from_geodataframe"):
+        r_warn = rmx.from_geopandas(gdf)
+    assert r_warn.numbers == [-10, 5, 42]
+    assert r_warn.names == ["Region-10", "Region5", "Region42"]
+    assert r_warn.abbrevs == ["r-10", "r5", "r42"]
+
+    with pytest.warns(UserWarning, match=r"Regions\.from_geodataframe"):
+        rmx.from_geopandas(gs)
+
+    # Arbitrary GeoDataFrame without 'names'/'abbrevs' columns requires explicit args in Regions.from_geodataframe
+    gdf_arb = gpd.GeoDataFrame({"label": ["A", "B"]}, geometry=polys[:2], index=[1, 2], crs="EPSG:4326")
+    with pytest.raises(KeyError):
+        rmx.Regions.from_geodataframe(gdf_arb)
+    r_arb_explicit = rmx.Regions.from_geodataframe(gdf_arb, names=None, abbrevs=None)
+    assert r_arb_explicit.numbers == [1, 2]
+    assert r_arb_explicit.names == ["Region1", "Region2"]
+    assert r_arb_explicit.abbrevs == ["r1", "r2"]
+
+
 def test_all_builtin_catalog_namespaces() -> None:
     """Verify all Tier 1 defined_regions namespaces and region counts."""
     assert len(rmx.defined_regions.ar6.land) == 46
@@ -379,3 +480,121 @@ def test_all_builtin_catalog_namespaces() -> None:
     assert len(rmx.defined_regions.natural_earth_v5_1_2.land_50) == 1
     assert len(rmx.defined_regions.natural_earth_v5_1_2.ocean_basins_50) == 117
     assert len(rmx.defined_regions.natural_earth_v5_1_2.us_states_50) == 51
+
+
+def test_regions_lookup_error_suggestions_and_hints() -> None:
+    """Verify close-match suggestions, bounded samples, and discovery hints on Regions lookup errors."""
+    from regionmaskx.core import _format_unknown_key_error, _format_unknown_number_error
+
+    r = rmx.Regions(
+        [_box(0, 0, 5, 5), _box(10, 0, 15, 5), _box(20, 0, 25, 5)],
+        numbers=[10, 20, 30],
+        names=["China", "United States", "Brazil"],
+        abbrevs=["CN", "US", "BR"],
+        iso_a3s=["CHN", "USA", "BRA"],
+        name="sample_countries",
+    )
+
+    # Case-insensitive string typo maps back to canonical casing across names/abbrevs/iso_a3s
+    with pytest.raises(KeyError) as exc_typo:
+        _ = r["chian"]
+    msg_typo = exc_typo.value.args[0]
+    assert "Did you mean:" in msg_typo
+    assert "'China'" in msg_typo
+    assert ".abbrevs" in msg_typo and ".names" in msg_typo and ".numbers" in msg_typo
+
+    # ISO A3 typo via subset() and map_keys()
+    with pytest.raises(KeyError) as exc_iso:
+        _ = r.subset(["usb"])
+    assert "'USA'" in exc_iso.value.args[0]
+
+    with pytest.raises(KeyError) as exc_map:
+        _ = r.map_keys("brazli")
+    assert "'Brazil'" in exc_map.value.args[0]
+
+    # Unrelated string and empty query string omit noisy suggestions and show sample keys + hints
+    for query in ("zzzz_unrelated_999", ""):
+        with pytest.raises(KeyError) as exc_unrel:
+            _ = r[query]
+        msg = exc_unrel.value.args[0]
+        assert "Did you mean:" not in msg
+        assert "Sample keys:" in msg
+        assert ".abbrevs" in msg and ".names" in msg and ".numbers" in msg
+
+    # Unknown integer number includes available numbers and discovery hints
+    with pytest.raises(KeyError) as exc_num:
+        _ = r[999]
+    msg_num = exc_num.value.args[0]
+    assert "Region number 999 not found" in msg_num
+    assert "10, 20, 30" in msg_num
+    assert ".numbers" in msg_num
+
+    # Large catalog (242 regions) truncates sample lists cleanly
+    countries_50 = rmx.defined_regions.natural_earth_v5_1_2.countries_50
+    with pytest.raises(KeyError) as exc_big_num:
+        _ = countries_50[999999]
+    assert "(242 total)" in exc_big_num.value.args[0]
+
+    with pytest.raises(KeyError) as exc_big_str:
+        _ = countries_50["zzzz_no_such_country"]
+    assert "(242 total)" in exc_big_str.value.args[0]
+
+    # Empty catalog formatting does not raise
+    empty_key_msg = _format_unknown_key_error("China", "empty_cat", [], [], [])
+    assert "catalog is empty" in empty_key_msg
+    assert ".abbrevs" in empty_key_msg
+    empty_num_msg = _format_unknown_number_error(1, "empty_cat", [])
+    assert "catalog is empty" in empty_num_msg
+    assert ".numbers" in empty_num_msg
+
+    # __contains__ returns False cleanly on misses and preserves TypeError on invalid types
+    assert "China" in r
+    assert "chian" not in r
+    assert 999 not in r
+    with pytest.raises(TypeError):
+        _ = r[3.14]
+
+
+def test_defined_regions_attribute_error_suggestions_and_dunder_guard() -> None:
+    """Verify defined_regions unknown attributes suggest built-ins/providers and guard dunders."""
+    from regionmaskx import defined as defined_mod
+
+    # Mistyped built-in dataset (case-insensitive)
+    with pytest.raises(AttributeError) as exc_builtin:
+        _ = rmx.defined_regions.GORGI
+    msg_builtin = exc_builtin.value.args[0]
+    assert "Did you mean:" in msg_builtin
+    assert "'giorgi'" in msg_builtin
+    assert "Built-in datasets/namespaces:" in msg_builtin
+    assert "natural_earth_v5_1_2" in msg_builtin
+    assert "Registered providers:" in msg_builtin
+
+    # Mistyped custom provider is also suggested
+    prov_name = "_test_lookup_suggestion_prov"
+    rmx.register_provider(prov_name, lambda: rmx.defined_regions.giorgi)
+    try:
+        with pytest.raises(AttributeError) as exc_prov:
+            _ = getattr(rmx.defined_regions, "_test_lookup_suggestion_prv")
+        msg_prov = exc_prov.value.args[0]
+        assert f"{prov_name!r}" in msg_prov
+        assert "Did you mean:" in msg_prov
+        assert "Built-in datasets/namespaces:" in msg_prov
+    finally:
+        defined_mod._CUSTOM_PROVIDERS.pop(prov_name, None)
+        defined_mod._CACHE.pop(f"provider:{prov_name}", None)
+
+    # Unrelated attribute lists built-in datasets without spurious suggestions
+    with pytest.raises(AttributeError) as exc_unrel:
+        _ = rmx.defined_regions.zzzz_nonexistent_dataset
+    msg_unrel = exc_unrel.value.args[0]
+    assert "Did you mean:" not in msg_unrel
+    assert "giorgi" in msg_unrel
+    assert "ar6" in msg_unrel
+
+    # Dunder lookup raises a plain AttributeError
+    with pytest.raises(AttributeError) as exc_dunder:
+        _ = getattr(rmx.defined_regions, "__nonexistent_dunder__")
+    msg_dunder = exc_dunder.value.args[0]
+    assert "Built-in datasets/namespaces:" not in msg_dunder
+    assert "Did you mean:" not in msg_dunder
+    assert hasattr(rmx.defined_regions, "__nonexistent_dunder__") is False

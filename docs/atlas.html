@@ -1341,6 +1341,12 @@
 
     .code-box pre { margin: 0; padding: 10px 12px; overflow-x: auto; font-size: 11.5px; line-height: 1.55; color: var(--ink); }
 
+    .code-box pre:focus-visible {
+      outline: 2px solid var(--accent-ink);
+      outline-offset: -2px;
+      box-shadow: inset 0 0 0 4px var(--bg);
+    }
+
     .syn-kw { color: var(--syn-kw); font-weight: 600; }
     .syn-fn { color: var(--syn-fn); }
     .syn-str { color: var(--syn-str); }
@@ -1451,6 +1457,12 @@
       word-break: break-word;
       max-height: 210px;
       overflow-y: auto;
+    }
+
+    .wish-preview:focus-visible {
+      outline: 2px solid var(--accent-ink);
+      outline-offset: -2px;
+      box-shadow: inset 0 0 0 4px var(--bg);
     }
 
     .toast {
@@ -1627,8 +1639,8 @@
         <button type="button" id="lang-zh" class="seg-btn hud-label" aria-pressed="false" data-lang="zh">中文</button>
       </div>
 
-      <button type="button" id="contrast-toggle" class="tool-btn tool-btn--contrast" aria-label="Toggle high contrast mode" aria-pressed="false" title="Toggle High Contrast">
-        <span id="contrast-icon" aria-hidden="true">HC</span>
+      <button type="button" id="contrast-toggle" class="tool-btn tool-btn--contrast" aria-label="Toggle high contrast mode" data-i18n-aria="aria.contrastToggle" data-i18n-title="aria.contrastToggle" aria-pressed="false" title="Toggle high contrast mode">
+        <span id="contrast-icon" aria-hidden="true"><svg class="contrast-glyph" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><rect x="2" y="2" width="12" height="12" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M2.5 13.5 L13.5 2.5 L13.5 13.5 Z" fill="currentColor"/></svg></span>
       </button>
 
       <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" data-i18n-aria="aria.themeToggle" aria-pressed="false" title="Toggle Theme">
@@ -1637,6 +1649,10 @@
 
       <a class="github-cta github-cta--muted hud-label" href="index.html">
         <span data-i18n="nav.home">← DOCS</span>
+      </a>
+
+      <a class="github-cta github-cta--muted hud-label" href="reference/">
+        <span data-i18n="nav.reference">REFERENCE</span>
       </a>
 
       <a class="github-cta hud-label" href="https://github.com/skyborn-org/regionmaskx" target="_blank" rel="noopener noreferrer">
@@ -1752,6 +1768,7 @@
         'btn.wishlist': '待建 Issue 清单',
         'btn.fit': '全局 Fit',
         'nav.home': '← 返回主页',
+        'nav.reference': '参考文档',
         'map.hint': '滚轮缩放 · 拖拽平移 · 点击模块查看原理与上下游通路 · 双击画布自适应全局',
         'minimap.title': '全局缩略图',
         'wish.eyebrow': 'SKYBORN-ORG/REGIONMASKX · ISSUE 清单生成器',
@@ -1774,6 +1791,7 @@
         'insp.copied': '已复制',
         'insp.addWish': '＋ 加入待建 Issue 清单',
         'insp.removeWish': '✓ 已在清单中（点击移出）',
+        'insp.viewRef': '查阅 API 参考 →',
         'insp.viewRepo': '查看仓库源码 ↗',
         'insp.locateMap': '在地图上定位',
         'wish.empty': '尚未选择任何待探索模块。浏览迷宫地图或架构矩阵时，点击紫色「可探索」模块上的「＋」按钮即可加入清单，随后一键生成提示词提交 GitHub Issue。',
@@ -1809,6 +1827,7 @@
         'aria.zoom100': '1:1，重置缩放为 100%',
         'aria.wishAdd': '将 {title} 加入待建 Issue 清单',
         'aria.wishRemove': '从待建 Issue 清单移除 {title}',
+        'aria.contrastToggle': '切换高对比度模式',
         'aria.themeToggle': '切换深浅色主题',
         'aria.viewSwitch': '视图切换',
         'aria.langSwitch': '语言切换',
@@ -1816,6 +1835,8 @@
         'aria.statusFilters': '按状态筛选',
         'aria.closeInspector': '关闭详情面板',
         'aria.closeWishlist': '关闭清单面板',
+        'aria.codeExample': '调用示例 / 用法',
+        'aria.wishPreview': 'AI 提示词预览',
         'status.filterFound': '匹配 {n} 个模块',
         'status.filterZero': '0 个匹配模块',
         'status.filterAll': '显示全部 {n} 个模块'
@@ -1828,6 +1849,7 @@
         'btn.wishlist': 'Issue Wishlist',
         'btn.fit': 'Fit All',
         'nav.home': '← DOCS',
+        'nav.reference': 'REFERENCE',
         'map.hint': 'Wheel to zoom · Drag to pan · Click any chamber to trace conduits & inspect · Double-click to fit',
         'minimap.title': 'OVERVIEW MAP',
         'wish.eyebrow': 'SKYBORN-ORG/REGIONMASKX · ISSUE BUILDER',
@@ -1850,6 +1872,7 @@
         'insp.copied': 'COPIED',
         'insp.addWish': '+ Add to Issue Wishlist',
         'insp.removeWish': '✓ In Wishlist (Click to Remove)',
+        'insp.viewRef': 'API Reference →',
         'insp.viewRepo': 'Browse Repository ↗',
         'insp.locateMap': 'Locate on Map',
         'wish.empty': 'No explorable modules selected yet. Click the "+" button on any purple Explorable chamber to collect modules, then copy a ready-to-send prompt to file GitHub Issues.',
@@ -1885,6 +1908,7 @@
         'aria.zoom100': '1:1, reset zoom to 100%',
         'aria.wishAdd': 'Add {title} to Issue Wishlist',
         'aria.wishRemove': 'Remove {title} from Issue Wishlist',
+        'aria.contrastToggle': 'Toggle high contrast mode',
         'aria.themeToggle': 'Toggle color theme',
         'aria.viewSwitch': 'View switcher',
         'aria.langSwitch': 'Language switcher',
@@ -1892,6 +1916,8 @@
         'aria.statusFilters': 'Filter by status',
         'aria.closeInspector': 'Close inspector',
         'aria.closeWishlist': 'Close wishlist',
+        'aria.codeExample': 'Usage example',
+        'aria.wishPreview': 'AI issue prompt preview',
         'status.filterFound': '{n} matching modules',
         'status.filterZero': '0 matching modules',
         'status.filterAll': 'Showing all {n} modules'
@@ -1929,7 +1955,7 @@
     var MODULES = [
       // ===================== Z0: 4 Rust Crates =====================
       {
-        id: 'crate_rmx_defc', zone: 'z0', r: 0, c: 0, span: 1,
+        id: 'crate_rmx_defc', refUrl: 'reference/guides/architecture/', zone: 'z0', r: 0, c: 0, span: 1,
         status: 'implemented', origin: 'rust_crates',
         titleZh: 'regionmaskx-defc 离线几何编译 Crate',
         titleEn: 'regionmaskx-defc Geometry Pack Compiler Crate',
@@ -1945,7 +1971,7 @@
         keywords: 'regionmaskx-defc crate compiler RMXR v2 varint zstd BLAKE3'
       },
       {
-        id: 'crate_rmx_registry', zone: 'z0', r: 1, c: 0, span: 1,
+        id: 'crate_rmx_registry', refUrl: 'reference/api/defined/', zone: 'z0', r: 1, c: 0, span: 1,
         status: 'implemented', origin: 'rust_crates',
         titleZh: 'regionmaskx-registry 嵌入式离线目录 Crate',
         titleEn: 'regionmaskx-registry Embedded Offline Catalog Crate',
@@ -1961,7 +1987,7 @@
         keywords: 'regionmaskx-registry crate OnceLock OverlayStore 16 datasets 973 regions'
       },
       {
-        id: 'crate_rmx_core', zone: 'z0', r: 2, c: 0, span: 1,
+        id: 'crate_rmx_core', refUrl: 'reference/guides/architecture/', zone: 'z0', r: 2, c: 0, span: 1,
         status: 'implemented', origin: 'rust_crates',
         titleZh: 'regionmaskx-core 解析裁剪与归约内核 Crate',
         titleEn: 'regionmaskx-core Analytical Clipping & Reduction Crate',
@@ -1977,7 +2003,7 @@
         keywords: 'regionmaskx-core crate R-tree AET Sutherland-Hodgman HEALPix ReductionPlan'
       },
       {
-        id: 'crate_rmx_py', zone: 'z0', r: 3, c: 0, span: 1,
+        id: 'crate_rmx_py', refUrl: 'reference/api/native-rust-core/', zone: 'z0', r: 3, c: 0, span: 1,
         status: 'implemented', origin: 'rust_crates',
         titleZh: 'regionmaskx-py PyO3 绑定 Crate (_regionmaskx_rs)',
         titleEn: 'regionmaskx-py PyO3 Extension Crate (_regionmaskx_rs)',
@@ -1995,7 +2021,7 @@
 
       // ===================== Z7 (rendered as Z5): Verification & Guardrails =====================
       {
-        id: 'feat_rmx_parity', zone: 'z7', r: 0, c: 0, span: 1,
+        id: 'feat_rmx_parity', refUrl: 'reference/guides/migration/', zone: 'z7', r: 0, c: 0, span: 1,
         status: 'implemented', origin: 'rust_crates',
         titleZh: '2,070× 实测加速与 27.2× 内存节省',
         titleEn: 'Up to 2,070× Speedup & 27.2× Less RSS',
@@ -2011,7 +2037,7 @@
         keywords: 'benchmark 2070x 27.2x RSS parity regionmask 0.13.0'
       },
       {
-        id: 'feat_rmx_guardrails', zone: 'z7', r: 1, c: 0, span: 1,
+        id: 'feat_rmx_guardrails', refUrl: 'reference/guides/architecture/', zone: 'z7', r: 1, c: 0, span: 1,
         status: 'implemented', origin: 'rust_crates',
         titleZh: 'PEP 562 惰性导入与静态 CI 护栏',
         titleEn: 'PEP 562 Lazy Imports & CI Guardrails',
@@ -2029,7 +2055,7 @@
 
       // ===================== Z1: RMXR v2 Packs, Topology & CRS =====================
       {
-        id: 'feat_rmxr_v2', zone: 'z1', r: 0, c: 0, span: 1,
+        id: 'feat_rmxr_v2', refUrl: 'reference/guides/data-packs-and-release/', zone: 'z1', r: 0, c: 0, span: 1,
         status: 'implemented', origin: 'rmxr_packs',
         titleZh: 'RMXR v2 紧凑几何编码与 BLAKE3 验真',
         titleEn: 'RMXR v2 Binary Format & BLAKE3 Integrity',
@@ -2045,7 +2071,7 @@
         keywords: 'RMXR v2 binary delta varint BLAKE3 zstd embedded_bytes'
       },
       {
-        id: 'feat_builtin_16', zone: 'z1', r: 0, c: 1, span: 1,
+        id: 'feat_builtin_16', refUrl: 'reference/api/defined/', zone: 'z1', r: 0, c: 1, span: 1,
         status: 'implemented', origin: 'rmxr_packs',
         titleZh: '16 套内置离线数据集 (973 个标准分区)',
         titleEn: '16 Embedded Offline Datasets (973 Regions)',
@@ -2061,7 +2087,7 @@
         keywords: '16 datasets ar6 giorgi srex prudence climate_indices continents htap natural_earth'
       },
       {
-        id: 'feat_compile_pack', zone: 'z1', r: 1, c: 0, span: 1,
+        id: 'feat_compile_pack', refUrl: 'reference/api/defined/', zone: 'z1', r: 1, c: 0, span: 1,
         status: 'implemented', origin: 'rmxr_packs',
         titleZh: 'compile_pack 自定义包与 Provider 注册',
         titleEn: 'compile_pack & Custom Provider Overlay',
@@ -2077,7 +2103,7 @@
         keywords: 'compile_pack from_pack register_provider OverlayStore adcode custom pack'
       },
       {
-        id: 'feat_topology_repair', zone: 'z1', r: 1, c: 1, span: 1,
+        id: 'feat_topology_repair', refUrl: 'reference/api/regions/', zone: 'z1', r: 1, c: 1, span: 1,
         status: 'implemented', origin: 'rmxr_packs',
         titleZh: '多边形拓扑自愈、合并与融合',
         titleEn: 'Polygon Topology Auto-Repair, Merge & Dissolve',
@@ -2093,7 +2119,7 @@
         keywords: 'topology repair merge dissolve self-intersection winding #28 #30'
       },
       {
-        id: 'feat_crs_diff', zone: 'z1', r: 2, c: 0, span: 1,
+        id: 'feat_crs_diff', refUrl: 'reference/api/geo/', zone: 'z1', r: 2, c: 0, span: 1,
         status: 'implemented', origin: 'rmxr_packs',
         titleZh: 'CRS 投影重变换与网格边界差异对比',
         titleEn: 'Lazy to_crs() Reprojection & compare_regions()',
@@ -2109,7 +2135,7 @@
         keywords: 'to_crs grid_crs compare_regions IoU pyproj EPSG:3031'
       },
       {
-        id: 'feat_from_mask', zone: 'z1', r: 2, c: 1, span: 1,
+        id: 'feat_from_mask', refUrl: 'reference/api/regions/', zone: 'z1', r: 2, c: 1, span: 1,
         status: 'implemented', origin: 'rmxr_packs',
         titleZh: '栅格掩膜逆向矢量化 (Regions.from_mask)',
         titleEn: 'Raster Mask Polygonization (Regions.from_mask)',
@@ -2127,7 +2153,7 @@
 
       // ===================== Z2: Analytical & Spherical Spatial Kernels =====================
       {
-        id: 'kern_rtree_aet', zone: 'z2', r: 0, c: 0, span: 1,
+        id: 'kern_rtree_aet', refUrl: 'reference/api/mask/', zone: 'z2', r: 0, c: 0, span: 1,
         status: 'implemented', origin: 'spatial_kernels',
         titleZh: 'R-tree 空间剪枝与 AET 扫描线栅格化',
         titleEn: 'R-tree Pruning & Active Edge Table Scanline',
@@ -2143,7 +2169,7 @@
         keywords: 'R-tree rstar AET Active Edge Table scanline half_open all_touched overlap'
       },
       {
-        id: 'kern_frac_clip', zone: 'z2', r: 0, c: 1, span: 1,
+        id: 'kern_frac_clip', refUrl: 'reference/api/mask/', zone: 'z2', r: 0, c: 1, span: 1,
         status: 'implemented', origin: 'spatial_kernels',
         titleZh: '平面/球面 Sutherland–Hodgman 解析面积分数',
         titleEn: 'Analytical Planar & Spherical Fractional Clipping',
@@ -2159,7 +2185,7 @@
         keywords: 'Sutherland-Hodgman fractional mask_3D_frac spherical planar 1e-14'
       },
       {
-        id: 'kern_min_frac', zone: 'z2', r: 1, c: 0, span: 1,
+        id: 'kern_min_frac', refUrl: 'reference/api/mask/', zone: 'z2', r: 1, c: 0, span: 1,
         status: 'implemented', origin: 'spatial_kernels',
         titleZh: 'min_frac 严格包含与 Bitpacked / 字符串掩膜',
         titleEn: 'min_frac Thresholding, Bitpacked 3D & Str Masks',
@@ -2175,7 +2201,7 @@
         keywords: 'min_frac bitpacked 3D dtype str int16 index_coords #29'
       },
       {
-        id: 'kern_point_assign', zone: 'z2', r: 1, c: 1, span: 1,
+        id: 'kern_point_assign', refUrl: 'reference/api/mask/', zone: 'z2', r: 1, c: 1, span: 1,
         status: 'implemented', origin: 'spatial_kernels',
         titleZh: '离散站点最近邻与空间归属分配',
         titleEn: 'mask_points() & assign_regions() Spatial Join',
@@ -2191,7 +2217,7 @@
         keywords: 'mask_points assign_regions nearest coastal pandas pyarrow #40'
       },
       {
-        id: 'kern_curv_tiles', zone: 'z2', r: 2, c: 0, span: 1,
+        id: 'kern_curv_tiles', refUrl: 'reference/guides/unstructured-and-healpix/', zone: 'z2', r: 2, c: 0, span: 1,
         status: 'implemented', origin: 'spatial_kernels',
         titleZh: '8×8 曲线四边形分块与三极网格裁剪',
         titleEn: '8×8 Curvilinear Tile Fast-Fill & Tripolar Quads',
@@ -2225,7 +2251,7 @@
 
       // ===================== Z3: Grid Adapters, Fused Reductions & Dask =====================
       {
-        id: 'grid_rect_cf', zone: 'z3', r: 0, c: 0, span: 1,
+        id: 'grid_rect_cf', refUrl: 'reference/api/coords/', zone: 'z3', r: 0, c: 0, span: 1,
         status: 'implemented', origin: 'grids_reductions',
         titleZh: '规则网格、CF 边界与 0..360° 经度自识别',
         titleEn: 'Rectilinear, Explicit 1D Bounds & CF Auto-Detection',
@@ -2241,7 +2267,7 @@
         keywords: 'CF standard_name 0..360 wrap_lon descending lat lon_b lat_b #26'
       },
       {
-        id: 'grid_healpix', zone: 'z3', r: 0, c: 1, span: 1,
+        id: 'grid_healpix', refUrl: 'reference/guides/unstructured-and-healpix/', zone: 'z3', r: 0, c: 1, span: 1,
         status: 'implemented', origin: 'grids_reductions',
         titleZh: '纯 Rust Gorski (2005) HEALPix 四叉树',
         titleEn: 'Native Gorski (2005) HEALPix Quadtree',
@@ -2257,7 +2283,7 @@
         keywords: 'HEALPix Gorski quadtree nside nest cell_ids healpix_centers xdggs'
       },
       {
-        id: 'grid_ugrid_swath', zone: 'z3', r: 1, c: 0, span: 1,
+        id: 'grid_ugrid_swath', refUrl: 'reference/guides/unstructured-and-healpix/', zone: 'z3', r: 1, c: 0, span: 1,
         status: 'implemented', origin: 'grids_reductions',
         titleZh: 'ICON / MPAS / UGRID 与 N-D 轨道带自适应',
         titleEn: 'ICON / MPAS / UGRID & N-D Swath Adapters',
@@ -2273,7 +2299,7 @@
         keywords: 'ICON MPAS UGRID unstructured N-D swath clon clat radian'
       },
       {
-        id: 'reduce_plan', zone: 'z3', r: 1, c: 1, span: 1,
+        id: 'reduce_plan', refUrl: 'reference/api/mask/', zone: 'z3', r: 1, c: 1, span: 1,
         status: 'implemented', origin: 'grids_reductions',
         titleZh: '可复用 ReductionPlan 与零拷贝跨步聚集',
         titleEn: 'Reusable ReductionPlan & Zero-Copy Strided Gathers',
@@ -2289,7 +2315,7 @@
         keywords: 'ReductionPlan compile_reducer from_mask_array strided CSR zero-copy'
       },
       {
-        id: 'reduce_stats', zone: 'z3', r: 2, c: 0, span: 1,
+        id: 'reduce_stats', refUrl: 'reference/api/mask/', zone: 'z3', r: 2, c: 0, span: 1,
         status: 'implemented', origin: 'grids_reductions',
         titleZh: '全套融合区域统计、极值位置、分类计数与面积',
         titleEn: 'Fused Stats, Quantiles, Argmin/Max, Categorical & Area',
@@ -2305,7 +2331,7 @@
         keywords: 'reduce_multi skew kurtosis argmin argmax value_counts majority regional_area_km2 #25 #42'
       },
       {
-        id: 'reduce_dask_mmap', zone: 'z3', r: 2, c: 1, span: 1,
+        id: 'reduce_dask_mmap', refUrl: 'reference/api/xarray/', zone: 'z3', r: 2, c: 1, span: 1,
         status: 'implemented', origin: 'grids_reductions',
         titleZh: '两阶段惰性 Dask 流式与 Mmap 持久化计划',
         titleEn: 'Two-Stage Lazy Dask Streaming & Mmap Plan Persistence',
@@ -2323,7 +2349,7 @@
 
       // ===================== Z4: Pure-Rust Vector I/O, Cartography & Python API =====================
       {
-        id: 'ingest_vector', zone: 'z4', r: 0, c: 0, span: 1,
+        id: 'ingest_vector', refUrl: 'reference/api/regions/', zone: 'z4', r: 0, c: 0, span: 1,
         status: 'implemented', origin: 'ingest_carto_py',
         titleZh: '纯 Rust Shapefile · GeoJSON · FlatGeobuf · GeoArrow',
         titleEn: 'Pure-Rust Shapefile, GeoJSON, FlatGeobuf & GeoArrow',
@@ -2339,7 +2365,7 @@
         keywords: 'Shapefile GeoJSON FlatGeobuf GeoArrow GeoParquet BBox pushdown #37'
       },
       {
-        id: 'carto_china', zone: 'z4', r: 0, c: 1, span: 1,
+        id: 'carto_china', refUrl: 'reference/guides/china-boundaries-and-packs/', zone: 'z4', r: 0, c: 1, span: 1,
         status: 'implemented', origin: 'ingest_carto_py',
         titleZh: '中国地图制图装饰与矢量化 GCJ-02 纠偏',
         titleEn: 'Cartographic Masking, Coastal Halo & GCJ-02/WGS-84',
@@ -2355,7 +2381,7 @@
         keywords: 'clip_by_region fill_coastal_halo add_mini_axes add_nine_dash_line gcj02_to_wgs84 #39'
       },
       {
-        id: 'py_xarray_api', zone: 'z4', r: 1, c: 0, span: 1,
+        id: 'py_xarray_api', refUrl: 'reference/api/xarray/', zone: 'z4', r: 1, c: 0, span: 1,
         status: 'implemented', origin: 'ingest_carto_py',
         titleZh: 'Regions · _OneRegion · Opt-In xarray .rmx 访问器',
         titleEn: 'Regions, _OneRegion & Opt-In xarray .rmx Accessor',
@@ -2507,6 +2533,13 @@
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;');
+    }
+
+    function makeScrollRegionFocusable(el, labelKey) {
+      if (!el) return;
+      el.setAttribute('tabindex', '0');
+      el.setAttribute('role', 'region');
+      el.setAttribute('aria-label', t(labelKey));
     }
 
     function modTitle(m) { return state.lang === 'zh' ? m.titleZh : m.titleEn; }
@@ -3431,6 +3464,8 @@
         +    relHtml
         + '</div>';
 
+      makeScrollRegionFocusable(body.querySelector('.code-box > pre'), 'aria.codeExample');
+
       var copyBtn = document.getElementById('insp-copy-code');
       if (copyBtn) {
         copyBtn.addEventListener('click', function () {
@@ -3456,6 +3491,9 @@
       if (m.status === 'candidate') {
         var added = isWishlisted(m.id);
         footHtml += '<button type="button" id="insp-wish-toggle" class="btn-block ' + (added ? 'btn-block--added' : 'btn-block--candidate') + '">' + escapeHtml(added ? t('insp.removeWish') : t('insp.addWish')) + '</button>';
+      } else if (m.refUrl) {
+        footHtml += '<a class="btn-block btn-block--primary" href="' + escapeHtml(m.refUrl) + '">' + escapeHtml(t('insp.viewRef')) + '</a>';
+        footHtml += '<a class="btn-block" href="' + REPO_URL + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(t('insp.viewRepo')) + '</a>';
       } else {
         footHtml += '<a class="btn-block btn-block--primary" href="' + REPO_URL + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(t('insp.viewRepo')) + '</a>';
       }
@@ -3581,6 +3619,8 @@
         + '  <div class="wish-preview">' + escapeHtml(promptTxt) + '</div>'
         + '</div>';
 
+      makeScrollRegionFocusable(body.querySelector('.wish-preview'), 'aria.wishPreview');
+
       foot.innerHTML = ''
         + '<button type="button" id="wish-copy-btn" class="btn-block btn-block--candidate">' + escapeHtml(t('wish.copyPrompt')) + '</button>'
         + '<button type="button" id="wish-clear-btn" class="btn-block" style="flex:0 0 auto;">' + escapeHtml(t('wish.clear')) + '</button>';
@@ -3674,7 +3714,10 @@
     function applyTheme(theme) {
       state.theme = theme === 'dark' ? 'dark' : 'light';
       document.documentElement.setAttribute('data-theme', state.theme);
-      try { localStorage.setItem('regionmaskx-atlas-theme', state.theme); } catch (e) {}
+      try {
+        localStorage.setItem('regionmaskx-atlas-theme', state.theme);
+        localStorage.setItem('regionmaskx-theme', state.theme);
+      } catch (e) {}
       var icon = document.getElementById('theme-icon');
       if (icon) icon.textContent = state.theme === 'dark' ? '☀' : '◐';
       var themeBtn = document.getElementById('theme-toggle');
@@ -3712,6 +3755,12 @@
       for (var a = 0; a < ariaNodes.length; a++) {
         var ariaKey = ariaNodes[a].getAttribute('data-i18n-aria');
         if (dict[ariaKey] !== undefined) ariaNodes[a].setAttribute('aria-label', dict[ariaKey]);
+      }
+
+      var titleNodes = document.querySelectorAll('[data-i18n-title]');
+      for (var tIdx = 0; tIdx < titleNodes.length; tIdx++) {
+        var titleKey = titleNodes[tIdx].getAttribute('data-i18n-title');
+        if (dict[titleKey] !== undefined) titleNodes[tIdx].setAttribute('title', dict[titleKey]);
       }
 
       var searchInp = document.getElementById('search-input');

@@ -139,11 +139,12 @@ def _load_pyproject_project() -> dict[str, Any]:
 
 
 def _req_pkg_name(req: str) -> str:
-    return re.split(r"[\s\[<>=!~;]", req.strip(), maxsplit=1)[0].lower()
+    return re.split(r"[\s\[<>=!~;]", req.strip(), maxsplit=1)[0].lower().replace("-", "_")
 
 
 def test_optional_helper_formats_and_chains_errors() -> None:
     assert format_install_command("xarray") == 'pip install "regionmaskx[xarray]"'
+    assert format_install_command("cf_xarray") == 'pip install "regionmaskx[cf]"'
     assert format_install_command("matplotlib.pyplot") == 'pip install "regionmaskx[plot]"'
     assert format_install_command("shapely", extra="plot") == 'pip install "regionmaskx[plot]"'
     assert format_install_command("pyproj") == 'pip install "regionmaskx[crs]"'
@@ -482,7 +483,7 @@ def test_import_regionmaskx_stays_strictly_lazy(tmp_path: Path) -> None:
     env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{existing_pp}" if existing_pp else src_dir
     script = (
         "import json, sys, regionmaskx; "
-        "forbidden = ['xarray', 'pandas', 'geopandas', 'shapely', 'matplotlib', 'cartopy', 'dask', 'pyproj', 'pyarrow', 'polars']; "
+        "forbidden = ['xarray', 'cf_xarray', 'pandas', 'geopandas', 'shapely', 'matplotlib', 'cartopy', 'dask', 'pyproj', 'pyarrow', 'polars']; "
         "loaded = [m for m in forbidden if m in sys.modules]; "
         "print(json.dumps(loaded))"
     )

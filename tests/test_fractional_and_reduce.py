@@ -152,3 +152,51 @@ def test_strided_non_contiguous_transposed_and_negative_stride_reduce() -> None:
         r.prepared.reduce_unstructured(unstr_contig, lon_rev, lat_rev),
         atol=1e-12,
     )
+
+
+def test_high_vertex_yslab_fractional_and_compile_reducer_parity() -> None:
+    """Verify Y-slab fractional masks and compile_reducer on high-vertex polygons with holes."""
+    theta = np.linspace(0.0, 2.0 * np.pi, 256, endpoint=False)
+    # CCW exterior disk centered at (20, 15) with radius 10 and CW hole of radius 4
+    ext = np.column_stack([20.0 + 10.0 * np.cos(theta), 15.0 + 10.0 * np.sin(theta)])
+    ext = np.vstack([ext, ext[0]])
+    hole = np.column_stack([20.0 + 4.0 * np.cos(-theta), 15.0 + 4.0 * np.sin(-theta)])
+    hole = np.vstack([hole, hole[0]])
+
+    # CW disk centered at (-25, -10) with radius 8
+    cw_disk = np.column_stack([-25.0 + 8.0 * np.cos(-theta), -10.0 + 8.0 * np.sin(-theta)])
+    cw_disk = np.vstack([cw_disk, cw_disk[0]])
+
+    annulus = {
+        "type": "Polygon",
+        "coordinates": [ext.tolist(), hole.tolist()],
+    }
+
+    r = rmx.Regions(
+        [annulus, cw_disk],
+        numbers=[0, 1],
+        names=["Annulus", "CWDisk"],
+        abbrevs=["AN", "CW"],
+    )
+
+    lon = np.linspace(-50.0, 50.0, 101, dtype=np.float64)
+    lat = np.linspace(-30.0, 35.0, 66, dtype=np.float64)
+
+    for area_mode in ("planar", "spherical"):
+        frac = r.mask_3D_frac(lon, lat, area_mode=area_mode, drop=False, as_numpy=True)
+        sp = r.mask_3D_frac(lon, lat, area_mode=area_mode, sparse=True)
+        np.testing.assert_allclose(sp.to_dense_frac(), frac, atol=1e-6)
+
+        if area_mode == "planar":
+            # Exact polygon areas (256-gon) vs integrated fractional grid area (1x1 deg cells)
+            expected_annulus = 256 * 0.5 * (10.0**2 - 4.0**2) * np.sin(2.0 * np.pi / 256)
+            expected_disk = 256 * 0.5 * (8.0**2) * np.sin(2.0 * np.pi / 256)
+            np.testing.assert_allclose(float(frac[0].sum()), expected_annulus, rtol=1e-5, atol=1e-4)
+            np.testing.assert_allclose(float(frac[1].sum()), expected_disk, rtol=1e-5, atol=1e-4)
+
+        reducer = r.compile_reducer(lon, lat, fractional=True, area_mode=area_mode)
+        rng = np.random.default_rng(42)
+        data = rng.normal(size=(2, len(lat), len(lon))).astype(np.float64)
+        mean_compiled = reducer.mean(data)
+        mean_sparse = sp.reduce(data, kind="mean")
+        np.testing.assert_allclose(mean_compiled, mean_sparse, rtol=1e-5, atol=1e-6)
