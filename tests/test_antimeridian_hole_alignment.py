@@ -327,3 +327,158 @@ def test_full_circle_zonal_band_with_opposite_branch_and_seam_crossing_holes() -
     isl_seam_hit = _poly([[355.0, -5.0], [15.0, -5.0], [15.0, 5.0], [355.0, 5.0], [355.0, -5.0]])
     assert rmx.Regions([band_360_seam, isl_seam_in], numbers=[0, 1]).overlap is False
     assert rmx.Regions([band_360_seam, isl_seam_hit], numbers=[0, 1]).overlap is True
+
+
+def test_polar_cap_seam_crossing_holes_fractional_and_curvilinear_parity() -> None:
+    """Polar caps with seam-crossing holes must yield exact 0.0 inside holes and match curvilinear."""
+    cases = [
+        (
+            "south_180_west",
+            [[-180.0, -90.0], [180.0, -90.0], [180.0, -60.0], [-180.0, -60.0], [-180.0, -90.0]],
+            [[170.0, -80.0], [-170.0, -80.0], [-170.0, -70.0], [170.0, -70.0], [170.0, -80.0]],
+            np.array([-179.0, -177.0, -175.0, -173.0], dtype=np.float64),
+            np.array([-76.0, -74.0], dtype=np.float64),
+        ),
+        (
+            "south_180_east",
+            [[-180.0, -90.0], [180.0, -90.0], [180.0, -60.0], [-180.0, -60.0], [-180.0, -90.0]],
+            [[170.0, -80.0], [-170.0, -80.0], [-170.0, -70.0], [170.0, -70.0], [170.0, -80.0]],
+            np.array([173.0, 175.0, 177.0, 179.0], dtype=np.float64),
+            np.array([-76.0, -74.0], dtype=np.float64),
+        ),
+        (
+            "north_180_west",
+            [[-180.0, 60.0], [180.0, 60.0], [180.0, 90.0], [-180.0, 90.0], [-180.0, 60.0]],
+            [[170.0, 70.0], [-170.0, 70.0], [-170.0, 80.0], [170.0, 80.0], [170.0, 70.0]],
+            np.array([-179.0, -177.0, -175.0, -173.0], dtype=np.float64),
+            np.array([74.0, 76.0], dtype=np.float64),
+        ),
+        (
+            "north_180_east",
+            [[-180.0, 60.0], [180.0, 60.0], [180.0, 90.0], [-180.0, 90.0], [-180.0, 60.0]],
+            [[170.0, 70.0], [-170.0, 70.0], [-170.0, 80.0], [170.0, 80.0], [170.0, 70.0]],
+            np.array([173.0, 175.0, 177.0, 179.0], dtype=np.float64),
+            np.array([74.0, 76.0], dtype=np.float64),
+        ),
+        (
+            "both_180_west",
+            [[-180.0, -90.0], [180.0, -90.0], [180.0, 90.0], [-180.0, 90.0], [-180.0, -90.0]],
+            [[170.0, -20.0], [-170.0, -20.0], [-170.0, 20.0], [170.0, 20.0], [170.0, -20.0]],
+            np.array([-179.0, -177.0, -175.0, -173.0], dtype=np.float64),
+            np.array([-10.0, 0.0, 10.0], dtype=np.float64),
+        ),
+        (
+            "both_180_east",
+            [[-180.0, -90.0], [180.0, -90.0], [180.0, 90.0], [-180.0, 90.0], [-180.0, -90.0]],
+            [[170.0, -20.0], [-170.0, -20.0], [-170.0, 20.0], [170.0, 20.0], [170.0, -20.0]],
+            np.array([173.0, 175.0, 177.0, 179.0], dtype=np.float64),
+            np.array([-10.0, 0.0, 10.0], dtype=np.float64),
+        ),
+        (
+            "south_360_east",
+            [[0.0, -90.0], [360.0, -90.0], [360.0, -60.0], [0.0, -60.0], [0.0, -90.0]],
+            [[350.0, -80.0], [10.0, -80.0], [10.0, -70.0], [350.0, -70.0], [350.0, -80.0]],
+            np.array([1.0, 3.0, 5.0, 7.0], dtype=np.float64),
+            np.array([-76.0, -74.0], dtype=np.float64),
+        ),
+        (
+            "south_360_west",
+            [[0.0, -90.0], [360.0, -90.0], [360.0, -60.0], [0.0, -60.0], [0.0, -90.0]],
+            [[350.0, -80.0], [10.0, -80.0], [10.0, -70.0], [350.0, -70.0], [350.0, -80.0]],
+            np.array([353.0, 355.0, 357.0, 359.0], dtype=np.float64),
+            np.array([-76.0, -74.0], dtype=np.float64),
+        ),
+        (
+            "north_360_east",
+            [[0.0, 60.0], [360.0, 60.0], [360.0, 90.0], [0.0, 90.0], [0.0, 60.0]],
+            [[350.0, 70.0], [10.0, 70.0], [10.0, 80.0], [350.0, 80.0], [350.0, 70.0]],
+            np.array([1.0, 3.0, 5.0, 7.0], dtype=np.float64),
+            np.array([74.0, 76.0], dtype=np.float64),
+        ),
+        (
+            "north_360_west",
+            [[0.0, 60.0], [360.0, 60.0], [360.0, 90.0], [0.0, 90.0], [0.0, 60.0]],
+            [[350.0, 70.0], [10.0, 70.0], [10.0, 80.0], [350.0, 80.0], [350.0, 70.0]],
+            np.array([353.0, 355.0, 357.0, 359.0], dtype=np.float64),
+            np.array([74.0, 76.0], dtype=np.float64),
+        ),
+        (
+            "both_360_east",
+            [[0.0, -90.0], [360.0, -90.0], [360.0, 90.0], [0.0, 90.0], [0.0, -90.0]],
+            [[350.0, -20.0], [10.0, -20.0], [10.0, 20.0], [350.0, 20.0], [350.0, -20.0]],
+            np.array([1.0, 3.0, 5.0, 7.0], dtype=np.float64),
+            np.array([-10.0, 0.0, 10.0], dtype=np.float64),
+        ),
+        (
+            "both_360_west",
+            [[0.0, -90.0], [360.0, -90.0], [360.0, 90.0], [0.0, 90.0], [0.0, -90.0]],
+            [[350.0, -20.0], [10.0, -20.0], [10.0, 20.0], [350.0, 20.0], [350.0, -20.0]],
+            np.array([353.0, 355.0, 357.0, 359.0], dtype=np.float64),
+            np.array([-10.0, 0.0, 10.0], dtype=np.float64),
+        ),
+    ]
+
+    for label, ext, hole, lon_hole, lat_hole in cases:
+        reg = rmx.Regions([_poly(ext, [hole])], numbers=[0])
+        shape = (len(lat_hole), len(lon_hole))
+        zeros = np.zeros(shape, dtype=np.float64)
+        neg_ones = np.full(shape, -1, dtype=np.int16)
+        falses = np.zeros((1, *shape), dtype=bool)
+
+        frac_1d_drop = reg.mask_3D_frac(lon_hole, lat_hole, dtype=np.float64, drop=True, as_numpy=True)
+        assert frac_1d_drop.shape == (0, *shape), f"{label} frac_1d drop=True shape={frac_1d_drop.shape}"
+        frac_1d = reg.mask_3D_frac(lon_hole, lat_hole, dtype=np.float64, drop=False, as_numpy=True)[0]
+        np.testing.assert_allclose(frac_1d, zeros, rtol=0.0, atol=0.0, err_msg=f"{label} frac_1d")
+
+        if hasattr(reg, "mask_fraction"):
+            mf = reg.mask_fraction(lon_hole, lat_hole, dtype=np.float64, drop=False, as_numpy=True)[0]
+            np.testing.assert_allclose(mf, zeros, rtol=0.0, atol=0.0, err_msg=f"{label} mask_fraction")
+
+        np.testing.assert_array_equal(
+            reg.mask(lon_hole, lat_hole, edge_rule="all_touched", as_numpy=True),
+            neg_ones,
+            err_msg=f"{label} edge_rule=all_touched",
+        )
+        np.testing.assert_array_equal(
+            reg.mask(lon_hole, lat_hole, all_touched=True, as_numpy=True),
+            neg_ones,
+            err_msg=f"{label} all_touched=True",
+        )
+        np.testing.assert_array_equal(
+            reg.mask(lon_hole, lat_hole, min_frac=0.01, as_numpy=True),
+            neg_ones,
+            err_msg=f"{label} min_frac=0.01",
+        )
+        np.testing.assert_array_equal(
+            reg.mask_3D(lon_hole, lat_hole, all_touched=True, drop=False, as_numpy=True),
+            falses,
+            err_msg=f"{label} mask_3D drop=False",
+        )
+        m3d_drop = reg.mask_3D(lon_hole, lat_hole, all_touched=True, drop=True, as_numpy=True)
+        assert m3d_drop.shape == (0, *shape), f"{label} mask_3D drop=True shape={m3d_drop.shape}"
+
+        # 1D rectilinear vs 2D curvilinear parity across hole interior and shell
+        # using identical explicit cell bounds.
+        lon_b = (
+            np.linspace(-180.0, 180.0, 91, dtype=np.float64)
+            if "180" in label
+            else np.linspace(0.0, 360.0, 91, dtype=np.float64)
+        )
+        lat_b = (
+            np.array([-90.0, -81.0, -75.0, -69.0, -60.0], dtype=np.float64)
+            if label.startswith("south")
+            else np.array([60.0, 69.0, 75.0, 81.0, 90.0], dtype=np.float64)
+            if label.startswith("north")
+            else np.array([-90.0, -30.0, -10.0, 10.0, 30.0, 90.0], dtype=np.float64)
+        )
+        lon_grid = 0.5 * (lon_b[:-1] + lon_b[1:])
+        lat_grid = 0.5 * (lat_b[:-1] + lat_b[1:])
+        lon2d, lat2d = np.meshgrid(lon_grid, lat_grid)
+        lon2d_b, lat2d_b = np.meshgrid(lon_b, lat_b)
+        f1 = reg.mask_3D_frac(
+            lon_grid, lat_grid, lon_b=lon_b, lat_b=lat_b, dtype=np.float64, drop=False, as_numpy=True
+        )
+        f2 = reg.mask_3D_frac(
+            lon2d, lat2d, lon_b=lon2d_b, lat_b=lat2d_b, dtype=np.float64, drop=False, as_numpy=True
+        )
+        np.testing.assert_allclose(f1, f2, rtol=1e-11, atol=1e-12, err_msg=f"{label} 1D vs 2D frac")

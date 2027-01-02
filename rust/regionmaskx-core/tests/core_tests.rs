@@ -7191,3 +7191,101 @@ fn test_parallel_spatial_index_build_matches_serial_bit_for_bit() {
         "expected non-empty mask hits"
     );
 }
+
+#[test]
+fn test_polar_cap_seam_crossing_holes_exact_zero_and_parity() {
+    let south_ext_x = [-180.0, 180.0, 180.0, -180.0];
+    let south_ext_y = [-90.0, -90.0, -60.0, -60.0];
+    let south_hole_x = [170.0, -170.0, -170.0, 170.0];
+    let south_hole_y = [-80.0, -80.0, -70.0, -70.0];
+
+    let north_ext_x = [-180.0, 180.0, 180.0, -180.0];
+    let north_ext_y = [60.0, 60.0, 90.0, 90.0];
+    let north_hole_x = [170.0, -170.0, -170.0, 170.0];
+    let north_hole_y = [70.0, 70.0, 80.0, 80.0];
+
+    let south360_ext_x = [0.0, 360.0, 360.0, 0.0];
+    let south360_hole_x = [350.0, 10.0, 10.0, 350.0];
+
+    let cases = [
+        (
+            "south_180_west",
+            &south_ext_x[..],
+            &south_ext_y[..],
+            &south_hole_x[..],
+            &south_hole_y[..],
+            vec![-179.0, -177.0, -175.0, -173.0],
+            vec![-76.0, -74.0],
+        ),
+        (
+            "south_180_east",
+            &south_ext_x[..],
+            &south_ext_y[..],
+            &south_hole_x[..],
+            &south_hole_y[..],
+            vec![173.0, 175.0, 177.0, 179.0],
+            vec![-76.0, -74.0],
+        ),
+        (
+            "north_180_west",
+            &north_ext_x[..],
+            &north_ext_y[..],
+            &north_hole_x[..],
+            &north_hole_y[..],
+            vec![-179.0, -177.0, -175.0, -173.0],
+            vec![74.0, 76.0],
+        ),
+        (
+            "north_180_east",
+            &north_ext_x[..],
+            &north_ext_y[..],
+            &north_hole_x[..],
+            &north_hole_y[..],
+            vec![173.0, 175.0, 177.0, 179.0],
+            vec![74.0, 76.0],
+        ),
+        (
+            "south_360_east",
+            &south360_ext_x[..],
+            &south_ext_y[..],
+            &south360_hole_x[..],
+            &south_hole_y[..],
+            vec![1.0, 3.0, 5.0, 7.0],
+            vec![-76.0, -74.0],
+        ),
+        (
+            "south_360_west",
+            &south360_ext_x[..],
+            &south_ext_y[..],
+            &south360_hole_x[..],
+            &south_hole_y[..],
+            vec![353.0, 355.0, 357.0, 359.0],
+            vec![-76.0, -74.0],
+        ),
+    ];
+
+    for (label, ex, ey, hx, hy, lon, lat) in cases {
+        let mut builder = RegionArenaBuilder::new();
+        builder
+            .push_region(0, label, label, None, &[(ex, ey, vec![(hx, hy)])])
+            .unwrap();
+        let regions = PreparedRegions::new(builder.build()).unwrap();
+        let part = &regions.spatial_index().parts()[0];
+        assert_ne!(part.pole_mode, PoleMode::None, "{label}: expected polar");
+        assert!(
+            part.has_seam_crossing_hole,
+            "{label}: expected has_seam_crossing_hole=true"
+        );
+
+        let opts = MaskOptions {
+            wrap_lon: true,
+            ..Default::default()
+        };
+        let frac = regions
+            .mask_rectilinear_3d_frac_f64(&lon, &lat, opts)
+            .unwrap();
+        for (i, &v) in frac.iter().enumerate() {
+            assert_eq!(v, 0.0, "{label}: cell {i} inside hole got frac={v}");
+        }
+    }
+}
