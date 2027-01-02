@@ -8,6 +8,7 @@ import mmap as _mmap
 import os
 import re
 import warnings
+from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
@@ -1610,9 +1611,10 @@ class ReductionPlan:
         min_valid_frac: float | None = None,
         index_coords: bool = False,
         include_metadata: bool | Sequence[str] = False,
+        parallel: bool | None = None,
     ) -> Any:
         mvf = _validate_min_valid_frac(min_valid_frac)
-        parallel = bool(get_options()["parallel"])
+        eff_parallel = bool(get_options()["parallel"]) if parallel is None else bool(parallel)
         if is_dask_collection(da_ordered):
             if drop:
                 raise ValueError(
@@ -1642,7 +1644,7 @@ class ReductionPlan:
                 edge_rule=self._edge_rule,
                 wrap_lon=self._wrap_lon,
                 use_overlap_resolution=self._use_overlap_resolution,
-                parallel=parallel,
+                parallel=eff_parallel,
                 ddof=ddof,
                 q=q,
                 min_valid_frac=mvf,
@@ -1654,7 +1656,9 @@ class ReductionPlan:
             return set_region_indexes(res) if index_coords else res
 
         arr_np = _coerce_reduction_array(da_ordered.data, self._grid, self._rs_plan.n_cells)
-        out = self._rs_plan.reduce(arr_np, kind=kind, ddof=ddof, q=q, min_valid_frac=mvf, parallel=parallel)
+        out = self._rs_plan.reduce(
+            arr_np, kind=kind, ddof=ddof, q=q, min_valid_frac=mvf, parallel=eff_parallel
+        )
         return _finalize_drop_and_wrap(
             self,
             out,
@@ -1801,8 +1805,10 @@ class ReductionPlan:
         min_valid_frac: float | None = None,
         index_coords: bool = False,
         include_metadata: bool | Sequence[str] = False,
+        parallel: bool | None = None,
     ) -> Any:
         mvf = _validate_min_valid_frac(min_valid_frac)
+        eff_parallel = bool(get_options()["parallel"]) if parallel is None else bool(parallel)
         if is_xarray_object(data):
             if hasattr(data, "data_vars"):
                 xr = _require_xarray()
@@ -1829,6 +1835,7 @@ class ReductionPlan:
                             min_valid_frac=mvf,
                             index_coords=False,
                             include_metadata=include_metadata,
+                            parallel=eff_parallel,
                         )
                         reduced_any = True
                     else:
@@ -1850,6 +1857,7 @@ class ReductionPlan:
                 min_valid_frac=mvf,
                 index_coords=index_coords,
                 include_metadata=include_metadata,
+                parallel=eff_parallel,
             )
 
         if is_dask_collection(data):
@@ -1857,8 +1865,9 @@ class ReductionPlan:
                 "Pass an xarray.DataArray wrapping the Dask array (with matching dims) to reduce lazily"
             )
         arr_np = _coerce_reduction_array(data, self._grid, self._rs_plan.n_cells)
-        parallel = bool(get_options()["parallel"])
-        out = self._rs_plan.reduce(arr_np, kind=kind, ddof=ddof, q=q, min_valid_frac=mvf, parallel=parallel)
+        out = self._rs_plan.reduce(
+            arr_np, kind=kind, ddof=ddof, q=q, min_valid_frac=mvf, parallel=eff_parallel
+        )
         return _finalize_drop_and_wrap(self, out, kind=kind, drop=drop, is_xr=False)
 
     def reduce_multi(
@@ -2734,6 +2743,143 @@ class ReductionPlan:
             lat_b=lat_b_arr,
         )
 
+    @staticmethod
+    def _resolve_compact_reducer_inputs(
+        *,
+        spatial_shape: tuple[int, ...],
+        eff_n_reg: int,
+        src_grid: GridCoords | None,
+        is_xr: bool,
+        inferred_nums: Sequence[int] | None,
+        inferred_names: Sequence[str] | None,
+        inferred_abbrevs: Sequence[str] | None,
+        lat: Any,
+        weights: Any,
+        cos_lat: bool,
+        regions: Regions | None,
+        source_obj: Any = None,
+    ) -> tuple[
+        GridCoords,
+        str,
+        NDArray[np.float64] | None,
+        NDArray[np.float64] | None,
+        bool,
+        list[int],
+        list[str],
+        list[str],
+    ]:
+        eff_cos_lat = bool(cos_lat)
+        w_np: NDArray[np.float64] | None = None
+        if isinstance(weights, str):
+            w_key = weights.lower()
+            if w_key in ("cos_lat", "area"):
+                eff_cos_lat = True
+            else:
+                raise ValueError(
+                    f"Unknown weights preset {weights!r}; expected 'cos_lat', 'area', array, or None"
+                )
+        elif weights is not None:
+            w_src = weights
+            if (
+                is_xarray_object(w_src)
+                and src_grid is not None
+                and all(d in w_src.dims for d in src_grid.dims)
+            ):
+                w_src, _ = _order_xarray_for_grid(w_src, src_grid)
+            w_raw = _unwrap_array_data(w_src)
+            if hasattr(w_raw, "compute"):
+                w_raw = w_raw.compute()
+            w_np = np.ascontiguousarray(_coerce_weights_np(w_raw), dtype=np.float64)
+            if w_np.ndim > 1:
+                w_np = np.ascontiguousarray(w_np.ravel(), dtype=np.float64)
+
+        lat_obj = lat
+        if lat_obj is None and eff_cos_lat:
+            if src_grid is not None:
+                if src_grid.kind == "healpix" and src_grid.healpix_nside is not None:
+                    _, lat_obj = healpix_centers(
+                        src_grid.healpix_nside,
+                        nest=src_grid.healpix_nest,
+                        cell_ids=src_grid.healpix_cell_ids,
+                    )
+                elif src_grid.lat.size > 0:
+                    lat_obj = src_grid.lat
+            if lat_obj is None and source_obj is not None and is_xarray_object(source_obj):
+                try:
+                    lat_obj = _find_cf_coord(source_obj, "Y", "latitude", "degrees_north", _LAT_CANDIDATES)
+                except KeyError:
+                    lat_obj = None
+
+        lat_np: NDArray[np.float64] | None = None
+        if lat_obj is not None:
+            lat_raw = _as_f64_contiguous(_unwrap_array_data(lat_obj), "lat")
+            lat_deg = _maybe_convert_radians(lat_raw, lat_obj, getattr(lat_obj, "name", "lat") or "lat")
+            lat_np = np.ascontiguousarray(lat_deg.ravel(), dtype=np.float64)
+
+        if src_grid is not None:
+            gkind = src_grid.kind
+            grid = GridCoords(
+                kind=src_grid.kind,
+                lon=src_grid.lon,
+                lat=lat_np if (src_grid.lat.size == 0 and lat_np is not None) else src_grid.lat,
+                dims=src_grid.dims,
+                coords=src_grid.coords,
+                is_xarray=src_grid.is_xarray,
+                is_dask=False,
+                lon_source=src_grid.lon_source,
+                lat_source=src_grid.lat_source,
+                spatial_shape=spatial_shape,
+                healpix_nside=src_grid.healpix_nside,
+                healpix_nest=src_grid.healpix_nest,
+                healpix_cell_ids=src_grid.healpix_cell_ids,
+            )
+        else:
+            gkind = (
+                "rectilinear"
+                if len(spatial_shape) == 2
+                else ("unstructured" if len(spatial_shape) == 1 else "nd")
+            )
+            sdims = (
+                ("lat", "lon")
+                if len(spatial_shape) == 2
+                else (
+                    ("cell",)
+                    if len(spatial_shape) == 1
+                    else tuple(f"dim_{i}" for i in range(len(spatial_shape)))
+                )
+            )
+            grid = GridCoords(
+                kind=gkind,
+                lon=np.empty(0, dtype=np.float64),
+                lat=lat_np if lat_np is not None else np.empty(0, dtype=np.float64),
+                dims=sdims,
+                coords={},
+                is_xarray=is_xr,
+                is_dask=False,
+                spatial_shape=spatial_shape,
+            )
+
+        if regions is not None:
+            eff_nums = list(regions._numbers) if inferred_nums is None else [int(x) for x in inferred_nums]
+            eff_names = list(regions._names) if inferred_names is None else [str(x) for x in inferred_names]
+            eff_abbrevs = (
+                list(regions._abbrevs) if inferred_abbrevs is None else [str(x) for x in inferred_abbrevs]
+            )
+        else:
+            eff_nums = list(range(eff_n_reg)) if inferred_nums is None else [int(x) for x in inferred_nums]
+            eff_names = (
+                [f"Region{n}" for n in eff_nums]
+                if inferred_names is None
+                else [str(x) for x in inferred_names]
+            )
+            eff_abbrevs = (
+                [f"r{n}" for n in eff_nums]
+                if inferred_abbrevs is None
+                else [str(x) for x in inferred_abbrevs]
+            )
+
+        return grid, gkind, lat_np, w_np, eff_cos_lat, eff_nums, eff_names, eff_abbrevs
+
     @classmethod
     def from_bitpacked_mask(
         cls,
@@ -2812,89 +2958,29 @@ class ReductionPlan:
             )
         spatial_shape = tuple(int(s) for s in packed_arr.shape[1:])
 
-        eff_cos_lat = bool(cos_lat)
-        w_np: NDArray[np.float64] | None = None
-        if isinstance(weights, str):
-            w_key = weights.lower()
-            if w_key in ("cos_lat", "area"):
-                eff_cos_lat = True
-            else:
-                raise ValueError(
-                    f"Unknown weights preset {weights!r}; expected 'cos_lat', 'area', array, or None"
-                )
-        elif weights is not None:
-            w_raw = _unwrap_array_data(weights)
-            if hasattr(w_raw, "compute"):
-                w_raw = w_raw.compute()
-            w_np = np.ascontiguousarray(_coerce_weights_np(w_raw), dtype=np.float64)
-            if w_np.ndim > 1:
-                w_np = np.ascontiguousarray(w_np.ravel(), dtype=np.float64)
-
-        lat_obj = lat
-        if lat_obj is None and eff_cos_lat:
-            if src_grid is not None:
-                if src_grid.kind == "healpix" and src_grid.healpix_nside is not None:
-                    _, lat_obj = healpix_centers(
-                        src_grid.healpix_nside,
-                        nest=src_grid.healpix_nest,
-                        cell_ids=src_grid.healpix_cell_ids,
-                    )
-                elif src_grid.lat.size > 0:
-                    lat_obj = src_grid.lat
-            if lat_obj is None and is_xarray_object(bitmask):
-                try:
-                    lat_obj = _find_cf_coord(bitmask, "Y", "latitude", "degrees_north", _LAT_CANDIDATES)
-                except KeyError:
-                    lat_obj = None
-
-        lat_np: NDArray[np.float64] | None = None
-        if lat_obj is not None:
-            lat_raw = _as_f64_contiguous(_unwrap_array_data(lat_obj), "lat")
-            lat_deg = _maybe_convert_radians(lat_raw, lat_obj, getattr(lat_obj, "name", "lat") or "lat")
-            lat_np = np.ascontiguousarray(lat_deg.ravel(), dtype=np.float64)
-
-        if src_grid is not None:
-            gkind = src_grid.kind
-            grid = GridCoords(
-                kind=src_grid.kind,
-                lon=src_grid.lon,
-                lat=lat_np if (src_grid.lat.size == 0 and lat_np is not None) else src_grid.lat,
-                dims=src_grid.dims,
-                coords=src_grid.coords,
-                is_xarray=src_grid.is_xarray,
-                is_dask=False,
-                lon_source=src_grid.lon_source,
-                lat_source=src_grid.lat_source,
-                spatial_shape=spatial_shape,
-                healpix_nside=src_grid.healpix_nside,
-                healpix_nest=src_grid.healpix_nest,
-                healpix_cell_ids=src_grid.healpix_cell_ids,
-            )
-        else:
-            gkind = (
-                "rectilinear"
-                if len(spatial_shape) == 2
-                else ("unstructured" if len(spatial_shape) == 1 else "nd")
-            )
-            sdims = (
-                ("lat", "lon")
-                if len(spatial_shape) == 2
-                else (
-                    ("cell",)
-                    if len(spatial_shape) == 1
-                    else tuple(f"dim_{i}" for i in range(len(spatial_shape)))
-                )
-            )
-            grid = GridCoords(
-                kind=gkind,
-                lon=np.empty(0, dtype=np.float64),
-                lat=lat_np if lat_np is not None else np.empty(0, dtype=np.float64),
-                dims=sdims,
-                coords={},
-                is_xarray=is_xr,
-                is_dask=False,
-                spatial_shape=spatial_shape,
-            )
+        (
+            grid,
+            gkind,
+            lat_np,
+            w_np,
+            eff_cos_lat,
+            eff_nums,
+            eff_names,
+            eff_abbrevs,
+        ) = cls._resolve_compact_reducer_inputs(
+            spatial_shape=spatial_shape,
+            eff_n_reg=eff_n_reg,
+            src_grid=src_grid,
+            is_xr=is_xr,
+            inferred_nums=inferred_nums,
+            inferred_names=inferred_names,
+            inferred_abbrevs=inferred_abbrevs,
+            lat=lat,
+            weights=weights,
+            cos_lat=cos_lat,
+            regions=regions,
+            source_obj=bitmask,
+        )
 
         rs_plan = _rs.ReductionPlan.from_bitpacked_mask(
             packed_arr,
@@ -2904,25 +2990,6 @@ class ReductionPlan:
             weights=w_np,
             cos_lat=eff_cos_lat,
         )
-
-        if regions is not None:
-            eff_nums = list(regions._numbers) if inferred_nums is None else [int(x) for x in inferred_nums]
-            eff_names = list(regions._names) if inferred_names is None else [str(x) for x in inferred_names]
-            eff_abbrevs = (
-                list(regions._abbrevs) if inferred_abbrevs is None else [str(x) for x in inferred_abbrevs]
-            )
-        else:
-            eff_nums = list(range(eff_n_reg)) if inferred_nums is None else [int(x) for x in inferred_nums]
-            eff_names = (
-                [f"Region{n}" for n in eff_nums]
-                if inferred_names is None
-                else [str(x) for x in inferred_names]
-            )
-            eff_abbrevs = (
-                [f"r{n}" for n in eff_nums]
-                if inferred_abbrevs is None
-                else [str(x) for x in inferred_abbrevs]
-            )
 
         return cls(
             regions,
@@ -2934,6 +3001,94 @@ class ReductionPlan:
             weights_np=w_np,
             cos_lat=eff_cos_lat,
             fractional=False,
+        )
+
+    @classmethod
+    def from_sparse_mask(
+        cls,
+        sparse_mask: SparseMask3D | _rs.SparseMask3D,
+        *,
+        region_numbers: Sequence[int] | None = None,
+        names: Sequence[str] | None = None,
+        abbrevs: Sequence[str] | None = None,
+        lat: Any = None,
+        weights: Any = None,
+        cos_lat: bool = False,
+        regions: Regions | None = None,
+    ) -> ReductionPlan:
+        """Compile a :class:`ReductionPlan` directly from a CSR :class:`SparseMask3D`."""
+        src_grid: GridCoords | None = None
+        is_xr = False
+        active_rows: list[int] | None = None
+        inferred_nums = region_numbers
+        inferred_names = names
+        inferred_abbrevs = abbrevs
+
+        if isinstance(sparse_mask, SparseMask3D):
+            raw_inner = sparse_mask._inner
+            active_rows = sparse_mask._active_rows
+            eff_n_reg = sparse_mask.n_regions
+            if inferred_nums is None:
+                inferred_nums = sparse_mask._numbers
+            if inferred_names is None:
+                inferred_names = sparse_mask._names
+            if inferred_abbrevs is None:
+                inferred_abbrevs = sparse_mask._abbrevs
+            src_grid = sparse_mask._grid
+            is_xr = bool(sparse_mask._is_xarray)
+            is_fractional = sparse_mask.is_fractional
+            spatial_shape: tuple[int, ...] = sparse_mask.spatial_shape
+        elif isinstance(sparse_mask, _rs.SparseMask3D):
+            raw_inner = sparse_mask
+            eff_n_reg = int(sparse_mask.n_regions)
+            is_fractional = bool(sparse_mask.is_fractional)
+            spatial_shape = (int(sparse_mask.n_lat), int(sparse_mask.n_lon))
+        else:
+            raise TypeError(f"sparse_mask must be a SparseMask3D instance, got {type(sparse_mask).__name__}")
+
+        (
+            grid,
+            gkind,
+            lat_np,
+            w_np,
+            eff_cos_lat,
+            eff_nums,
+            eff_names,
+            eff_abbrevs,
+        ) = cls._resolve_compact_reducer_inputs(
+            spatial_shape=spatial_shape,
+            eff_n_reg=eff_n_reg,
+            src_grid=src_grid,
+            is_xr=is_xr,
+            inferred_nums=inferred_nums,
+            inferred_names=inferred_names,
+            inferred_abbrevs=inferred_abbrevs,
+            lat=lat,
+            weights=weights,
+            cos_lat=cos_lat,
+            regions=regions,
+            source_obj=sparse_mask,
+        )
+
+        rs_plan = _rs.ReductionPlan.from_sparse_mask(
+            raw_inner,
+            grid_kind=gkind,
+            lat=lat_np,
+            weights=w_np,
+            cos_lat=eff_cos_lat,
+            active_rows=active_rows,
+        )
+
+        return cls(
+            regions,
+            rs_plan,
+            grid,
+            numbers=eff_nums,
+            names=eff_names,
+            abbrevs=eff_abbrevs,
+            weights_np=w_np,
+            cos_lat=eff_cos_lat,
+            fractional=is_fractional,
         )
 
     def _wrap_value_counts_da(
@@ -10078,17 +10233,16 @@ def healpix_centers(
     return _rs.healpix_centers(int(nside), nest=bool(nest), cell_ids=ids_np)
 
 
-class BitpackedMask3D:
-    """Memory-compact 1-bit bitpacked 3D/N-D overlapping region mask (``regionmask#418``).
+class CompactMask3D(ABC):
+    """Shared base class for memory-compact 3D region masks (bitpacked and CSR sparse).
 
-    Stores ``(ceil(n_regions / 8), *spatial_shape)`` ``uint8`` LSB-first bitplanes in contiguous
-    memory (~8x smaller than ``bool`` and ~64x smaller than ``float64``) and exposes lazy
-    single-region unpacking, ``uint64`` 2.5D conversion, population counts, and union views.
+    Standardizes region key lookup (``__getitem__``, ``sel``, ``unpack_region``),
+    spatial overlap diagnostics (``any``, ``count``), memory reporting (``nbytes``,
+    ``compression_ratio``), dense conversions (``to_dense``, ``to_2d``), reducer
+    compilation (``compile_reducer``), and direct reduction (``reduce``).
     """
 
     __slots__ = (
-        "_data",
-        "_n_regions",
         "_numbers",
         "_abbrevs",
         "_names",
@@ -10098,9 +10252,16 @@ class BitpackedMask3D:
         "_ambiguous_keys",
     )
 
-    def __init__(
+    _numbers: list[int]
+    _abbrevs: list[str]
+    _names: list[str]
+    _grid: GridCoords | None
+    _is_xarray: bool
+    _key_index: dict[Any, int]
+    _ambiguous_keys: dict[str, list[int]]
+
+    def _init_compact_metadata(
         self,
-        data: NDArray[np.uint8],
         n_regions: int,
         *,
         numbers: Sequence[int] | None = None,
@@ -10109,52 +10270,33 @@ class BitpackedMask3D:
         grid: GridCoords | None = None,
         is_xarray: bool = False,
     ) -> None:
-        arr = np.ascontiguousarray(np.asarray(data, dtype=np.uint8))
-        n_reg = int(n_regions)
-        if n_reg < 0:
-            raise ValueError(f"n_regions must be non-negative, got {n_reg}")
-        expected_bytes = (n_reg + 7) // 8
-        if arr.ndim < 2 or arr.shape[0] != expected_bytes:
-            raise ValueError(
-                f"bitpacked data shape {arr.shape} incompatible with n_regions={n_reg} "
-                f"(expected first axis {expected_bytes})"
-            )
-        self._data = arr
-        self._n_regions = n_reg
-        self._numbers = list(range(n_reg)) if numbers is None else [int(v) for v in numbers]
+        self._numbers = list(range(n_regions)) if numbers is None else [int(v) for v in numbers]
         self._abbrevs = [f"r{n}" for n in self._numbers] if abbrevs is None else [str(v) for v in abbrevs]
         self._names = [f"Region{n}" for n in self._numbers] if names is None else [str(v) for v in names]
-        if len(self._numbers) != n_reg or len(self._abbrevs) != n_reg or len(self._names) != n_reg:
+        if (
+            len(self._numbers) != n_regions
+            or len(self._abbrevs) != n_regions
+            or len(self._names) != n_regions
+        ):
             raise ValueError("numbers, abbrevs, and names must match n_regions")
         self._grid = grid
         self._is_xarray = bool(is_xarray)
         self._key_index, self._ambiguous_keys = _build_key_indices(
-            self._numbers, self._names, self._abbrevs, [None] * n_reg
+            self._numbers, self._names, self._abbrevs, [None] * n_regions
         )
 
     @property
-    def data(self) -> NDArray[np.uint8]:
-        return self._data
-
-    @property
     def n_regions(self) -> int:
-        return self._n_regions
+        return len(self._numbers)
 
     @property
+    @abstractmethod
     def spatial_shape(self) -> tuple[int, ...]:
-        return tuple(self._data.shape[1:])
+        """Spatial grid shape excluding the leading region axis."""
 
     @property
     def shape(self) -> tuple[int, ...]:
-        return (self._n_regions, *self.spatial_shape)
-
-    @property
-    def packed_shape(self) -> tuple[int, ...]:
-        return tuple(self._data.shape)
-
-    @property
-    def dtype(self) -> np.dtype[np.uint8]:
-        return self._data.dtype
+        return (self.n_regions, *self.spatial_shape)
 
     @property
     def numbers(self) -> list[int]:
@@ -10169,18 +10311,24 @@ class BitpackedMask3D:
         return list(self._names)
 
     @property
+    @abstractmethod
     def nbytes(self) -> int:
-        return int(self._data.nbytes)
+        """Total memory footprint in bytes of the compact mask buffers."""
+
+    @property
+    def _dense_itemsize(self) -> int:
+        return 1
 
     @property
     def compression_ratio(self) -> float:
-        dense_bytes = self._n_regions * int(np.prod(self.spatial_shape))
-        if self._data.nbytes == 0:
+        dense_bytes = self.n_regions * int(np.prod(self.spatial_shape)) * self._dense_itemsize
+        nbytes = self.nbytes
+        if nbytes == 0:
             return 1.0
-        return float(dense_bytes) / float(self._data.nbytes)
+        return float(dense_bytes) / float(nbytes)
 
     def __len__(self) -> int:
-        return self._n_regions
+        return self.n_regions
 
     def _want_xarray(self, as_xarray: bool | None) -> bool:
         return self._is_xarray if as_xarray is None else bool(as_xarray)
@@ -10210,6 +10358,193 @@ class BitpackedMask3D:
             if idx is not None:
                 return idx
         raise KeyError(f"Unknown region key {key!r}")
+
+    @abstractmethod
+    def _unpack_region_array(self, pos: int) -> NDArray[Any]:
+        """Materialize a single region plane at index ``pos`` without expanding all regions."""
+
+    def _empty_region_dtype(self) -> Any:
+        return bool
+
+    def unpack_region(
+        self,
+        key: Any,
+        *,
+        as_xarray: bool | None = None,
+    ) -> Any:
+        """Unpack a single region by number, abbrev, or name without expanding others."""
+        pos = self._resolve_pos(key)
+        arr = self._unpack_region_array(pos)
+        if self._want_xarray(as_xarray):
+            return self._wrap_spatial(
+                arr,
+                name="mask",
+                attrs={
+                    "region": self._numbers[pos],
+                    "abbrev": self._abbrevs[pos],
+                    "long_name": self._names[pos],
+                },
+            )
+        return arr
+
+    def sel(
+        self,
+        key: Any,
+        *,
+        as_xarray: bool | None = None,
+        index_coords: bool = False,
+    ) -> Any:
+        """Select and unpack one or multiple regions by key, slice, or sequence."""
+        if isinstance(key, slice):
+            positions = list(range(self.n_regions))[key]
+        elif isinstance(key, (int, np.integer, str)) and not isinstance(key, bool):
+            return self.unpack_region(key, as_xarray=as_xarray)
+        else:
+            positions = [self._resolve_pos(k) for k in key]
+        planes = [self._unpack_region_array(p) for p in positions]
+        if planes:
+            arr = np.stack(planes, axis=0)
+        else:
+            arr = np.zeros((0, *self.spatial_shape), dtype=self._empty_region_dtype())
+        if self._want_xarray(as_xarray) and self._grid is not None:
+            xr = _try_import_xarray()
+            if xr is not None:
+                return _wrap_3d_mask_xarray(
+                    xr,
+                    arr,
+                    self._grid,
+                    numbers=[self._numbers[p] for p in positions],
+                    abbrevs=[self._abbrevs[p] for p in positions],
+                    names=[self._names[p] for p in positions],
+                    index_coords=index_coords,
+                )
+        return arr
+
+    def __getitem__(self, key: Any) -> Any:
+        return self.sel(key)
+
+    @abstractmethod
+    def count(self, *, as_xarray: bool | None = None) -> Any:
+        """Count overlapping regions hitting each grid cell."""
+
+    @abstractmethod
+    def any(self, *, as_xarray: bool | None = None) -> Any:
+        """Compute spatial logical-OR union across all active regions."""
+
+    @abstractmethod
+    def to_dense(
+        self,
+        *,
+        as_xarray: bool | None = None,
+        index_coords: bool = False,
+    ) -> Any:
+        """Materialize a dense 3D mask (NumPy or ``xarray.DataArray``)."""
+
+    @abstractmethod
+    def to_2d(
+        self,
+        fill_value: int = -1,
+        *,
+        as_xarray: bool | None = None,
+    ) -> Any:
+        """Flatten to a 2D/spatial ``int32`` region-number mask."""
+
+    @abstractmethod
+    def compile_reducer(
+        self,
+        *,
+        weights: Any = None,
+        cos_lat: bool | None = None,
+        lat: Any = None,
+    ) -> ReductionPlan:
+        """Compile a reusable :class:`ReductionPlan` directly from this compact mask."""
+
+    @abstractmethod
+    def reduce(
+        self,
+        data: Any,
+        weights: Any = None,
+        kind: str = "mean",
+        ddof: int = 0,
+        q: float | None = None,
+        parallel: bool = True,
+        *,
+        index_coords: bool = False,
+    ) -> Any:
+        """Reduce NumPy, ``xarray.DataArray``, or ``xarray.Dataset`` data over this mask."""
+
+
+class BitpackedMask3D(CompactMask3D):
+    """Memory-compact 1-bit bitpacked 3D/N-D overlapping region mask (``regionmask#418``).
+
+    Stores ``(ceil(n_regions / 8), *spatial_shape)`` ``uint8`` LSB-first bitplanes in contiguous
+    memory (~8x smaller than ``bool`` and ~64x smaller than ``float64``) and exposes lazy
+    single-region unpacking, ``uint64`` 2.5D conversion, population counts, and union views.
+    """
+
+    __slots__ = (
+        "_data",
+        "_n_regions",
+    )
+
+    def __init__(
+        self,
+        data: NDArray[np.uint8],
+        n_regions: int,
+        *,
+        numbers: Sequence[int] | None = None,
+        abbrevs: Sequence[str] | None = None,
+        names: Sequence[str] | None = None,
+        grid: GridCoords | None = None,
+        is_xarray: bool = False,
+    ) -> None:
+        arr = np.ascontiguousarray(np.asarray(data, dtype=np.uint8))
+        n_reg = int(n_regions)
+        if n_reg < 0:
+            raise ValueError(f"n_regions must be non-negative, got {n_reg}")
+        expected_bytes = (n_reg + 7) // 8
+        if arr.ndim < 2 or arr.shape[0] != expected_bytes:
+            raise ValueError(
+                f"bitpacked data shape {arr.shape} incompatible with n_regions={n_reg} "
+                f"(expected first axis {expected_bytes})"
+            )
+        self._data = arr
+        self._n_regions = n_reg
+        self._init_compact_metadata(
+            n_reg,
+            numbers=numbers,
+            abbrevs=abbrevs,
+            names=names,
+            grid=grid,
+            is_xarray=is_xarray,
+        )
+
+    @property
+    def data(self) -> NDArray[np.uint8]:
+        return self._data
+
+    @property
+    def n_regions(self) -> int:
+        return self._n_regions
+
+    @property
+    def spatial_shape(self) -> tuple[int, ...]:
+        return tuple(self._data.shape[1:])
+
+    @property
+    def packed_shape(self) -> tuple[int, ...]:
+        return tuple(self._data.shape)
+
+    @property
+    def dtype(self) -> np.dtype[np.uint8]:
+        return self._data.dtype
+
+    @property
+    def nbytes(self) -> int:
+        return int(self._data.nbytes)
+
+    def _unpack_region_array(self, pos: int) -> NDArray[np.bool_]:
+        return _rs.unpack_bitmask_region(self._data, self._n_regions, pos)
 
     def unpack(
         self,
@@ -10241,63 +10576,6 @@ class BitpackedMask3D:
     ) -> Any:
         """Alias for :meth:`unpack`."""
         return self.unpack(as_xarray=as_xarray, index_coords=index_coords)
-
-    def unpack_region(
-        self,
-        key: Any,
-        *,
-        as_xarray: bool | None = None,
-    ) -> Any:
-        """Unpack a single region by number, abbrev, or name without expanding others."""
-        pos = self._resolve_pos(key)
-        arr = _rs.unpack_bitmask_region(self._data, self._n_regions, pos)
-        if self._want_xarray(as_xarray):
-            return self._wrap_spatial(
-                arr,
-                name="mask",
-                attrs={
-                    "region": self._numbers[pos],
-                    "abbrev": self._abbrevs[pos],
-                    "long_name": self._names[pos],
-                },
-            )
-        return arr
-
-    def sel(
-        self,
-        key: Any,
-        *,
-        as_xarray: bool | None = None,
-        index_coords: bool = False,
-    ) -> Any:
-        """Select and unpack one or multiple regions by key, slice, or sequence."""
-        if isinstance(key, slice):
-            positions = list(range(self._n_regions))[key]
-        elif isinstance(key, (int, np.integer, str)) and not isinstance(key, bool):
-            return self.unpack_region(key, as_xarray=as_xarray)
-        else:
-            positions = [self._resolve_pos(k) for k in key]
-        planes = [_rs.unpack_bitmask_region(self._data, self._n_regions, p) for p in positions]
-        if planes:
-            arr = np.stack(planes, axis=0)
-        else:
-            arr = np.zeros((0, *self.spatial_shape), dtype=bool)
-        if self._want_xarray(as_xarray) and self._grid is not None:
-            xr = _try_import_xarray()
-            if xr is not None:
-                return _wrap_3d_mask_xarray(
-                    xr,
-                    arr,
-                    self._grid,
-                    numbers=[self._numbers[p] for p in positions],
-                    abbrevs=[self._abbrevs[p] for p in positions],
-                    names=[self._names[p] for p in positions],
-                    index_coords=index_coords,
-                )
-        return arr
-
-    def __getitem__(self, key: Any) -> Any:
-        return self.sel(key)
 
     def to_uint64(self, *, as_xarray: bool | None = None) -> Any:
         """Pack up to 64 region bits into a single ``uint64`` spatial ('2.5D') bitmask."""
@@ -10454,6 +10732,29 @@ class BitpackedMask3D:
             cos_lat=eff_cos_lat,
         )
 
+    def reduce(
+        self,
+        data: Any,
+        weights: Any = None,
+        kind: str = "mean",
+        ddof: int = 0,
+        q: float | None = None,
+        parallel: bool = True,
+        *,
+        index_coords: bool = False,
+    ) -> Any:
+        """Reduce NumPy, ``xarray.DataArray``, or ``xarray.Dataset`` data over these bitplanes."""
+        plan = self.compile_reducer(weights=weights)
+        return plan._reduce(
+            data,
+            kind=kind,
+            drop=False,
+            ddof=ddof,
+            q=q,
+            index_coords=index_coords,
+            parallel=parallel,
+        )
+
     def __repr__(self) -> str:
         return (
             f"<regionmaskx.BitpackedMask3D regions={self._n_regions} "
@@ -10462,23 +10763,19 @@ class BitpackedMask3D:
         )
 
 
-class SparseMask3D:
+class SparseMask3D(CompactMask3D):
     """Metadata-aware CSR sparse 3D ``(region, lat, lon)`` mask wrapper.
 
     Wraps the Rust ``PySparseMask3D`` CSR buffer with region ``numbers``, ``abbrevs``,
     ``names``, spatial ``grid`` coordinates, ``drop=True`` active-row filtering,
-    and full interoperability with ``xarray.DataArray`` reductions, ``to_dense()``,
+    and full interoperability with ``xarray.DataArray``/``xarray.Dataset`` reductions,
+    ``sel()``, ``any()``, ``count()``, ``compile_reducer()``, ``to_dense()``,
     ``to_2d()``, ``flatten_3D_mask()``, and ``plot_3D_mask()``.
     """
 
     __slots__ = (
         "_inner",
         "_active_rows",
-        "_numbers",
-        "_abbrevs",
-        "_names",
-        "_grid",
-        "_is_xarray",
     )
 
     def __init__(
@@ -10515,17 +10812,14 @@ class SparseMask3D:
             n_reg = raw_n
 
         self._inner = inner
-        self._numbers = list(range(n_reg)) if numbers is None else [int(v) for v in numbers]
-        self._abbrevs = [f"r{n}" for n in self._numbers] if abbrevs is None else [str(v) for v in abbrevs]
-        self._names = [f"Region{n}" for n in self._numbers] if names is None else [str(v) for v in names]
-        if len(self._numbers) != n_reg or len(self._abbrevs) != n_reg or len(self._names) != n_reg:
-            raise ValueError("numbers, abbrevs, and names must match n_regions")
-        self._grid = grid
-        self._is_xarray = bool(is_xarray)
-
-    @property
-    def n_regions(self) -> int:
-        return len(self._numbers)
+        self._init_compact_metadata(
+            n_reg,
+            numbers=numbers,
+            abbrevs=abbrevs,
+            names=names,
+            grid=grid,
+            is_xarray=is_xarray,
+        )
 
     @property
     def n_lat(self) -> int:
@@ -10571,22 +10865,71 @@ class SparseMask3D:
         return (self.n_regions, self.n_lat, self.n_lon)
 
     @property
-    def numbers(self) -> list[int]:
-        return list(self._numbers)
+    def _dense_itemsize(self) -> int:
+        return 4 if self.is_fractional else 1
 
     @property
-    def abbrevs(self) -> list[str]:
-        return list(self._abbrevs)
+    def nbytes(self) -> int:
+        indptr_bytes = (self.n_regions + 1) * np.dtype(np.uintp).itemsize
+        idx_bytes = self.nnz * np.dtype(np.uint32).itemsize
+        wt_bytes = self.nnz * np.dtype(np.float32).itemsize if self.is_fractional else 0
+        return int(indptr_bytes + idx_bytes + wt_bytes)
 
-    @property
-    def names(self) -> list[str]:
-        return list(self._names)
+    def _empty_region_dtype(self) -> Any:
+        return np.float32 if self.is_fractional else bool
 
-    def __len__(self) -> int:
-        return self.n_regions
+    def _unpack_region_array(self, pos: int) -> NDArray[Any]:
+        raw_r = self._active_rows[pos] if self._active_rows is not None else pos
+        raw_indptr = self._inner.indptr
+        s, e = int(raw_indptr[raw_r]), int(raw_indptr[raw_r + 1])
+        n_lat = self.n_lat
+        n_lon = self.n_lon
+        if self.is_fractional:
+            out_f = np.zeros(n_lat * n_lon, dtype=np.float32)
+            if s < e:
+                cells = self._inner.cell_indices[s:e]
+                wts = self._inner.weights
+                out_f[cells] = wts[s:e] if wts is not None else 1.0
+            return out_f.reshape((n_lat, n_lon))
+        out_b = np.zeros(n_lat * n_lon, dtype=np.bool_)
+        if s < e:
+            out_b[self._inner.cell_indices[s:e]] = True
+        return out_b.reshape((n_lat, n_lon))
 
-    def _want_xarray(self, as_xarray: bool | None) -> bool:
-        return self._is_xarray if as_xarray is None else bool(as_xarray)
+    def _active_cells(self) -> NDArray[np.uint32]:
+        cells = self._inner.cell_indices
+        if self.is_fractional:
+            wts = self._inner.weights
+            if wts is not None:
+                cells = cells[wts > 0.0]
+        return cells
+
+    def count(self, *, as_xarray: bool | None = None) -> Any:
+        """Count overlapping regions hitting each grid cell directly from CSR indices."""
+        n_lat = self.n_lat
+        n_lon = self.n_lon
+        n_cells = n_lat * n_lon
+        arr: NDArray[np.uint16]
+        if self.nnz == 0 or n_cells == 0:
+            arr = np.zeros((n_lat, n_lon), dtype=np.uint16)
+        else:
+            cells = self._active_cells()
+            arr = np.bincount(cells, minlength=n_cells).astype(np.uint16, copy=False).reshape((n_lat, n_lon))
+        if self._want_xarray(as_xarray):
+            return self._wrap_spatial(arr, name="region_count")
+        return arr
+
+    def any(self, *, as_xarray: bool | None = None) -> Any:
+        """Compute spatial logical-OR union across all active regions directly from CSR indices."""
+        n_lat = self.n_lat
+        n_lon = self.n_lon
+        out = np.zeros(n_lat * n_lon, dtype=np.bool_)
+        if self.nnz > 0:
+            out[self._active_cells()] = True
+        arr = out.reshape((n_lat, n_lon))
+        if self._want_xarray(as_xarray):
+            return self._wrap_spatial(arr, name="mask_any")
+        return arr
 
     def to_dense_bool(self) -> NDArray[np.bool_]:
         """Materialize a dense ``(n_regions, n_lat, n_lon)`` ``bool`` NumPy array."""
@@ -10679,6 +11022,75 @@ class SparseMask3D:
                 )
         return arr2d
 
+    def compile_reducer(
+        self,
+        *,
+        weights: Any = None,
+        cos_lat: bool | None = None,
+        lat: Any = None,
+    ) -> ReductionPlan:
+        """Compile a :class:`ReductionPlan` directly from this CSR sparse mask."""
+        eff_cos_lat = (
+            bool(cos_lat)
+            if cos_lat is not None
+            else (isinstance(weights, str) and weights.lower() in ("cos_lat", "area"))
+        )
+        return ReductionPlan.from_sparse_mask(
+            self,
+            lat=lat,
+            weights=weights,
+            cos_lat=eff_cos_lat,
+        )
+
+    def _reduce_single_da(
+        self,
+        da: Any,
+        *,
+        weights_arr: Any,
+        kind: str,
+        ddof: int,
+        q: float | None,
+        parallel: bool,
+        index_coords: bool,
+    ) -> Any:
+        if self._grid is not None and all(d in da.dims for d in self._grid.dims):
+            da_ordered, lead_dims = _order_xarray_for_grid(da, self._grid)
+        elif da.ndim >= 2 and tuple(da.shape[-2:]) == (self.n_lat, self.n_lon):
+            da_ordered = da
+            lead_dims = tuple(str(d) for d in da.dims[:-2])
+        elif self._grid is not None:
+            da_ordered, lead_dims = _order_xarray_for_grid(da, self._grid)
+        else:
+            raise ValueError(
+                f"data shape {tuple(int(s) for s in da.shape)} must end with {(self.n_lat, self.n_lon)}"
+            )
+        arr_np = _coerce_reduction_array(da_ordered.values)
+        out = self._inner.reduce(
+            arr_np,
+            weights=weights_arr,
+            kind=kind,
+            ddof=ddof,
+            q=q,
+            parallel=parallel,
+        )
+        if self._active_rows is not None:
+            out = np.ascontiguousarray(out[..., self._active_rows])
+        xr = _require_xarray()
+        lead_coords = {
+            cname: cval for cname, cval in da_ordered.coords.items() if all(d in lead_dims for d in cval.dims)
+        }
+        lead_coords["region"] = ("region", np.asarray(self._numbers, dtype=np.int64))
+        lead_coords["abbrevs"] = ("region", np.asarray(self._abbrevs))
+        lead_coords["names"] = ("region", np.asarray(self._names))
+        da_out = xr.DataArray(
+            out,
+            dims=(*lead_dims, "region"),
+            coords=lead_coords,
+            name=getattr(da, "name", None),
+            attrs=dict(getattr(da, "attrs", {})),
+        )
+        return set_region_indexes(da_out) if index_coords else da_out
+
     def reduce(
         self,
         data: Any,
@@ -10690,7 +11102,19 @@ class SparseMask3D:
         *,
         index_coords: bool = False,
     ) -> Any:
-        """Reduce NumPy or ``xarray.DataArray`` data directly over sparse CSR cells."""
+        """Reduce NumPy, ``xarray.DataArray``, or ``xarray.Dataset`` data over sparse CSR cells."""
+        if isinstance(weights, str):
+            plan = self.compile_reducer(weights=weights)
+            return plan._reduce(
+                data,
+                kind=kind,
+                drop=False,
+                ddof=ddof,
+                q=q,
+                index_coords=index_coords,
+                parallel=parallel,
+            )
+
         weights_np: Any = weights
         if weights is not None and is_xarray_object(weights):
             if self._grid is not None and all(d in weights.dims for d in self._grid.dims):
@@ -10700,45 +11124,50 @@ class SparseMask3D:
                 weights_np = _coerce_reduction_array(weights.values)
 
         if is_xarray_object(data):
-            if self._grid is not None and all(d in data.dims for d in self._grid.dims):
-                da_ordered, lead_dims = _order_xarray_for_grid(data, self._grid)
-            elif data.ndim >= 2 and tuple(data.shape[-2:]) == (self.n_lat, self.n_lon):
-                da_ordered = data
-                lead_dims = tuple(str(d) for d in data.dims[:-2])
-            elif self._grid is not None:
-                da_ordered, lead_dims = _order_xarray_for_grid(data, self._grid)
-            else:
-                raise ValueError(
-                    f"data shape {tuple(int(s) for s in data.shape)} must end with {(self.n_lat, self.n_lon)}"
-                )
-            arr_np = _coerce_reduction_array(da_ordered.values)
-            out = self._inner.reduce(
-                arr_np,
-                weights=weights_np,
+            if hasattr(data, "data_vars"):
+                xr = _require_xarray()
+                out_vars: dict[Any, Any] = {}
+                reduced_any = False
+                spatial_shape = self.spatial_shape
+                sdim = len(spatial_shape)
+                for vname, da in data.data_vars.items():
+                    matches_dims = self._grid is not None and all(d in da.dims for d in self._grid.dims)
+                    matches_tail = (
+                        (self._grid is None or not self._grid.is_xarray)
+                        and da.ndim >= sdim
+                        and tuple(da.shape[-sdim:]) == spatial_shape
+                    )
+                    if matches_dims or matches_tail:
+                        out_vars[vname] = self._reduce_single_da(
+                            da,
+                            weights_arr=weights_np,
+                            kind=kind,
+                            ddof=ddof,
+                            q=q,
+                            parallel=parallel,
+                            index_coords=False,
+                        )
+                        reduced_any = True
+                    else:
+                        out_vars[vname] = da
+                if not reduced_any and len(data.data_vars) > 0:
+                    if self._grid is not None:
+                        raise ValueError(
+                            f"No variables in Dataset contain mask spatial dims {self._grid.dims}"
+                        )
+                    raise ValueError(f"No variables in Dataset match mask spatial shape {spatial_shape}")
+                ds_out = xr.Dataset(out_vars, attrs=dict(data.attrs))
+                return set_region_indexes(ds_out) if index_coords else ds_out
+
+            return self._reduce_single_da(
+                data,
+                weights_arr=weights_np,
                 kind=kind,
                 ddof=ddof,
                 q=q,
                 parallel=parallel,
+                index_coords=index_coords,
             )
-            if self._active_rows is not None:
-                out = np.ascontiguousarray(out[..., self._active_rows])
-            xr = _require_xarray()
-            lead_coords = {
-                cname: cval
-                for cname, cval in da_ordered.coords.items()
-                if all(d in lead_dims for d in cval.dims)
-            }
-            lead_coords["region"] = ("region", np.asarray(self._numbers, dtype=np.int64))
-            lead_coords["abbrevs"] = ("region", np.asarray(self._abbrevs))
-            lead_coords["names"] = ("region", np.asarray(self._names))
-            da_out = xr.DataArray(
-                out,
-                dims=(*lead_dims, "region"),
-                coords=lead_coords,
-                name=getattr(data, "name", None),
-                attrs=dict(getattr(data, "attrs", {})),
-            )
-            return set_region_indexes(da_out) if index_coords else da_out
 
         out = self._inner.reduce(
             data,

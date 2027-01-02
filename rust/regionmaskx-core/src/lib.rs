@@ -267,6 +267,45 @@ impl SparseMask3D {
     pub fn is_fractional(&self) -> bool {
         self.weights.is_some()
     }
+
+    /// Returns a new [`SparseMask3D`] containing only the specified region row indices.
+    pub fn select_rows(&self, rows: &[usize]) -> Result<Self, CoreError> {
+        let mut indptr = Vec::with_capacity(rows.len().saturating_add(1));
+        let mut cell_indices = Vec::new();
+        let mut weights = self.weights.as_ref().map(|_| Vec::new());
+        indptr.push(0);
+        for &r in rows {
+            if r >= self.n_regions {
+                return Err(CoreError::InvalidGrid(format!(
+                    "active row index {r} out of range for n_regions={}",
+                    self.n_regions
+                )));
+            }
+            let start = self.indptr.get(r).copied().unwrap_or(0);
+            let end = self
+                .indptr
+                .get(r.saturating_add(1))
+                .copied()
+                .unwrap_or(start);
+            if let Some(cells) = self.cell_indices.get(start..end) {
+                cell_indices.extend_from_slice(cells);
+            }
+            if let (Some(src_w), Some(dst_w)) = (self.weights.as_ref(), weights.as_mut()) {
+                if let Some(slice_w) = src_w.get(start..end) {
+                    dst_w.extend_from_slice(slice_w);
+                }
+            }
+            indptr.push(cell_indices.len());
+        }
+        Ok(Self {
+            n_regions: rows.len(),
+            n_lat: self.n_lat,
+            n_lon: self.n_lon,
+            indptr,
+            cell_indices,
+            weights,
+        })
+    }
 }
 
 /// Errors returned by `regionmaskx-core` operations.
