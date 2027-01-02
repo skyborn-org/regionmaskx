@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::f64::consts::PI;
 
-use rayon::prelude::*;
+use crate::parallel;
 use rstar::{ParentNode, RTreeNode};
 
 use crate::geometry::{
@@ -711,17 +711,16 @@ pub fn mask_points_i32_with_distance<'a>(
         }
     };
 
-    if opts.parallel && n >= PAR_POINT_THRESHOLD && rayon::current_num_threads() > 1 {
-        out_idx
-            .par_chunks_mut(POINT_CHUNK)
-            .zip(out_dist.par_chunks_mut(POINT_CHUNK))
-            .enumerate()
-            .for_each_init(
-                PointNearestScratch::default,
-                |scratch, (chunk_idx, (i_c, d_c))| {
-                    eval_chunk(chunk_idx, i_c, d_c, scratch);
-                },
-            );
+    if opts.parallel && n >= PAR_POINT_THRESHOLD && parallel::current_num_threads() > 1 {
+        parallel::par_for_each_chunk_mut_pair_with_init(
+            &mut out_idx,
+            &mut out_dist,
+            POINT_CHUNK,
+            PointNearestScratch::default,
+            |scratch, chunk_idx, i_c, d_c| {
+                eval_chunk(chunk_idx, i_c, d_c, scratch);
+            },
+        );
     } else {
         let mut scratch = PointNearestScratch::default();
         for (chunk_idx, (i_c, d_c)) in out_idx

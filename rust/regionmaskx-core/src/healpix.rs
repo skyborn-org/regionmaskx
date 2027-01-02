@@ -6,7 +6,7 @@
 
 use std::f64::consts::PI;
 
-use rayon::prelude::*;
+use crate::parallel;
 
 use crate::geometry::lon_wrap_shift_range;
 use crate::reduce::eval_weighted_point_chunk;
@@ -1315,17 +1315,18 @@ pub fn mask_healpix_i32_into(
         let spatial = regions.spatial_index();
         let ranks = compute_region_ranks(regions, opts);
         if opts.parallel && ids.len() >= PAR_HEALPIX_THRESHOLD {
-            out.par_chunks_mut(SUBSET_CHUNK)
-                .zip(ids.par_chunks(SUBSET_CHUNK))
-                .for_each_init(
-                    || (Vec::<u32>::new(), Vec::<(u32, u32)>::new()),
-                    |(candidates, ranked), (out_chunk, id_chunk)| {
-                        eval_subset_chunk_i32(
-                            spatial, &ranks, nside, nest, id_chunk, out_chunk, opts, candidates,
-                            ranked,
-                        );
-                    },
-                );
+            parallel::par_for_each_chunk_mut_and_ref_with_init(
+                out,
+                SUBSET_CHUNK,
+                ids,
+                SUBSET_CHUNK,
+                || (Vec::<u32>::new(), Vec::<(u32, u32)>::new()),
+                |(candidates, ranked), _, out_chunk, id_chunk| {
+                    eval_subset_chunk_i32(
+                        spatial, &ranks, nside, nest, id_chunk, out_chunk, opts, candidates, ranked,
+                    );
+                },
+            );
         } else {
             let mut candidates = Vec::new();
             let mut ranked = Vec::new();
@@ -1422,14 +1423,14 @@ pub fn mask_healpix_i32_into(
         };
 
         if opts.parallel && n_cells >= PAR_HEALPIX_THRESHOLD {
-            out.par_chunks_exact_mut(tile_len)
-                .enumerate()
-                .for_each_init(
-                    || (Vec::<u32>::new(), Vec::<(u32, u32)>::new()),
-                    |(candidates, ranked_stack), (tile_idx, tile_out)| {
-                        eval_root_tile(tile_idx, tile_out, candidates, ranked_stack);
-                    },
-                );
+            parallel::par_for_each_chunk_mut_with_init(
+                out,
+                tile_len,
+                || (Vec::<u32>::new(), Vec::<(u32, u32)>::new()),
+                |(candidates, ranked_stack), tile_idx, tile_out| {
+                    eval_root_tile(tile_idx, tile_out, candidates, ranked_stack);
+                },
+            );
         } else {
             let mut candidates = Vec::new();
             let mut ranked_stack = Vec::new();
@@ -1449,7 +1450,8 @@ pub fn mask_healpix_i32_into(
                 ring_slices.push((jr, head));
                 rest = tail;
             }
-            ring_slices.into_par_iter().for_each_init(
+            parallel::par_for_each_owned_with_init(
+                ring_slices,
                 || (Vec::<u32>::new(), Vec::<(u32, u32)>::new()),
                 |(candidates, ranked), (jr, ring_out)| {
                     eval_ring_row_i32(
@@ -1637,9 +1639,9 @@ fn mask_healpix_3d_bool_planes_into(
         };
 
         if opts.parallel && out_regions >= 8 {
-            out.par_chunks_exact_mut(n_cells)
-                .enumerate()
-                .for_each(|(plane_idx, plane)| eval_region_subset(region_at(plane_idx), plane));
+            parallel::par_for_each_chunk_mut(out, n_cells, |plane_idx, plane| {
+                eval_region_subset(region_at(plane_idx), plane)
+            });
         } else {
             for (plane_idx, plane) in out.chunks_exact_mut(n_cells).enumerate() {
                 eval_region_subset(region_at(plane_idx), plane);
@@ -1659,7 +1661,7 @@ fn mask_healpix_3d_bool_planes_into(
             let rec = &arena.regions[reg_idx];
             let p_start = rec.part_start as usize;
             let p_end = p_start + rec.part_count as usize;
-            let eval_tile = |(tile_idx, tile_out): (usize, &mut [u8])| {
+            let eval_tile = |tile_idx: usize, tile_out: &mut [u8]| {
                 let face = (tile_idx / ((root_nside * root_nside) as usize)) as u8;
                 let in_face = (tile_idx as u64) % (root_nside * root_nside);
                 let ix_t = compact_bits_u64(in_face);
@@ -1681,28 +1683,22 @@ fn mask_healpix_3d_bool_planes_into(
                 );
             };
             if par_tiles {
-                plane_out
-                    .par_chunks_exact_mut(tile_len)
-                    .enumerate()
-                    .for_each(eval_tile);
+                parallel::par_for_each_chunk_mut(plane_out, tile_len, eval_tile);
             } else {
-                plane_out
-                    .chunks_exact_mut(tile_len)
-                    .enumerate()
-                    .for_each(eval_tile);
+                for (tile_idx, tile_out) in plane_out.chunks_exact_mut(tile_len).enumerate() {
+                    eval_tile(tile_idx, tile_out);
+                }
             }
         };
 
         if opts.parallel && out_regions >= 8 {
-            out.par_chunks_exact_mut(n_cells)
-                .enumerate()
-                .for_each(|(plane_idx, plane)| {
-                    eval_region_nest(region_at(plane_idx), plane, false)
-                });
+            parallel::par_for_each_chunk_mut(out, n_cells, |plane_idx, plane| {
+                eval_region_nest(region_at(plane_idx), plane, false)
+            });
         } else {
             let par_tiles = opts.parallel
                 && n_cells >= PAR_HEALPIX_THRESHOLD
-                && rayon::current_num_threads() > 1;
+                && parallel::current_num_threads() > 1;
             for (plane_idx, plane) in out.chunks_exact_mut(n_cells).enumerate() {
                 eval_region_nest(region_at(plane_idx), plane, par_tiles);
             }
@@ -1724,9 +1720,13 @@ fn mask_healpix_3d_bool_planes_into(
                     ring_slices.push((jr, head));
                     rest = tail;
                 }
-                ring_slices.into_par_iter().for_each(|(jr, ring_out)| {
-                    eval_ring_row_3d_region(spatial, p_start, p_end, nside, jr, ring_out, opts);
-                });
+                parallel::par_for_each_owned_with_init(
+                    ring_slices,
+                    || (),
+                    |_, (jr, ring_out)| {
+                        eval_ring_row_3d_region(spatial, p_start, p_end, nside, jr, ring_out, opts);
+                    },
+                );
             } else {
                 let mut offset = 0usize;
                 for r in 1..=n_rings {
@@ -1747,15 +1747,13 @@ fn mask_healpix_3d_bool_planes_into(
         };
 
         if opts.parallel && out_regions >= 8 {
-            out.par_chunks_exact_mut(n_cells)
-                .enumerate()
-                .for_each(|(plane_idx, plane)| {
-                    eval_region_ring(region_at(plane_idx), plane, false)
-                });
+            parallel::par_for_each_chunk_mut(out, n_cells, |plane_idx, plane| {
+                eval_region_ring(region_at(plane_idx), plane, false)
+            });
         } else {
             let par_rings = opts.parallel
                 && n_cells >= PAR_HEALPIX_THRESHOLD
-                && rayon::current_num_threads() > 1;
+                && parallel::current_num_threads() > 1;
             for (plane_idx, plane) in out.chunks_exact_mut(n_cells).enumerate() {
                 eval_region_ring(region_at(plane_idx), plane, par_rings);
             }
@@ -2002,9 +2000,13 @@ pub fn active_healpix_bool_regions(
             false
         };
         return if opts.parallel && candidate_regions.len() >= 8 {
+            let flags = parallel::par_map_collect(candidate_regions.len(), |i| {
+                has_hit_subset(candidate_regions[i])
+            });
             Ok(candidate_regions
-                .par_iter()
-                .filter_map(|&r| if has_hit_subset(r) { Some(r) } else { None })
+                .into_iter()
+                .zip(flags)
+                .filter_map(|(r, hit)| hit.then_some(r))
                 .collect())
         } else {
             Ok(candidate_regions
@@ -2055,9 +2057,11 @@ pub fn active_healpix_bool_regions(
             false
         };
         if opts.parallel && n_regions >= 8 {
-            Ok((0..n_regions)
-                .into_par_iter()
-                .filter(|&r| has_hit_nest(r))
+            let flags = parallel::par_map_collect(n_regions, has_hit_nest);
+            Ok(flags
+                .into_iter()
+                .enumerate()
+                .filter_map(|(r, hit)| hit.then_some(r))
                 .collect())
         } else {
             Ok((0..n_regions).filter(|&r| has_hit_nest(r)).collect())
@@ -2090,9 +2094,11 @@ pub fn active_healpix_bool_regions(
             false
         };
         if opts.parallel && n_regions >= 8 {
-            Ok((0..n_regions)
-                .into_par_iter()
-                .filter(|&r| has_hit_ring(r))
+            let flags = parallel::par_map_collect(n_regions, has_hit_ring);
+            Ok(flags
+                .into_iter()
+                .enumerate()
+                .filter_map(|(r, hit)| hit.then_some(r))
                 .collect())
         } else {
             Ok((0..n_regions).filter(|&r| has_hit_ring(r)).collect())
@@ -2169,10 +2175,12 @@ pub fn mask_healpix_3d_bool_active(
         };
 
         if opts.parallel && candidate_regions.len() >= 8 {
-            candidate_regions
-                .par_iter()
-                .filter_map(|&r| eval_region_subset(r))
-                .collect()
+            parallel::par_map_collect(candidate_regions.len(), |i| {
+                eval_region_subset(candidate_regions[i])
+            })
+            .into_iter()
+            .flatten()
+            .collect()
         } else {
             candidate_regions
                 .iter()
@@ -2187,23 +2195,22 @@ pub fn mask_healpix_3d_bool_active(
         let n_root_tiles = 12 * (root_nside * root_nside) as usize;
 
         if opts.parallel && n_regions >= 8 {
-            (0..n_regions)
-                .into_par_iter()
-                .filter_map(|reg_idx| {
-                    eval_nest_region_3d_lazy(regions, reg_idx, nside, target_zoom, n_cells, opts)
-                })
-                .collect()
+            parallel::par_map_collect(n_regions, |reg_idx| {
+                eval_nest_region_3d_lazy(regions, reg_idx, nside, target_zoom, n_cells, opts)
+            })
+            .into_iter()
+            .flatten()
+            .collect()
         } else if opts.parallel
             && n_cells >= PAR_HEALPIX_THRESHOLD
-            && rayon::current_num_threads() > 1
+            && parallel::current_num_threads() > 1
         {
             let mut out_planes = Vec::new();
             for (reg_idx, rec) in arena.regions.iter().enumerate() {
                 let p_start = rec.part_start as usize;
                 let p_end = p_start + rec.part_count as usize;
-                let tile_hits: Vec<Option<Vec<u8>>> = (0..n_root_tiles)
-                    .into_par_iter()
-                    .map(|tile_idx| {
+                let tile_hits: Vec<Option<Vec<u8>>> =
+                    parallel::par_map_collect(n_root_tiles, |tile_idx| {
                         let face = (tile_idx / ((root_nside * root_nside) as usize)) as u8;
                         let in_face = (tile_idx as u64) % (root_nside * root_nside);
                         let ix_t = compact_bits_u64(in_face);
@@ -2228,17 +2235,14 @@ pub fn mask_healpix_3d_bool_active(
                             opts,
                         );
                         tile_opt
-                    })
-                    .collect();
+                    });
                 if tile_hits.iter().any(|t| t.is_some()) {
                     let mut buf = vec![0u8; n_cells];
-                    buf.par_chunks_exact_mut(tile_len)
-                        .zip(tile_hits.into_par_iter())
-                        .for_each(|(dst, src_opt)| {
-                            if let Some(src) = src_opt {
-                                dst.copy_from_slice(&src);
-                            }
-                        });
+                    parallel::par_for_each_chunk_mut(&mut buf, tile_len, |tile_idx, dst| {
+                        if let Some(ref src) = tile_hits[tile_idx] {
+                            dst.copy_from_slice(src);
+                        }
+                    });
                     out_planes.push((reg_idx, buf));
                 }
             }
@@ -2253,61 +2257,58 @@ pub fn mask_healpix_3d_bool_active(
     } else {
         let n_rings = (4 * nside - 1) as usize;
         if opts.parallel && n_regions >= 8 {
-            (0..n_regions)
-                .into_par_iter()
-                .filter_map(|reg_idx| {
-                    let rec = &arena.regions[reg_idx];
-                    let p_start = rec.part_start as usize;
-                    let p_end = p_start + rec.part_count as usize;
-                    let mut plane_opt: Option<Vec<u8>> = None;
-                    let mut offset = 0usize;
-                    for r in 1..=n_rings {
-                        let jr = r as i64;
-                        let (_, n_ring, _, _, _) = ring_range_and_lat(nside, jr);
-                        eval_ring_row_3d_lazy(
-                            spatial,
-                            p_start,
-                            p_end,
-                            nside,
-                            jr,
-                            offset,
-                            n_cells,
-                            &mut plane_opt,
-                            opts,
-                        );
-                        offset += n_ring;
-                    }
-                    plane_opt.map(|buf| (reg_idx, buf))
-                })
-                .collect()
+            parallel::par_map_collect(n_regions, |reg_idx| {
+                let rec = &arena.regions[reg_idx];
+                let p_start = rec.part_start as usize;
+                let p_end = p_start + rec.part_count as usize;
+                let mut plane_opt: Option<Vec<u8>> = None;
+                let mut offset = 0usize;
+                for r in 1..=n_rings {
+                    let jr = r as i64;
+                    let (_, n_ring, _, _, _) = ring_range_and_lat(nside, jr);
+                    eval_ring_row_3d_lazy(
+                        spatial,
+                        p_start,
+                        p_end,
+                        nside,
+                        jr,
+                        offset,
+                        n_cells,
+                        &mut plane_opt,
+                        opts,
+                    );
+                    offset += n_ring;
+                }
+                plane_opt.map(|buf| (reg_idx, buf))
+            })
+            .into_iter()
+            .flatten()
+            .collect()
         } else if opts.parallel
             && n_cells >= PAR_HEALPIX_THRESHOLD
-            && rayon::current_num_threads() > 1
+            && parallel::current_num_threads() > 1
         {
             let mut out_planes = Vec::new();
             for (reg_idx, rec) in arena.regions.iter().enumerate() {
                 let p_start = rec.part_start as usize;
                 let p_end = p_start + rec.part_count as usize;
-                let ring_hits: Vec<Option<Vec<u8>>> = (1..=n_rings)
-                    .into_par_iter()
-                    .map(|r| {
-                        let jr = r as i64;
-                        let (_, n_ring, _, _, _) = ring_range_and_lat(nside, jr);
-                        let mut ring_opt: Option<Vec<u8>> = None;
-                        eval_ring_row_3d_lazy(
-                            spatial,
-                            p_start,
-                            p_end,
-                            nside,
-                            jr,
-                            0,
-                            n_ring,
-                            &mut ring_opt,
-                            opts,
-                        );
-                        ring_opt
-                    })
-                    .collect();
+                let ring_hits: Vec<Option<Vec<u8>>> = parallel::par_map_collect(n_rings, |r_idx| {
+                    let jr = (r_idx + 1) as i64;
+                    let (_, n_ring, _, _, _) = ring_range_and_lat(nside, jr);
+                    let mut ring_opt: Option<Vec<u8>> = None;
+                    eval_ring_row_3d_lazy(
+                        spatial,
+                        p_start,
+                        p_end,
+                        nside,
+                        jr,
+                        0,
+                        n_ring,
+                        &mut ring_opt,
+                        opts,
+                    );
+                    ring_opt
+                });
                 if ring_hits.iter().any(|h| h.is_some()) {
                     let mut buf = vec![0u8; n_cells];
                     let mut offset = 0usize;
@@ -2365,11 +2366,14 @@ pub fn mask_healpix_3d_bool_active(
         CoreError::InvalidGrid("3D active HEALPix mask size overflow".to_string())
     })?;
     let mut packed = vec![0u8; total];
-    if opts.parallel && total >= PAR_HEALPIX_THRESHOLD && rayon::current_num_threads() > 1 {
-        packed
-            .par_chunks_exact_mut(n_cells)
-            .zip(active_planes.par_iter())
-            .for_each(|(dst, (_, src))| dst.copy_from_slice(src));
+    if opts.parallel && total >= PAR_HEALPIX_THRESHOLD && parallel::current_num_threads() > 1 {
+        parallel::par_for_each_chunk_mut_and_ref(
+            &mut packed,
+            n_cells,
+            &active_planes,
+            1,
+            |_, dst, src_slice| dst.copy_from_slice(&src_slice[0].1),
+        );
     } else {
         for (dst, (_, src)) in packed.chunks_exact_mut(n_cells).zip(active_planes.iter()) {
             dst.copy_from_slice(src);
@@ -2619,7 +2623,7 @@ pub(crate) fn build_healpix_plan_parts(
         };
         let chunk_hits: Vec<Vec<(u32, u32, f64)>> =
             if opts.parallel && n_cells >= PAR_HEALPIX_THRESHOLD {
-                (0..n_chunks).into_par_iter().map(eval_chunk).collect()
+                parallel::par_map_collect(n_chunks, eval_chunk)
             } else {
                 (0..n_chunks).map(eval_chunk).collect()
             };
@@ -2670,7 +2674,7 @@ pub(crate) fn build_healpix_plan_parts(
         };
 
         if opts.parallel && n_regions >= 4 {
-            (0..n_regions).into_par_iter().map(eval_region).collect()
+            parallel::par_map_collect(n_regions, eval_region)
         } else {
             (0..n_regions).map(eval_region).collect()
         }
@@ -2778,7 +2782,7 @@ pub(crate) fn build_healpix_plan_parts(
         };
 
         if opts.parallel && n_regions >= 4 {
-            (0..n_regions).into_par_iter().map(eval_region).collect()
+            parallel::par_map_collect(n_regions, eval_region)
         } else {
             (0..n_regions).map(eval_region).collect()
         }

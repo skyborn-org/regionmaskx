@@ -19,8 +19,6 @@ use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PySequence, PyString};
-use rayon::prelude::*;
-
 use regionmaskx_core::{
     bitpacked_any, bitpacked_count, bitpacked_to_2d_i32, bitpacked_to_u64,
     curvilinear_quad_areas_km2 as core_curvilinear_quad_areas_km2,
@@ -28,7 +26,7 @@ use regionmaskx_core::{
     fill_coastal_halo_f64 as core_fill_coastal_halo_f64, gcj02_to_wgs84 as core_gcj02_to_wgs84,
     geometry::{infer_cell_edges, infer_curvilinear_bounds, infer_lat_edges},
     healpix::{healpix_centers as core_healpix_centers, npix as core_healpix_npix},
-    healpix_cell_area_km2 as core_healpix_cell_area_km2, pack_bool_3d,
+    healpix_cell_area_km2 as core_healpix_cell_area_km2, pack_bool_3d, parallel,
     polygonize::polygonize_2d_mask_to_arena,
     read_fgb_file, rectilinear_cell_areas_km2 as core_rectilinear_cell_areas_km2,
     unpack_bitpacked_3d, unpack_bitpacked_region, validate_explicit_1d_bounds,
@@ -408,9 +406,17 @@ fn map_indices_to_i16(
     };
 
     if parallel && indices.len() >= PAR_WORK_THRESHOLD {
-        dst.par_iter_mut()
-            .zip(indices.par_iter())
-            .for_each(|(out, &idx)| *out = convert(idx));
+        parallel::par_for_each_chunk_mut_and_ref(
+            dst,
+            PAR_WORK_THRESHOLD,
+            indices,
+            PAR_WORK_THRESHOLD,
+            |_, out_c, idx_c| {
+                for (out, &idx) in out_c.iter_mut().zip(idx_c.iter()) {
+                    *out = convert(idx);
+                }
+            },
+        );
     } else {
         for (out, &idx) in dst.iter_mut().zip(indices.iter()) {
             *out = convert(idx);
@@ -437,7 +443,11 @@ fn map_indices_to_i32_inplace(
         }
     };
     if parallel && indices.len() >= PAR_WORK_THRESHOLD {
-        indices.par_iter_mut().for_each(|v| *v = convert(*v));
+        parallel::par_for_each_chunk_mut(indices, PAR_WORK_THRESHOLD, |_, chunk| {
+            for v in chunk.iter_mut() {
+                *v = convert(*v);
+            }
+        });
     } else {
         for v in indices.iter_mut() {
             *v = convert(*v);
@@ -463,9 +473,17 @@ fn map_indices_to_f64(
         }
     };
     if parallel && indices.len() >= PAR_WORK_THRESHOLD {
-        dst.par_iter_mut()
-            .zip(indices.par_iter())
-            .for_each(|(out, &idx)| *out = convert(idx));
+        parallel::par_for_each_chunk_mut_and_ref(
+            dst,
+            PAR_WORK_THRESHOLD,
+            indices,
+            PAR_WORK_THRESHOLD,
+            |_, out_c, idx_c| {
+                for (out, &idx) in out_c.iter_mut().zip(idx_c.iter()) {
+                    *out = convert(idx);
+                }
+            },
+        );
     } else {
         for (out, &idx) in dst.iter_mut().zip(indices.iter()) {
             *out = convert(idx);
@@ -6212,14 +6230,20 @@ fn transform_coords_py<'py>(
         let mut ox = vec![0.0_f64; n];
         let mut oy = vec![0.0_f64; n];
         if n >= PAR_WORK_THRESHOLD {
-            ox.par_iter_mut()
-                .zip(oy.par_iter_mut())
-                .zip(lon_slice.par_iter().zip(lat_slice.par_iter()))
-                .for_each(|((dx, dy), (&sx, &sy))| {
-                    let (rx, ry) = f_point(sx, sy);
-                    *dx = rx;
-                    *dy = ry;
-                });
+            parallel::par_for_each_chunk_mut_pair(
+                &mut ox,
+                &mut oy,
+                PAR_WORK_THRESHOLD,
+                |chunk_idx, dx_c, dy_c| {
+                    let start = chunk_idx * PAR_WORK_THRESHOLD;
+                    for (i, (dx, dy)) in dx_c.iter_mut().zip(dy_c.iter_mut()).enumerate() {
+                        let idx = start + i;
+                        let (rx, ry) = f_point(lon_slice[idx], lat_slice[idx]);
+                        *dx = rx;
+                        *dy = ry;
+                    }
+                },
+            );
         } else {
             for i in 0..n {
                 let (rx, ry) = f_point(lon_slice[i], lat_slice[i]);
@@ -6293,7 +6317,7 @@ fn core_capabilities(py: Python<'_>) -> PyResult<Py<PyDict>> {
             "weight_sum",
         ],
     )?;
-    dict.set_item("rayon_threads", rayon::current_num_threads())?;
+    dict.set_item("rayon_threads", parallel::current_num_threads())?;
     let list = PyList::new(py, ["i16", "i32", "bool", "f32", "f64"])?;
     dict.set_item("dtypes", list)?;
     Ok(dict.unbind())

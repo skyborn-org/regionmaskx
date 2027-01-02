@@ -57,6 +57,16 @@ ALLOW_SAFETY_CLIPPY_RE = re.compile(
     r")\b"
 )
 BARE_ALLOW_ATTR_RE = re.compile(r"#!?\[allow\(")
+BARE_RAYON_DISPATCH_RE = re.compile(
+    r"(?:"
+    r"\.(?:into_par_iter|par_iter|par_iter_mut|par_chunks|par_chunks_mut|"
+    r"par_chunks_exact|par_chunks_exact_mut|par_sort|par_sort_unstable|"
+    r"par_sort_by|par_sort_unstable_by|par_windows|par_bridge)\s*\("
+    r"|\brayon::"
+    r")"
+)
+PARALLEL_DISPATCH_ALLOWLIST = frozenset({"rust/regionmaskx-core/src/parallel.rs"})
+CFG_TEST_ATTR_RE = re.compile(r"#\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 RUST_MILESTONE_TEST_RE = re.compile(r"\bfn\s+test_(?:phase|audit)")
 PY_MILESTONE_TEST_RE = re.compile(r"\bdef\s+test_(?:phase|audit)")
 INTERNAL_LIB_NAME_RE = re.compile(r"(?:^|_)(?:numpy|np|xarray|xr|dask)(?:_|$)", re.IGNORECASE)
@@ -291,6 +301,63 @@ def check_rust_allow_attributes_source(source: str, label: str) -> list[str]:
                 f'(use #[expect(..., reason = "...")] or fix the site): '
                 f"{label}:{lineno}: {raw_line.strip()}"
             )
+    return errors
+
+
+def check_bare_rayon_source(source: str, label: str) -> list[str]:
+    """Reject bare Rayon iterator/API calls outside the centralized parallel dispatcher."""
+    norm_label = label.replace("\\", "/")
+    if norm_label in PARALLEL_DISPATCH_ALLOWLIST:
+        return []
+    errors: list[str] = []
+    pending_test = False
+    in_test_block = False
+    test_depth = 0
+    for lineno, raw_line in enumerate(source.splitlines(), 1):
+        code = raw_line.split("//", 1)[0]
+        if in_test_block:
+            test_depth += code.count("{") - code.count("}")
+            if test_depth <= 0:
+                in_test_block = False
+                test_depth = 0
+            continue
+        if CFG_TEST_ATTR_RE.search(code):
+            pending_test = True
+            opens = code.count("{")
+            closes = code.count("}")
+            if opens > closes:
+                in_test_block = True
+                test_depth = opens - closes
+                pending_test = False
+            continue
+        if pending_test:
+            opens = code.count("{")
+            closes = code.count("}")
+            if opens > 0:
+                in_test_block = opens > closes
+                test_depth = max(0, opens - closes)
+                pending_test = False
+                continue
+            if code.strip().endswith(";"):
+                pending_test = False
+                continue
+        if BARE_RAYON_DISPATCH_RE.search(code):
+            errors.append(
+                f"bare Rayon call forbidden outside centralized dispatcher "
+                f"(use regionmaskx_core::parallel::*): {norm_label}:{lineno}: {raw_line.strip()}"
+            )
+    return errors
+
+
+def scan_bare_rayon_usage(root: pathlib.Path) -> list[str]:
+    """Enforce centralized Rayon dispatch across non-test rust/**/*.rs files."""
+    errors: list[str] = []
+    for path in _iter_tracked_files(root, ("rust",)):
+        if path.suffix != ".rs" or "/tests/" in path.as_posix():
+            continue
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        rel = path.relative_to(root).as_posix()
+        errors.extend(check_bare_rayon_source(text, rel))
     return errors
 
 
@@ -1327,6 +1394,7 @@ def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     errors.extend(scan_test_filename_issue_suffixes(root))
     errors.extend(scan_roadmap_stage_filenames(root))
     errors.extend(scan_rust_allow_attributes(root))
+    errors.extend(scan_bare_rayon_usage(root))
     errors.extend(scan_workflow_pinning(root))
     errors.extend(scan_pyproject_sdist(root))
     errors.extend(scan_sdist_workflow(root))

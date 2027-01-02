@@ -264,7 +264,7 @@ jobs:
           test -n "$WHL"
           SIZE=$(python -B -c 'import os, sys; print(os.path.getsize(sys.argv[1]))' "$WHL")
           echo "Wheel ($PROFILE): $WHL ($SIZE bytes)"
-          test "$SIZE" -le 5242880
+          test "$SIZE" -le 4194304
           python -B -c 'import sys, zipfile; names = set(zipfile.ZipFile(sys.argv[1]).namelist()); assert "regionmaskx/py.typed" in names and "regionmaskx/_regionmaskx_rs.pyi" in names, sorted(n for n in names if n.endswith(("py.typed", ".pyi")))' "$WHL"
           python -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
           if [ "${{ runner.os }}" = "Linux" ]; then
@@ -273,6 +273,12 @@ jobs:
               echo "Forbidden C library linkage detected in $SO" >&2
               exit 1
             fi
+            python -B tools/profile_rust_symbols.py \
+              --so "$SO" \
+              --wheel "$WHL" \
+              --max-rayon-syms 120 \
+              --max-wheel-bytes 4194304 \
+              --summary "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Enforce strict lazy-import gate
@@ -392,7 +398,7 @@ jobs:
           test -n "$WHL"
           SIZE=$(python -B -c 'import os, sys; print(os.path.getsize(sys.argv[1]))' "$WHL")
           echo "Wheel ($PROFILE): $WHL ($SIZE bytes)"
-          test "$SIZE" -le 5242880
+          test "$SIZE" -le 4194304
           python -B -c 'import sys, zipfile; names = set(zipfile.ZipFile(sys.argv[1]).namelist()); assert "regionmaskx/py.typed" in names and "regionmaskx/_regionmaskx_rs.pyi" in names, sorted(n for n in names if n.endswith(("py.typed", ".pyi")))' "$WHL"
           python -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
           SO=$(python -B -c 'import regionmaskx._regionmaskx_rs as m; print(m.__file__)')

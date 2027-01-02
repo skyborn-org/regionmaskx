@@ -1,7 +1,7 @@
 //! Fused zero-copy regional reductions supporting both `f32` and `f64` contiguous
 //! and non-contiguous/strided (e.g. transposed `(Time, Lon, Lat)`) arrays.
 
-use rayon::prelude::*;
+use regionmaskx_core::parallel;
 use regionmaskx_core::reduce::{
     coverage_insufficient, finalize_multi_slice, pick_max_pair, pick_min_pair, reduce_cell_samples,
     MomentAccum, MultiAccum, MultiFlags, VarAccum,
@@ -335,42 +335,44 @@ fn reduce_region_arg_extrema_strided_par<T: SampleFloat>(
     } else {
         f64::INFINITY
     };
-    let ((best, best_idx), vw) = spatial_offsets[start..end]
-        .par_chunks(INTRA_REGION_CHUNK)
-        .zip(plan.cell_indices[start..end].par_chunks(INTRA_REGION_CHUNK))
-        .zip(plan.weights[start..end].par_chunks(INTRA_REGION_CHUNK))
-        .map(|((sp_c, c_c), w_c)| {
-            let mut local = init_val;
-            let mut local_idx = -1_i64;
-            let mut d = 0.0_f64;
-            for ((&sp_off, &cidx), &w) in sp_c.iter().zip(c_c.iter()).zip(w_c.iter()) {
-                // SAFETY: Caller guarantees `lead_off + sp_off` lies within the valid NumPy buffer.
-                let v = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
-                if v.is_finite() {
-                    let ci = cidx as i64;
-                    let better = if is_max { v > local } else { v < local };
-                    if better || (v == local && (local_idx < 0 || ci < local_idx)) {
-                        local = v;
-                        local_idx = ci;
-                    }
-                    if need_mvf && w.is_finite() && w > 0.0 {
-                        d += w;
-                    }
+    let n_chunks = (end - start).div_ceil(INTRA_REGION_CHUNK);
+    let partials = parallel::par_map_collect(n_chunks, |ci| {
+        let lo = start + ci * INTRA_REGION_CHUNK;
+        let hi = (lo + INTRA_REGION_CHUNK).min(end);
+        let mut local = init_val;
+        let mut local_idx = -1_i64;
+        let mut d = 0.0_f64;
+        for ((&sp_off, &cidx), &w) in spatial_offsets[lo..hi]
+            .iter()
+            .zip(plan.cell_indices[lo..hi].iter())
+            .zip(plan.weights[lo..hi].iter())
+        {
+            // SAFETY: Caller guarantees `lead_off + sp_off` lies within the valid NumPy buffer.
+            let v = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
+            if v.is_finite() {
+                let ci_val = cidx as i64;
+                let better = if is_max { v > local } else { v < local };
+                if better || (v == local && (local_idx < 0 || ci_val < local_idx)) {
+                    local = v;
+                    local_idx = ci_val;
+                }
+                if need_mvf && w.is_finite() && w > 0.0 {
+                    d += w;
                 }
             }
-            ((local, local_idx), d)
-        })
-        .reduce(
-            || ((init_val, -1_i64), 0.0),
-            |a, b| {
-                let pair = if is_max {
-                    pick_max_pair((a.0).0, (a.0).1, (b.0).0, (b.0).1)
-                } else {
-                    pick_min_pair((a.0).0, (a.0).1, (b.0).0, (b.0).1)
-                };
-                (pair, a.1 + b.1)
-            },
-        );
+        }
+        ((local, local_idx), d)
+    });
+    let ((best, best_idx), vw) = partials
+        .into_iter()
+        .fold(((init_val, -1_i64), 0.0), |a, b| {
+            let pair = if is_max {
+                pick_max_pair((a.0).0, (a.0).1, (b.0).0, (b.0).1)
+            } else {
+                pick_min_pair((a.0).0, (a.0).1, (b.0).0, (b.0).1)
+            };
+            (pair, a.1 + b.1)
+        });
     if coverage_insufficient(vw, total_w, mvf) || !best.is_finite() || best_idx < 0 {
         (f64::NAN, -1)
     } else {
@@ -596,28 +598,31 @@ fn reduce_region_raw_strided_par<T: SampleFloat>(
     if end - start < INTRA_REGION_CHUNK * 2 {
         return reduce_region_raw_strided(plan, base_ptr, lead_off, spatial_offsets, r);
     }
-    spatial_offsets[start..end]
-        .par_chunks(INTRA_REGION_CHUNK)
-        .zip(plan.weights[start..end].par_chunks(INTRA_REGION_CHUNK))
-        .map(|(sp_c, w_c)| {
-            let mut va = 0.0_f64;
-            let mut wa = 0.0_f64;
-            let mut cnt = 0usize;
-            for (&sp_off, &w) in sp_c.iter().zip(w_c.iter()) {
-                // SAFETY: Caller guarantees `lead_off + sp_off` lies within the valid NumPy buffer.
-                let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
-                if x.is_finite() {
-                    va += x * w;
-                    wa += w;
-                    cnt += 1;
-                }
+    let n_chunks = (end - start).div_ceil(INTRA_REGION_CHUNK);
+    parallel::par_map_collect(n_chunks, |ci| {
+        let lo = start + ci * INTRA_REGION_CHUNK;
+        let hi = (lo + INTRA_REGION_CHUNK).min(end);
+        let mut va = 0.0_f64;
+        let mut wa = 0.0_f64;
+        let mut cnt = 0usize;
+        for (&sp_off, &w) in spatial_offsets[lo..hi]
+            .iter()
+            .zip(plan.weights[lo..hi].iter())
+        {
+            // SAFETY: Caller guarantees `lead_off + sp_off` lies within the valid NumPy buffer.
+            let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
+            if x.is_finite() {
+                va += x * w;
+                wa += w;
+                cnt += 1;
             }
-            (va, wa, cnt)
-        })
-        .reduce(
-            || (0.0_f64, 0.0_f64, 0usize),
-            |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2),
-        )
+        }
+        (va, wa, cnt)
+    })
+    .into_iter()
+    .fold((0.0_f64, 0.0_f64, 0usize), |a, b| {
+        (a.0 + b.0, a.1 + b.1, a.2 + b.2)
+    })
 }
 
 #[inline]
@@ -655,6 +660,7 @@ fn reduce_region_kind_strided_par<T: SampleFloat>(
     if need_mvf && !matches!(kind, ReductionKind::Count) && total_w <= 0.0 {
         return f64::NAN;
     }
+    let n_chunks = (end - start).div_ceil(INTRA_REGION_CHUNK);
     match kind {
         ReductionKind::Mean | ReductionKind::Sum | ReductionKind::Count => {
             let (va, wa, cnt) =
@@ -662,19 +668,22 @@ fn reduce_region_kind_strided_par<T: SampleFloat>(
             finalize_reduction(va, wa, cnt, kind, total_w, mvf)
         }
         ReductionKind::Var { ddof } | ReductionKind::Std { ddof } => {
-            let acc = spatial_offsets[start..end]
-                .par_chunks(INTRA_REGION_CHUNK)
-                .zip(plan.weights[start..end].par_chunks(INTRA_REGION_CHUNK))
-                .map(|(sp_c, w_c)| {
-                    let mut local = VarAccum::default();
-                    for (&sp_off, &w) in sp_c.iter().zip(w_c.iter()) {
-                        // SAFETY: Caller guarantees `lead_off + sp_off` lies within the valid NumPy buffer.
-                        let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
-                        local.push(x, w);
-                    }
-                    local
-                })
-                .reduce(VarAccum::default, VarAccum::merge);
+            let acc = parallel::par_map_collect(n_chunks, |ci| {
+                let lo = start + ci * INTRA_REGION_CHUNK;
+                let hi = (lo + INTRA_REGION_CHUNK).min(end);
+                let mut local = VarAccum::default();
+                for (&sp_off, &w) in spatial_offsets[lo..hi]
+                    .iter()
+                    .zip(plan.weights[lo..hi].iter())
+                {
+                    // SAFETY: Caller guarantees `lead_off + sp_off` lies within the valid NumPy buffer.
+                    let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
+                    local.push(x, w);
+                }
+                local
+            })
+            .into_iter()
+            .fold(VarAccum::default(), VarAccum::merge);
             if coverage_insufficient(acc.w_sum, total_w, mvf) {
                 f64::NAN
             } else if matches!(kind, ReductionKind::Std { .. }) {
@@ -684,27 +693,30 @@ fn reduce_region_kind_strided_par<T: SampleFloat>(
             }
         }
         ReductionKind::Min => {
-            let (best, vw) = spatial_offsets[start..end]
-                .par_chunks(INTRA_REGION_CHUNK)
-                .zip(plan.weights[start..end].par_chunks(INTRA_REGION_CHUNK))
-                .map(|(sp_c, w_c)| {
-                    let mut b = f64::INFINITY;
-                    let mut d = 0.0_f64;
-                    for (&sp_off, &w) in sp_c.iter().zip(w_c.iter()) {
-                        // SAFETY: Caller guarantees `lead_off + sp_off` lies within the valid NumPy buffer.
-                        let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
-                        if x.is_finite() {
-                            if x < b {
-                                b = x;
-                            }
-                            if need_mvf && w.is_finite() && w > 0.0 {
-                                d += w;
-                            }
+            let (best, vw) = parallel::par_map_collect(n_chunks, |ci| {
+                let lo = start + ci * INTRA_REGION_CHUNK;
+                let hi = (lo + INTRA_REGION_CHUNK).min(end);
+                let mut b = f64::INFINITY;
+                let mut d = 0.0_f64;
+                for (&sp_off, &w) in spatial_offsets[lo..hi]
+                    .iter()
+                    .zip(plan.weights[lo..hi].iter())
+                {
+                    // SAFETY: Caller guarantees `lead_off + sp_off` lies within the valid NumPy buffer.
+                    let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
+                    if x.is_finite() {
+                        if x < b {
+                            b = x;
+                        }
+                        if need_mvf && w.is_finite() && w > 0.0 {
+                            d += w;
                         }
                     }
-                    (b, d)
-                })
-                .reduce(|| (f64::INFINITY, 0.0), |a, b| (a.0.min(b.0), a.1 + b.1));
+                }
+                (b, d)
+            })
+            .into_iter()
+            .fold((f64::INFINITY, 0.0), |a, b| (a.0.min(b.0), a.1 + b.1));
             if coverage_insufficient(vw, total_w, mvf) || !best.is_finite() {
                 f64::NAN
             } else {
@@ -712,30 +724,30 @@ fn reduce_region_kind_strided_par<T: SampleFloat>(
             }
         }
         ReductionKind::Max => {
-            let (best, vw) = spatial_offsets[start..end]
-                .par_chunks(INTRA_REGION_CHUNK)
-                .zip(plan.weights[start..end].par_chunks(INTRA_REGION_CHUNK))
-                .map(|(sp_c, w_c)| {
-                    let mut b = f64::NEG_INFINITY;
-                    let mut d = 0.0_f64;
-                    for (&sp_off, &w) in sp_c.iter().zip(w_c.iter()) {
-                        // SAFETY: Caller guarantees `lead_off + sp_off` lies within the valid NumPy buffer.
-                        let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
-                        if x.is_finite() {
-                            if x > b {
-                                b = x;
-                            }
-                            if need_mvf && w.is_finite() && w > 0.0 {
-                                d += w;
-                            }
+            let (best, vw) = parallel::par_map_collect(n_chunks, |ci| {
+                let lo = start + ci * INTRA_REGION_CHUNK;
+                let hi = (lo + INTRA_REGION_CHUNK).min(end);
+                let mut b = f64::NEG_INFINITY;
+                let mut d = 0.0_f64;
+                for (&sp_off, &w) in spatial_offsets[lo..hi]
+                    .iter()
+                    .zip(plan.weights[lo..hi].iter())
+                {
+                    // SAFETY: Caller guarantees `lead_off + sp_off` lies within the valid NumPy buffer.
+                    let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
+                    if x.is_finite() {
+                        if x > b {
+                            b = x;
+                        }
+                        if need_mvf && w.is_finite() && w > 0.0 {
+                            d += w;
                         }
                     }
-                    (b, d)
-                })
-                .reduce(
-                    || (f64::NEG_INFINITY, 0.0),
-                    |a, b| (a.0.max(b.0), a.1 + b.1),
-                );
+                }
+                (b, d)
+            })
+            .into_iter()
+            .fold((f64::NEG_INFINITY, 0.0), |a, b| (a.0.max(b.0), a.1 + b.1));
             if coverage_insufficient(vw, total_w, mvf) || !best.is_finite() {
                 f64::NAN
             } else {
@@ -754,19 +766,22 @@ fn reduce_region_kind_strided_par<T: SampleFloat>(
             scratch,
         ),
         ReductionKind::Skew | ReductionKind::Kurtosis => {
-            let acc = spatial_offsets[start..end]
-                .par_chunks(INTRA_REGION_CHUNK)
-                .zip(plan.weights[start..end].par_chunks(INTRA_REGION_CHUNK))
-                .map(|(sp_c, w_c)| {
-                    let mut local = MomentAccum::default();
-                    for (&sp_off, &w) in sp_c.iter().zip(w_c.iter()) {
-                        // SAFETY: Caller guarantees `lead_off + sp_off` lies within the valid NumPy buffer.
-                        let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
-                        local.push(x, w);
-                    }
-                    local
-                })
-                .reduce(MomentAccum::default, MomentAccum::merge);
+            let acc = parallel::par_map_collect(n_chunks, |ci| {
+                let lo = start + ci * INTRA_REGION_CHUNK;
+                let hi = (lo + INTRA_REGION_CHUNK).min(end);
+                let mut local = MomentAccum::default();
+                for (&sp_off, &w) in spatial_offsets[lo..hi]
+                    .iter()
+                    .zip(plan.weights[lo..hi].iter())
+                {
+                    // SAFETY: Caller guarantees `lead_off + sp_off` lies within the valid NumPy buffer.
+                    let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
+                    local.push(x, w);
+                }
+                local
+            })
+            .into_iter()
+            .fold(MomentAccum::default(), MomentAccum::merge);
             if coverage_insufficient(acc.w_sum, total_w, mvf) {
                 f64::NAN
             } else if matches!(kind, ReductionKind::Skew) {
@@ -810,21 +825,24 @@ fn reduce_region_kind_strided_par<T: SampleFloat>(
             }
         }
         ReductionKind::WeightSum => {
-            let vw: f64 = spatial_offsets[start..end]
-                .par_chunks(INTRA_REGION_CHUNK)
-                .zip(plan.weights[start..end].par_chunks(INTRA_REGION_CHUNK))
-                .map(|(sp_c, w_c)| {
-                    let mut d = 0.0_f64;
-                    for (&sp_off, &w) in sp_c.iter().zip(w_c.iter()) {
-                        // SAFETY: Caller guarantees `lead_off + sp_off` lies within the valid NumPy buffer.
-                        let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
-                        if x.is_finite() && w.is_finite() && w > 0.0 {
-                            d += w;
-                        }
+            let vw: f64 = parallel::par_map_collect(n_chunks, |ci| {
+                let lo = start + ci * INTRA_REGION_CHUNK;
+                let hi = (lo + INTRA_REGION_CHUNK).min(end);
+                let mut d = 0.0_f64;
+                for (&sp_off, &w) in spatial_offsets[lo..hi]
+                    .iter()
+                    .zip(plan.weights[lo..hi].iter())
+                {
+                    // SAFETY: Caller guarantees `lead_off + sp_off` lies within the valid NumPy buffer.
+                    let x = unsafe { base_ptr.read_at(lead_off + sp_off) }.to_f64();
+                    if x.is_finite() && w.is_finite() && w > 0.0 {
+                        d += w;
                     }
-                    d
-                })
-                .sum();
+                }
+                d
+            })
+            .into_iter()
+            .sum();
             if coverage_insufficient(vw, total_w, mvf) {
                 f64::NAN
             } else {
@@ -857,38 +875,41 @@ pub unsafe fn reduce_plan_strided<T: SampleFloat>(
         vec![0.0_f64; n_regions]
     };
     let mvf = if need_mvf { min_valid_frac } else { None };
-    let threads = rayon::current_num_threads();
+    let threads = parallel::current_num_threads();
     let use_par = parallel && threads > 1;
 
     if use_par && leading_len >= threads.max(4) {
-        out.par_chunks_mut(n_regions)
-            .zip(leading_offsets.par_iter())
-            .for_each_init(
-                || Vec::with_capacity(64),
-                |scratch, (row_out, &lead_off)| {
-                    for (r, slot) in row_out.iter_mut().enumerate() {
-                        *slot = reduce_region_kind_strided(
-                            plan,
-                            base_ptr,
-                            lead_off,
-                            spatial_offsets,
-                            r,
-                            kind,
-                            totals[r],
-                            mvf,
-                            scratch,
-                        );
-                    }
-                },
-            );
+        parallel::par_for_each_chunk_mut_with_init(
+            &mut out,
+            n_regions,
+            || Vec::with_capacity(64),
+            |scratch, lead_idx, row_out| {
+                let lead_off = leading_offsets[lead_idx];
+                for (r, slot) in row_out.iter_mut().enumerate() {
+                    *slot = reduce_region_kind_strided(
+                        plan,
+                        base_ptr,
+                        lead_off,
+                        spatial_offsets,
+                        r,
+                        kind,
+                        totals[r],
+                        mvf,
+                        scratch,
+                    );
+                }
+            },
+        );
     } else if use_par && plan.nnz() >= REDUCE_PAR_THRESHOLD {
         if n_regions >= 2 * threads {
             for (lead_idx, &lead_off) in leading_offsets.iter().enumerate() {
                 let row_out = &mut out[lead_idx * n_regions..(lead_idx + 1) * n_regions];
-                row_out.par_iter_mut().enumerate().for_each_init(
+                parallel::par_for_each_chunk_mut_with_init(
+                    row_out,
+                    1,
                     || Vec::with_capacity(64),
-                    |scratch, (r, slot)| {
-                        *slot = reduce_region_kind_strided(
+                    |scratch, r, slot| {
+                        slot[0] = reduce_region_kind_strided(
                             plan,
                             base_ptr,
                             lead_off,
@@ -1001,14 +1022,16 @@ pub unsafe fn reduce_plan_multi_strided<T: SampleFloat>(
         acc
     };
 
-    let threads = rayon::current_num_threads();
+    let threads = parallel::current_num_threads();
     let use_par = parallel && threads > 1;
     let out_ptr = out.as_mut_ptr() as usize;
 
     if use_par && leading_len >= threads.max(4) {
-        leading_offsets.par_iter().enumerate().for_each_init(
+        parallel::par_for_each_index_with_init(
+            leading_len,
             || Vec::with_capacity(64),
-            |scratch, (t, &lead_off)| {
+            |scratch, t| {
+                let lead_off = leading_offsets[t];
                 let ptr = out_ptr as *mut f64;
                 let mut tmp = vec![0.0_f64; n_stats];
                 for (r, &total_w) in totals.iter().enumerate() {
@@ -1040,7 +1063,8 @@ pub unsafe fn reduce_plan_multi_strided<T: SampleFloat>(
         );
     } else if use_par && plan.nnz() >= REDUCE_PAR_THRESHOLD && n_regions >= 2 {
         for (t, &lead_off) in leading_offsets.iter().enumerate() {
-            (0..n_regions).into_par_iter().for_each_init(
+            parallel::par_for_each_index_with_init(
+                n_regions,
                 || Vec::with_capacity(64),
                 |scratch, r| {
                     let acc = eval_one(lead_off, r, scratch);
@@ -1128,14 +1152,16 @@ pub unsafe fn reduce_plan_arg_extrema_strided<T: SampleFloat>(
         vec![0.0_f64; n_regions]
     };
     let mvf = if need_mvf { min_valid_frac } else { None };
-    let threads = rayon::current_num_threads();
+    let threads = parallel::current_num_threads();
     let use_par = parallel && threads > 1;
 
     if use_par && leading_len >= threads.max(4) {
-        vals.par_chunks_mut(n_regions)
-            .zip(idxs.par_chunks_mut(n_regions))
-            .zip(leading_offsets.par_iter())
-            .for_each(|((val_row, idx_row), &lead_off)| {
+        parallel::par_for_each_chunk_mut_pair(
+            &mut vals,
+            &mut idxs,
+            n_regions,
+            |lead_idx, val_row, idx_row| {
+                let lead_off = leading_offsets[lead_idx];
                 for r in 0..n_regions {
                     let (v, i) = reduce_region_arg_extrema_strided(
                         plan,
@@ -1150,30 +1176,27 @@ pub unsafe fn reduce_plan_arg_extrema_strided<T: SampleFloat>(
                     val_row[r] = v;
                     idx_row[r] = i;
                 }
-            });
+            },
+        );
     } else if use_par && plan.nnz() >= REDUCE_PAR_THRESHOLD {
         if n_regions >= 2 * threads {
             for (lead_idx, &lead_off) in leading_offsets.iter().enumerate() {
                 let val_row = &mut vals[lead_idx * n_regions..(lead_idx + 1) * n_regions];
                 let idx_row = &mut idxs[lead_idx * n_regions..(lead_idx + 1) * n_regions];
-                val_row
-                    .par_iter_mut()
-                    .zip(idx_row.par_iter_mut())
-                    .enumerate()
-                    .for_each(|(r, (vdst, idst))| {
-                        let (v, i) = reduce_region_arg_extrema_strided(
-                            plan,
-                            base_ptr,
-                            lead_off,
-                            spatial_offsets,
-                            r,
-                            is_max,
-                            totals[r],
-                            mvf,
-                        );
-                        *vdst = v;
-                        *idst = i;
-                    });
+                parallel::par_for_each_chunk_mut_pair(val_row, idx_row, 1, |r, vdst, idst| {
+                    let (v, i) = reduce_region_arg_extrema_strided(
+                        plan,
+                        base_ptr,
+                        lead_off,
+                        spatial_offsets,
+                        r,
+                        is_max,
+                        totals[r],
+                        mvf,
+                    );
+                    vdst[0] = v;
+                    idst[0] = i;
+                });
             }
         } else {
             for (lead_idx, &lead_off) in leading_offsets.iter().enumerate() {
@@ -1265,56 +1288,54 @@ pub fn reduce_plan_partial_mean_slice<T: SampleFloat>(
         (va, wa)
     };
 
-    let threads = rayon::current_num_threads();
+    let threads = parallel::current_num_threads();
     let use_par = parallel && threads > 1;
     let stride = 2 * n_regions;
 
     if use_par && leading_len >= 4 {
-        out.par_chunks_exact_mut(stride)
-            .enumerate()
-            .for_each(|(t, row_out)| {
-                let grid = &data[t * plan.n_cells..(t + 1) * plan.n_cells];
-                let (vals, ws) = row_out.split_at_mut(n_regions);
-                for r in 0..n_regions {
-                    let (va, wa) = reduce_region_seq(grid, r);
-                    vals[r] = va;
-                    ws[r] = wa;
-                }
-            });
+        parallel::par_for_each_chunk_mut(&mut out, stride, |t, row_out| {
+            let grid = &data[t * plan.n_cells..(t + 1) * plan.n_cells];
+            let (vals, ws) = row_out.split_at_mut(n_regions);
+            for r in 0..n_regions {
+                let (va, wa) = reduce_region_seq(grid, r);
+                vals[r] = va;
+                ws[r] = wa;
+            }
+        });
     } else if use_par && plan.nnz() >= REDUCE_PAR_THRESHOLD {
         for (t, row_out) in out.chunks_exact_mut(stride).enumerate() {
             let grid = &data[t * plan.n_cells..(t + 1) * plan.n_cells];
             let (vals, ws) = row_out.split_at_mut(n_regions);
             if n_regions >= 2 * threads {
-                vals.par_iter_mut()
-                    .zip(ws.par_iter_mut())
-                    .enumerate()
-                    .for_each(|(r, (v_slot, w_slot))| {
-                        let (va, wa) = reduce_region_seq(grid, r);
-                        *v_slot = va;
-                        *w_slot = wa;
-                    });
+                parallel::par_for_each_chunk_mut_pair(vals, ws, 1, |r, v_slot, w_slot| {
+                    let (va, wa) = reduce_region_seq(grid, r);
+                    v_slot[0] = va;
+                    w_slot[0] = wa;
+                });
             } else {
                 for r in 0..n_regions {
                     let start = plan.indptr[r];
                     let end = plan.indptr[r + 1];
                     if end - start >= INTRA_REGION_CHUNK * 2 {
-                        let (va, wa) = plan.cell_indices[start..end]
-                            .par_chunks(INTRA_REGION_CHUNK)
-                            .zip(plan.weights[start..end].par_chunks(INTRA_REGION_CHUNK))
-                            .map(|(c_c, w_c)| {
-                                let mut lv = 0.0_f64;
-                                let mut lw = 0.0_f64;
-                                for (&idx, &w) in c_c.iter().zip(w_c.iter()) {
-                                    let x = grid[idx as usize].to_f64();
-                                    if x.is_finite() {
-                                        lv += x * w;
-                                        lw += w;
-                                    }
+                        let n_chunks = (end - start).div_ceil(INTRA_REGION_CHUNK);
+                        let (va, wa) = parallel::par_map_collect(n_chunks, |ci| {
+                            let lo = start + ci * INTRA_REGION_CHUNK;
+                            let hi = (lo + INTRA_REGION_CHUNK).min(end);
+                            let mut lv = 0.0_f64;
+                            let mut lw = 0.0_f64;
+                            for (&idx, &w) in
+                                plan.cell_indices[lo..hi].iter().zip(&plan.weights[lo..hi])
+                            {
+                                let x = grid[idx as usize].to_f64();
+                                if x.is_finite() {
+                                    lv += x * w;
+                                    lw += w;
                                 }
-                                (lv, lw)
-                            })
-                            .reduce(|| (0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
+                            }
+                            (lv, lw)
+                        })
+                        .into_iter()
+                        .fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
                         vals[r] = va;
                         ws[r] = wa;
                     } else {
@@ -1360,35 +1381,31 @@ pub unsafe fn reduce_plan_partial_mean_strided<T: SampleFloat>(
         return out;
     }
 
-    let threads = rayon::current_num_threads();
+    let threads = parallel::current_num_threads();
     let use_par = parallel && threads > 1;
 
     if use_par && leading_len >= threads.max(4) {
-        out.par_chunks_exact_mut(stride)
-            .zip(leading_offsets.par_iter())
-            .for_each(|(row_out, &lead_off)| {
-                let (vals, ws) = row_out.split_at_mut(n_regions);
-                for r in 0..n_regions {
-                    let (va, wa, _) =
-                        reduce_region_raw_strided(plan, base_ptr, lead_off, spatial_offsets, r);
-                    vals[r] = va;
-                    ws[r] = wa;
-                }
-            });
+        parallel::par_for_each_chunk_mut(&mut out, stride, |lead_idx, row_out| {
+            let lead_off = leading_offsets[lead_idx];
+            let (vals, ws) = row_out.split_at_mut(n_regions);
+            for r in 0..n_regions {
+                let (va, wa, _) =
+                    reduce_region_raw_strided(plan, base_ptr, lead_off, spatial_offsets, r);
+                vals[r] = va;
+                ws[r] = wa;
+            }
+        });
     } else if use_par && plan.nnz() >= REDUCE_PAR_THRESHOLD {
         for (lead_idx, &lead_off) in leading_offsets.iter().enumerate() {
             let row_out = &mut out[lead_idx * stride..(lead_idx + 1) * stride];
             let (vals, ws) = row_out.split_at_mut(n_regions);
             if n_regions >= 2 * threads {
-                vals.par_iter_mut()
-                    .zip(ws.par_iter_mut())
-                    .enumerate()
-                    .for_each(|(r, (v_slot, w_slot))| {
-                        let (va, wa, _) =
-                            reduce_region_raw_strided(plan, base_ptr, lead_off, spatial_offsets, r);
-                        *v_slot = va;
-                        *w_slot = wa;
-                    });
+                parallel::par_for_each_chunk_mut_pair(vals, ws, 1, |r, v_slot, w_slot| {
+                    let (va, wa, _) =
+                        reduce_region_raw_strided(plan, base_ptr, lead_off, spatial_offsets, r);
+                    v_slot[0] = va;
+                    w_slot[0] = wa;
+                });
             } else {
                 for r in 0..n_regions {
                     let (va, wa, _) =

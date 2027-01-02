@@ -4,7 +4,7 @@
 //! Layout convention: **LSB-first per byte** across regions:
 //! region index `pos` resides in byte plane `pos >> 3` at bit `(pos & 7)` (`1u8 << (pos & 7)`).
 
-use rayon::prelude::*;
+use crate::parallel;
 
 use crate::fractional::{
     active_curvilinear_min_frac_regions, active_rectilinear_min_frac_regions,
@@ -90,11 +90,10 @@ pub fn pack_bool_3d(mask_u8: &[u8], n_regions: usize, plane: usize) -> Result<Ve
         }
     };
 
-    if n_bytes >= 4 && rayon::current_num_threads() > 1 {
-        packed
-            .par_chunks_exact_mut(plane)
-            .enumerate()
-            .for_each(pack_plane);
+    if n_bytes >= 4 && parallel::current_num_threads() > 1 {
+        parallel::par_for_each_chunk_mut(&mut packed, plane, |byte_idx, byte_out| {
+            pack_plane((byte_idx, byte_out));
+        });
     } else {
         for (byte_idx, byte_out) in packed.chunks_exact_mut(plane).enumerate() {
             pack_plane((byte_idx, byte_out));
@@ -127,10 +126,10 @@ pub fn unpack_bitpacked_3d(
         }
     };
 
-    if n_regions >= 4 && rayon::current_num_threads() > 1 {
-        out.par_chunks_exact_mut(plane)
-            .enumerate()
-            .for_each(unpack_one);
+    if n_regions >= 4 && parallel::current_num_threads() > 1 {
+        parallel::par_for_each_chunk_mut(&mut out, plane, |pos, dst| {
+            unpack_one((pos, dst));
+        });
     } else {
         for (pos, dst) in out.chunks_exact_mut(plane).enumerate() {
             unpack_one((pos, dst));
@@ -159,10 +158,13 @@ pub fn unpack_bitpacked_region(
     let bit_mask = 1u8 << (pos & 7);
     let src = &packed[(pos >> 3) * plane..((pos >> 3) + 1) * plane];
     let mut out = vec![0u8; plane];
-    if plane >= PAR_CELL_THRESHOLD && rayon::current_num_threads() > 1 {
-        out.par_iter_mut()
-            .zip(src.par_iter())
-            .for_each(|(d, &p)| *d = u8::from((p & bit_mask) != 0));
+    if plane >= PAR_CELL_THRESHOLD && parallel::current_num_threads() > 1 {
+        const CHUNK: usize = 65_536;
+        parallel::par_for_each_chunk_mut_and_ref(&mut out, CHUNK, src, CHUNK, |_, dst_c, src_c| {
+            for (d, &p) in dst_c.iter_mut().zip(src_c.iter()) {
+                *d = u8::from((p & bit_mask) != 0);
+            }
+        });
     } else {
         for (d, &p) in out.iter_mut().zip(src.iter()) {
             *d = u8::from((p & bit_mask) != 0);
