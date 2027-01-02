@@ -40,7 +40,10 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --rust-quality --ramdi
 
 # 4. Rust workspace tests & Python pytest suite (offload to Linux/CI or compute node;
 #    on macOS, wrap Rust tests with ./tools/with_ramdisk.sh and avoid local heavy numerical runs)
+#    Install the declared `all` extra (xarray, cf-xarray, dask, matplotlib, cartopy, geopandas, shapely, pyproj)
+#    alongside pytest to match the primary Linux CI `full-optional` lane:
 ./tools/with_ramdisk.sh env RUSTFLAGS="-D warnings" cargo test --release --workspace
+PYTHONDONTWRITEBYTECODE=1 python3 -B -m pip install --no-cache-dir ".[all]" pytest  # run on Linux/CI/compute node
 PYTHONDONTWRITEBYTECODE=1 python3 -B -m pytest -p no:cacheprovider -v tests/  # run on Linux/CI/compute node
 
 # 5. Strict lazy-import check & zero-cache verification (offload import test if running alongside compiled wheel)

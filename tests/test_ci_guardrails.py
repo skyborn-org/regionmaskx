@@ -459,3 +459,74 @@ def test_strip_wheel_extensions_updates_record(tmp_path, monkeypatch) -> None:
         assert zf.read("regionmaskx/_regionmaskx_rs.so") == stripped_so
         rec = zf.read("regionmaskx-0.1.1.dist-info/RECORD").decode("utf-8")
         assert f"regionmaskx/_regionmaskx_rs.so,sha256={exp_hash},{len(stripped_so)}" in rec
+
+
+def _load_optional_dependencies() -> dict[str, list[str]]:
+    import re
+
+    raw = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    if sys.version_info >= (3, 11):
+        import tomllib
+
+        return dict(tomllib.loads(raw)["project"]["optional-dependencies"])
+    try:
+        import tomli  # type: ignore[import-not-found]
+
+        return dict(tomli.loads(raw)["project"]["optional-dependencies"])
+    except ImportError:
+        pass
+
+    extras: dict[str, list[str]] = {}
+    in_section = False
+    current_key: str | None = None
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_section = stripped[1:-1].strip() == "project.optional-dependencies"
+            current_key = None
+            continue
+        if not in_section:
+            continue
+        if "=" in stripped and "[" in stripped:
+            current_key = stripped.split("=", 1)[0].strip()
+            extras[current_key] = []
+            continue
+        if current_key is not None:
+            if stripped == "]":
+                current_key = None
+                continue
+            match = re.match(r'^"([^"]+)"', stripped)
+            if match:
+                extras[current_key].append(match.group(1))
+    return extras
+
+
+def test_python_matrix_and_ci_install_geospatial_extras() -> None:
+    import re
+
+    for matrix in (fast_verify.FAST_PYTHON_MATRIX, fast_verify.FULL_PYTHON_MATRIX):
+        assert any(row.get("full-optional") == "true" for row in matrix)
+        for row in matrix:
+            expected = "true" if row["os"] == "ubuntu-24.04" and row["python-version"] == "3.12" else "false"
+            assert row.get("full-optional") == expected
+
+    extras = _load_optional_dependencies()
+    geo_specs = {spec for group in ("plot", "geopandas", "crs") for spec in extras[group]}
+    geo_packages = {re.split(r"[<>=!~;\[\s]", spec, maxsplit=1)[0].strip().lower() for spec in geo_specs}
+    assert geo_packages == {"matplotlib", "cartopy", "shapely", "geopandas", "pyproj"}
+
+    ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    py_section = ci_text.split("  python-test:\n", 1)[1].split("  macos-verify:\n", 1)[0]
+    assert 'if [ "${{ matrix.full-optional }}" = "true" ]; then' in py_section
+    assert "if: matrix.full-optional == 'true'" in py_section
+    for pkg in sorted(geo_packages):
+        assert re.search(rf"\b{re.escape(pkg)}\b", py_section), (
+            f"Expected {pkg!r} from pyproject.toml geospatial extras in python-test"
+        )
+    for spec in sorted(geo_specs):
+        if not spec.startswith("matplotlib"):
+            assert spec in py_section, f"Expected pinned constraint {spec!r} in python-test"
+    for mod in ("cartopy", "geopandas", "pyproj", "shapely"):
+        assert f"import {mod}" in py_section or re.search(rf"import\s+[^\n]*\b{re.escape(mod)}\b", py_section)
