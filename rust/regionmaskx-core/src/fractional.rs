@@ -9,10 +9,10 @@ use crate::geometry::{
     infer_cell_edges, infer_lat_edges, lon_wrap_shift_range, wrap_delta_lon_180,
 };
 use crate::scanline::{
-    compute_region_ranks, overlapping_cell_range, point_in_nonpolar_part_unwrapped, point_in_part,
-    region_may_intersect_grid, should_parallelize_work, PAR_WORK_THRESHOLD,
+    compute_region_ranks, edge_x_at_y, overlapping_cell_range, point_in_nonpolar_part_unwrapped,
+    point_in_part, region_may_intersect_grid, should_parallelize_work, PAR_WORK_THRESHOLD,
 };
-use crate::spatial::{PreparedPart, RegionSpatialIndex};
+use crate::spatial::{Edge2D, PreparedPart, PreparedRing, RegionSpatialIndex};
 use crate::unstructured::{
     classify_tile_vs_part, tile_strictly_inside_part, CurvilinearTileBox, TileContainment, TILE_DIM,
 };
@@ -196,13 +196,14 @@ impl FracRowTarget<u8> for MinFracBoolTarget {
 
 const DEG2RAD: f64 = PI / 180.0;
 
-/// Reusable per-thread scratch buffers for zero-allocation Sutherland–Hodgman clipping.
+/// Reusable per-thread scratch buffers for zero-allocation fractional clipping and slab evaluation.
 #[derive(Default)]
 struct FracScratch {
     row_poly: Vec<(f64, f64)>,
     clip_a: Vec<(f64, f64)>,
     clip_b: Vec<(f64, f64)>,
     crossings: Vec<f64>,
+    edge_ids: Vec<u32>,
     col_touched: Vec<u8>,
     part_frac: Vec<f64>,
     region_frac: Vec<f64>,
@@ -447,6 +448,303 @@ fn clipped_poly_area(pts: &[(f64, f64)], mode: AreaMode) -> f64 {
     }
 }
 
+/// Returns the signed area multiplier `(if is_hole { -1.0 } else { 1.0 }) * orient_sign`
+/// for the ring owning global edge `e_idx` within `part_rings`.
+#[inline]
+fn ring_area_sign_for_edge(part_rings: &[PreparedRing], e_idx: u32) -> f64 {
+    let ring = if part_rings.len() == 1 {
+        part_rings.first()
+    } else {
+        let idx = part_rings.partition_point(|r| r.edge_start + r.edge_len <= e_idx);
+        part_rings.get(idx)
+    };
+    match ring {
+        Some(r) => {
+            if r.is_hole {
+                -r.orient_sign
+            } else {
+                r.orient_sign
+            }
+        }
+        None => 0.0,
+    }
+}
+
+/// Computes the exact Green's theorem line integral of a directed segment `(x0, y0) -> (x1, y1)`
+/// shifted to vanish identically on the row bottom `y = cy0`:
+/// - `AreaMode::Planar`: `-(x1 - x0) * (0.5 * (y0 + y1) - cy0)`
+/// - `AreaMode::Spherical`: `-dlon * (mid_phi.sin() * sinc(half_dphi) - sin_cy0)`
+///
+/// Vertical segments (`x0 == x1`) and bottom-line segments (`y0 == y1 == cy0`) contribute `0.0`.
+#[inline]
+fn edge_green_integral(
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    cy0: f64,
+    sin_cy0: f64,
+    mode: AreaMode,
+) -> f64 {
+    match mode {
+        AreaMode::Planar => -(x1 - x0) * (0.5 * (y0 + y1) - cy0),
+        AreaMode::Spherical => {
+            let dlon = (x1 - x0) * DEG2RAD;
+            if dlon == 0.0 {
+                return 0.0;
+            }
+            let phi0 = y0.clamp(-90.0, 90.0) * DEG2RAD;
+            let phi1 = y1.clamp(-90.0, 90.0) * DEG2RAD;
+            let mid_phi = 0.5 * (phi0 + phi1);
+            let half_dphi = 0.5 * (phi1 - phi0);
+            let sinc = if half_dphi.abs() < 1e-6 {
+                let h2 = half_dphi * half_dphi;
+                1.0 - h2 / 6.0 + (h2 * h2) / 120.0
+            } else {
+                half_dphi.sin() / half_dphi
+            };
+            -dlon * (mid_phi.sin() * sinc - sin_cy0)
+        }
+    }
+}
+
+/// Clips a directed edge `e` to the horizontal strip `[cy0, cy1]`, then accumulates its signed
+/// Green's theorem integral into every touched column `c` that it overlaps across `shifts`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn accumulate_edge_green_to_touched_cols(
+    e: &Edge2D,
+    ring_sign: f64,
+    cy0: f64,
+    cy1: f64,
+    sin_cy0: f64,
+    mode: AreaMode,
+    lon_edges: &[(f64, f64)],
+    lon_asc: bool,
+    shifts: std::ops::RangeInclusive<i32>,
+    col_touched: &[u8],
+    part_area: &mut [f64],
+) {
+    if e.y_max <= cy0 || e.y_min >= cy1 || e.x0 == e.x1 {
+        return;
+    }
+
+    // Clip edge to [cy0, cy1] preserving direction (x0, y0) -> (x1, y1), using edge_x_at_y
+    // so intersections at y = cy1 match the top-closure scanline bit-for-bit.
+    let (ax, ay, bx, by) = if e.y0 == e.y1 {
+        (e.x0, e.y0, e.x1, e.y1)
+    } else {
+        let (ax, ay) = if e.y0 < cy0 {
+            (edge_x_at_y(e, cy0), cy0)
+        } else if e.y0 > cy1 {
+            (edge_x_at_y(e, cy1), cy1)
+        } else {
+            (e.x0, e.y0)
+        };
+        let (bx, by) = if e.y1 < cy0 {
+            (edge_x_at_y(e, cy0), cy0)
+        } else if e.y1 > cy1 {
+            (edge_x_at_y(e, cy1), cy1)
+        } else {
+            (e.x1, e.y1)
+        };
+        (ax, ay, bx, by)
+    };
+
+    let dx = bx - ax;
+    if dx == 0.0 {
+        return;
+    }
+    let dy = by - ay;
+    let (sx_min, sx_max) = if ax <= bx { (ax, bx) } else { (bx, ax) };
+
+    for k in shifts {
+        let delta = (k as f64) * 360.0;
+        let (c0, c1) = overlapping_cell_range(lon_edges, sx_min + delta, sx_max + delta, lon_asc);
+        if c0 >= c1 {
+            continue;
+        }
+        for c in c0..c1 {
+            if col_touched[c] == 0 {
+                continue;
+            }
+            let (cx0, cx1) = lon_edges[c];
+            let x_l = cx0 - delta;
+            let x_r = cx1 - delta;
+            if dx > 0.0 {
+                if bx <= x_l || ax >= x_r {
+                    continue;
+                }
+                let (px0, py0) = if ax < x_l {
+                    (x_l, (ay + (x_l - ax) * dy / dx).clamp(cy0, cy1))
+                } else {
+                    (ax, ay)
+                };
+                let (px1, py1) = if bx > x_r {
+                    (x_r, (ay + (x_r - ax) * dy / dx).clamp(cy0, cy1))
+                } else {
+                    (bx, by)
+                };
+                part_area[c] +=
+                    ring_sign * edge_green_integral(px0, py0, px1, py1, cy0, sin_cy0, mode);
+            } else {
+                if ax <= x_l || bx >= x_r {
+                    continue;
+                }
+                let (px0, py0) = if ax > x_r {
+                    (x_r, (ay + (x_r - ax) * dy / dx).clamp(cy0, cy1))
+                } else {
+                    (ax, ay)
+                };
+                let (px1, py1) = if bx < x_l {
+                    (x_l, (ay + (x_l - ax) * dy / dx).clamp(cy0, cy1))
+                } else {
+                    (bx, by)
+                };
+                part_area[c] +=
+                    ring_sign * edge_green_integral(px0, py0, px1, py1, cy0, sin_cy0, mode);
+            }
+        }
+    }
+}
+
+/// Computes exact boundary-cell fractions for a non-polar, slab-indexed part without
+/// seam-crossing holes using Green's theorem over deduplicated slab edges plus the
+/// `y = cy1^-` top-closure scanline.
+#[allow(clippy::too_many_arguments)]
+fn eval_part_row_frac_slabs_step3(
+    spatial: &RegionSpatialIndex,
+    part: &PreparedPart,
+    slab_range: std::ops::RangeInclusive<usize>,
+    cy0: f64,
+    cy1: f64,
+    lon_edges: &[(f64, f64)],
+    lon_asc: bool,
+    shifts: std::ops::RangeInclusive<i32>,
+    area_mode: AreaMode,
+    scratch: &mut FracScratch,
+) {
+    let (sin_cy0, top_factor) = match area_mode {
+        AreaMode::Planar => (0.0, cy1 - cy0),
+        AreaMode::Spherical => {
+            let s0 = (cy0.clamp(-90.0, 90.0) * DEG2RAD).sin();
+            let s1 = (cy1.clamp(-90.0, 90.0) * DEG2RAD).sin();
+            (s0, DEG2RAD * (s1 - s0).max(0.0))
+        }
+    };
+    if top_factor <= 0.0 {
+        return;
+    }
+
+    let all_edges = spatial.all_edges();
+    let part_rings = spatial.part_rings(part);
+    let s0 = *slab_range.start();
+    let s1 = *slab_range.end();
+
+    // 1. Accumulate Green's theorem edge integrals for all unique edges overlapping (cy0, cy1).
+    if s0 == s1 {
+        for &e_idx in spatial.slab_edge_ids(part, s0) {
+            let e = &all_edges[e_idx as usize];
+            if e.y_max <= cy0 || e.y_min >= cy1 || e.x0 == e.x1 {
+                continue;
+            }
+            let ring_sign = ring_area_sign_for_edge(part_rings, e_idx);
+            accumulate_edge_green_to_touched_cols(
+                e,
+                ring_sign,
+                cy0,
+                cy1,
+                sin_cy0,
+                area_mode,
+                lon_edges,
+                lon_asc,
+                shifts.clone(),
+                &scratch.col_touched,
+                &mut scratch.part_frac,
+            );
+        }
+    } else {
+        scratch.edge_ids.clear();
+        for s in s0..=s1 {
+            for &e_idx in spatial.slab_edge_ids(part, s) {
+                let e = &all_edges[e_idx as usize];
+                if e.y_max > cy0 && e.y_min < cy1 && e.x0 != e.x1 {
+                    scratch.edge_ids.push(e_idx);
+                }
+            }
+        }
+        scratch.edge_ids.sort_unstable();
+        scratch.edge_ids.dedup();
+        for &e_idx in &scratch.edge_ids {
+            let e = &all_edges[e_idx as usize];
+            let ring_sign = ring_area_sign_for_edge(part_rings, e_idx);
+            accumulate_edge_green_to_touched_cols(
+                e,
+                ring_sign,
+                cy0,
+                cy1,
+                sin_cy0,
+                area_mode,
+                lon_edges,
+                lon_asc,
+                shifts.clone(),
+                &scratch.col_touched,
+                &mut scratch.part_frac,
+            );
+        }
+    }
+
+    // 2. Add top-row closure intervals along y = cy1^- using the half-open predicate
+    // `(e.y0 < cy1) != (e.y1 < cy1)`. Bottom-row closure along y = cy0 vanishes identically
+    // because the shifted potential F(cy0) == 0.
+    scratch.crossings.clear();
+    if let Some(ids) = spatial.slab_edge_ids_for_lat(part, cy1) {
+        for &e_idx in ids {
+            let e = &all_edges[e_idx as usize];
+            if (e.y0 < cy1) != (e.y1 < cy1) {
+                scratch.crossings.push(edge_x_at_y(e, cy1));
+            }
+        }
+    }
+    if !scratch.crossings.is_empty() {
+        scratch.crossings.sort_unstable_by(f64::total_cmp);
+        for k in shifts {
+            let delta = (k as f64) * 360.0;
+            for &[x_left, x_right] in scratch.crossings.as_chunks::<2>().0 {
+                if x_right <= x_left {
+                    continue;
+                }
+                let xl = x_left + delta;
+                let xr = x_right + delta;
+                let (c0, c1) = overlapping_cell_range(lon_edges, xl, xr, lon_asc);
+                for c in c0..c1 {
+                    if scratch.col_touched[c] == 0 {
+                        continue;
+                    }
+                    let (cx0, cx1) = lon_edges[c];
+                    let u = cx0.max(xl);
+                    let v = cx1.min(xr);
+                    if v > u {
+                        scratch.part_frac[c] += (v - u) * top_factor;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Convert accumulated boundary-cell areas into fractions.
+    for (c, &(cx0, cx1)) in lon_edges.iter().enumerate() {
+        if scratch.col_touched[c] != 0 {
+            let c_area = (cx1 - cx0) * top_factor;
+            scratch.part_frac[c] = if c_area > 0.0 {
+                scratch.part_frac[c] / c_area
+            } else {
+                0.0
+            };
+        }
+    }
+}
+
 /// Evaluates fractional overlap of a single `part` across all columns of row `row_idx`
 /// (`[cy0, cy1]`), adding into `scratch.region_frac[0..n_lon]`. Zero heap allocations.
 #[allow(clippy::too_many_arguments)]
@@ -480,55 +778,99 @@ fn eval_part_row_frac(
         return;
     }
 
-    // Step 1: Mark columns touched by ANY original ring edge overlapping [cy0, cy1].
+    // Step 1: Mark columns touched by ANY ring edge overlapping (cy0, cy1).
     // Any untouched column cannot intersect ∂(part), so its fraction is strictly 0.0 or 1.0!
     scratch.col_touched.resize(n_lon, 0);
     scratch.col_touched.fill(0);
     scratch.part_frac.resize(n_lon, 0.0);
     scratch.part_frac.fill(0.0);
 
-    for ring in spatial.part_rings(part) {
-        if ring.bbox.max_lat < cy0 || ring.bbox.min_lat > cy1 {
-            continue;
+    let slab_range = if part.pole_mode == PoleMode::None {
+        spatial.slab_range_for_lat_band(part, cy0, cy1)
+    } else {
+        None
+    };
+
+    let mut any_touched = false;
+    if let Some(ref range) = slab_range {
+        let all_edges = spatial.all_edges();
+        for s in range.clone() {
+            for &e_idx in spatial.slab_edge_ids(part, s) {
+                let e = &all_edges[e_idx as usize];
+                if e.y_max <= cy0 || e.y_min >= cy1 {
+                    continue;
+                }
+                let (sx_min, sx_max) = if e.y0 == e.y1 {
+                    (e.x_min, e.x_max)
+                } else {
+                    let t_lo = ((cy0 - e.y0) / (e.y1 - e.y0)).clamp(0.0, 1.0);
+                    let t_hi = ((cy1 - e.y0) / (e.y1 - e.y0)).clamp(0.0, 1.0);
+                    let xa = e.x0 + t_lo * (e.x1 - e.x0);
+                    let xb = e.x0 + t_hi * (e.x1 - e.x0);
+                    if xa <= xb {
+                        (xa, xb)
+                    } else {
+                        (xb, xa)
+                    }
+                };
+                for k in shifts.clone() {
+                    let delta = (k as f64) * 360.0;
+                    let (c0, c1) =
+                        overlapping_cell_range(lon_edges, sx_min + delta, sx_max + delta, lon_asc);
+                    if c0 < c1 {
+                        scratch.col_touched[c0..c1].fill(1);
+                        any_touched = true;
+                    }
+                }
+            }
         }
-        let (r_lons, r_lats) = spatial.ring_clip_coords(ring);
-        let nv = r_lons.len();
-        if nv < 3 {
-            continue;
-        }
-        for i in 0..nv {
-            let j = if i + 1 == nv { 0 } else { i + 1 };
-            let x0 = r_lons[i];
-            let y0 = r_lats[i];
-            let x1 = r_lons[j];
-            let y1 = r_lats[j];
-            let (ey_min, ey_max) = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
-            if ey_max <= cy0 || ey_min >= cy1 {
+    } else {
+        for ring in spatial.part_rings(part) {
+            if ring.bbox.max_lat < cy0 || ring.bbox.min_lat > cy1 {
                 continue;
             }
-            // Compute x-interval of segment clamped to [cy0, cy1].
-            let (sx_min, sx_max) = if y0 == y1 {
-                if x0 <= x1 {
-                    (x0, x1)
-                } else {
-                    (x1, x0)
+            let (r_lons, r_lats) = spatial.ring_clip_coords(ring);
+            let nv = r_lons.len();
+            if nv < 3 {
+                continue;
+            }
+            for i in 0..nv {
+                let j = if i + 1 == nv { 0 } else { i + 1 };
+                let x0 = r_lons[i];
+                let y0 = r_lats[i];
+                let x1 = r_lons[j];
+                let y1 = r_lats[j];
+                let (ey_min, ey_max) = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
+                if ey_max <= cy0 || ey_min >= cy1 {
+                    continue;
                 }
-            } else {
-                let t_lo = ((cy0 - y0) / (y1 - y0)).clamp(0.0, 1.0);
-                let t_hi = ((cy1 - y0) / (y1 - y0)).clamp(0.0, 1.0);
-                let xa = x0 + t_lo * (x1 - x0);
-                let xb = x0 + t_hi * (x1 - x0);
-                if xa <= xb {
-                    (xa, xb)
+                // Compute x-interval of segment clamped to [cy0, cy1].
+                let (sx_min, sx_max) = if y0 == y1 {
+                    if x0 <= x1 {
+                        (x0, x1)
+                    } else {
+                        (x1, x0)
+                    }
                 } else {
-                    (xb, xa)
+                    let t_lo = ((cy0 - y0) / (y1 - y0)).clamp(0.0, 1.0);
+                    let t_hi = ((cy1 - y0) / (y1 - y0)).clamp(0.0, 1.0);
+                    let xa = x0 + t_lo * (x1 - x0);
+                    let xb = x0 + t_hi * (x1 - x0);
+                    if xa <= xb {
+                        (xa, xb)
+                    } else {
+                        (xb, xa)
+                    }
+                };
+                for k in shifts.clone() {
+                    let delta = (k as f64) * 360.0;
+                    let (c0, c1) =
+                        overlapping_cell_range(lon_edges, sx_min + delta, sx_max + delta, lon_asc);
+                    if c0 < c1 {
+                        scratch.col_touched[c0..c1].fill(1);
+                        any_touched = true;
+                    }
                 }
-            };
-            for k in shifts.clone() {
-                let delta = (k as f64) * 360.0;
-                let (c0, c1) =
-                    overlapping_cell_range(lon_edges, sx_min + delta, sx_max + delta, lon_asc);
-                scratch.col_touched[c0..c1].fill(1);
             }
         }
     }
@@ -551,25 +893,43 @@ fn eval_part_row_frac(
         }
     } else {
         scratch.crossings.clear();
-        for ring in spatial.part_rings(part) {
-            if ring.bbox.max_lat < y_mid || ring.bbox.min_lat > y_mid {
-                continue;
+        if part.pole_mode == PoleMode::None {
+            if let Some(ids) = spatial.slab_edge_ids_for_lat(part, y_mid) {
+                let all_edges = spatial.all_edges();
+                for &e_idx in ids {
+                    let e = &all_edges[e_idx as usize];
+                    if (e.y0 < y_mid) != (e.y1 < y_mid) {
+                        scratch.crossings.push(edge_x_at_y(e, y_mid));
+                    }
+                }
+            } else {
+                for e in spatial.part_edges(part) {
+                    if (e.y0 < y_mid) != (e.y1 < y_mid) {
+                        scratch.crossings.push(edge_x_at_y(e, y_mid));
+                    }
+                }
             }
-            let (r_lons, r_lats) = spatial.ring_clip_coords(ring);
-            let nv = r_lons.len();
-            for i in 0..nv {
-                let j = if i + 1 == nv { 0 } else { i + 1 };
-                let y0 = r_lats[i];
-                let y1 = r_lats[j];
-                if (y0 < y_mid) != (y1 < y_mid) {
-                    let x0 = r_lons[i];
-                    let x1 = r_lons[j];
-                    let x_int = if x0 == x1 {
-                        x0
-                    } else {
-                        x0 + (y_mid - y0) * (x1 - x0) / (y1 - y0)
-                    };
-                    scratch.crossings.push(x_int);
+        } else {
+            for ring in spatial.part_rings(part) {
+                if ring.bbox.max_lat < y_mid || ring.bbox.min_lat > y_mid {
+                    continue;
+                }
+                let (r_lons, r_lats) = spatial.ring_clip_coords(ring);
+                let nv = r_lons.len();
+                for i in 0..nv {
+                    let j = if i + 1 == nv { 0 } else { i + 1 };
+                    let y0 = r_lats[i];
+                    let y1 = r_lats[j];
+                    if (y0 < y_mid) != (y1 < y_mid) {
+                        let x0 = r_lons[i];
+                        let x1 = r_lons[j];
+                        let x_int = if x0 == x1 {
+                            x0
+                        } else {
+                            x0 + (y_mid - y0) * (x1 - x0) / (y1 - y0)
+                        };
+                        scratch.crossings.push(x_int);
+                    }
                 }
             }
         }
@@ -594,7 +954,81 @@ fn eval_part_row_frac(
         }
     }
 
-    // Step 3: Exact Sutherland–Hodgman clipping ONLY for boundary cells (`col_touched[c] == 1`).
+    // Interior-only or empty row: no boundary cells need Step 3.
+    if !any_touched {
+        for c in 0..n_lon {
+            let pf = scratch.part_frac[c];
+            if pf > 0.0 {
+                scratch.region_frac[c] = (scratch.region_frac[c] + pf).clamp(0.0, 1.0);
+            }
+        }
+        return;
+    }
+
+    // Step 3: Exact boundary-cell area integration ONLY for touched columns (`col_touched[c] == 1`).
+    if let Some(range) = slab_range {
+        if !part.has_seam_crossing_hole {
+            eval_part_row_frac_slabs_step3(
+                spatial,
+                part,
+                range,
+                cy0,
+                cy1,
+                lon_edges,
+                lon_asc,
+                shifts,
+                opts.area_mode,
+                scratch,
+            );
+        } else {
+            eval_part_row_frac_sutherland_hodgman_step3(
+                spatial,
+                part,
+                cy0,
+                cy1,
+                lon_edges,
+                lon_asc,
+                shifts,
+                opts.area_mode,
+                scratch,
+            );
+        }
+    } else {
+        eval_part_row_frac_sutherland_hodgman_step3(
+            spatial,
+            part,
+            cy0,
+            cy1,
+            lon_edges,
+            lon_asc,
+            shifts,
+            opts.area_mode,
+            scratch,
+        );
+    }
+
+    for c in 0..n_lon {
+        let pf = scratch.part_frac[c].clamp(0.0, 1.0);
+        if pf > 0.0 {
+            scratch.region_frac[c] = (scratch.region_frac[c] + pf).clamp(0.0, 1.0);
+        }
+    }
+}
+
+/// Sutherland–Hodgman fallback for Step 3 (used for polar parts, small parts without Y-slabs,
+/// and parts with seam-crossing holes).
+#[allow(clippy::too_many_arguments)]
+fn eval_part_row_frac_sutherland_hodgman_step3(
+    spatial: &RegionSpatialIndex,
+    part: &PreparedPart,
+    cy0: f64,
+    cy1: f64,
+    lon_edges: &[(f64, f64)],
+    lon_asc: bool,
+    shifts: std::ops::RangeInclusive<i32>,
+    area_mode: AreaMode,
+    scratch: &mut FracScratch,
+) {
     for ring in spatial.part_rings(part) {
         if ring.bbox.max_lat < cy0 || ring.bbox.min_lat > cy1 {
             continue;
@@ -635,7 +1069,7 @@ fn eval_part_row_frac(
                     continue;
                 }
                 let (cx0, cx1) = lon_edges[c];
-                let c_area = cell_area(cx0, cx1, cy0, cy1, opts.area_mode);
+                let c_area = cell_area(cx0, cx1, cy0, cy1, area_mode);
                 if c_area <= 0.0 {
                     continue;
                 }
@@ -648,22 +1082,15 @@ fn eval_part_row_frac(
                 );
                 if clipped.len() >= 3 {
                     let area = if ring.pole_mode != PoleMode::None {
-                        ring.orient_sign * clipped_poly_signed_area(clipped, opts.area_mode)
+                        ring.orient_sign * clipped_poly_signed_area(clipped, area_mode)
                     } else {
-                        clipped_poly_area(clipped, opts.area_mode)
+                        clipped_poly_area(clipped, area_mode)
                     };
                     if area != 0.0 {
                         scratch.part_frac[c] += sign * (area / c_area);
                     }
                 }
             }
-        }
-    }
-
-    for c in 0..n_lon {
-        let pf = scratch.part_frac[c].clamp(0.0, 1.0);
-        if pf > 0.0 {
-            scratch.region_frac[c] = (scratch.region_frac[c] + pf).clamp(0.0, 1.0);
         }
     }
 }
@@ -4003,4 +4430,505 @@ pub fn mask_quads_3d_frac_f64_into(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RegionArenaBuilder;
+
+    /// Reference implementation using full-ring scan + Sutherland–Hodgman clipping
+    /// (the pre-Y-slab algorithm) for direct row-level numerical parity verification.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_part_row_frac_sutherland_hodgman_ref(
+        regions: &PreparedRegions,
+        part: &PreparedPart,
+        cy0: f64,
+        cy1: f64,
+        lon_edges: &[(f64, f64)],
+        lon_asc: bool,
+        grid_lon_min: f64,
+        grid_lon_max: f64,
+        opts: MaskOptions,
+        scratch: &mut FracScratch,
+    ) {
+        let n_lon = lon_edges.len();
+        if n_lon == 0 || cy1 <= cy0 || part.bbox.max_lat < cy0 || part.bbox.min_lat > cy1 {
+            return;
+        }
+        let spatial = regions.spatial_index();
+        let wrap = opts.wrap_lon || part.pole_mode != PoleMode::None;
+        let shifts = lon_wrap_shift_range(
+            part.bbox.min_lon,
+            part.bbox.max_lon,
+            grid_lon_min,
+            grid_lon_max,
+            wrap,
+        );
+        if shifts.is_empty() {
+            return;
+        }
+
+        scratch.col_touched.resize(n_lon, 0);
+        scratch.col_touched.fill(0);
+        scratch.part_frac.resize(n_lon, 0.0);
+        scratch.part_frac.fill(0.0);
+
+        for ring in spatial.part_rings(part) {
+            if ring.bbox.max_lat < cy0 || ring.bbox.min_lat > cy1 {
+                continue;
+            }
+            let (r_lons, r_lats) = spatial.ring_clip_coords(ring);
+            let nv = r_lons.len();
+            if nv < 3 {
+                continue;
+            }
+            for i in 0..nv {
+                let j = if i + 1 == nv { 0 } else { i + 1 };
+                let x0 = r_lons[i];
+                let y0 = r_lats[i];
+                let x1 = r_lons[j];
+                let y1 = r_lats[j];
+                let (ey_min, ey_max) = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
+                if ey_max <= cy0 || ey_min >= cy1 {
+                    continue;
+                }
+                let (sx_min, sx_max) = if y0 == y1 {
+                    if x0 <= x1 {
+                        (x0, x1)
+                    } else {
+                        (x1, x0)
+                    }
+                } else {
+                    let t_lo = ((cy0 - y0) / (y1 - y0)).clamp(0.0, 1.0);
+                    let t_hi = ((cy1 - y0) / (y1 - y0)).clamp(0.0, 1.0);
+                    let xa = x0 + t_lo * (x1 - x0);
+                    let xb = x0 + t_hi * (x1 - x0);
+                    if xa <= xb {
+                        (xa, xb)
+                    } else {
+                        (xb, xa)
+                    }
+                };
+                for k in shifts.clone() {
+                    let delta = (k as f64) * 360.0;
+                    let (c0, c1) =
+                        overlapping_cell_range(lon_edges, sx_min + delta, sx_max + delta, lon_asc);
+                    scratch.col_touched[c0..c1].fill(1);
+                }
+            }
+        }
+
+        let y_mid = 0.5 * (cy0 + cy1);
+        if wrap && part.has_seam_crossing_hole {
+            let interior_opts = MaskOptions {
+                edge_rule: EdgeRule::Regionmask,
+                wrap_lon: true,
+                ..opts
+            };
+            for (c, &(cx0, cx1)) in lon_edges.iter().enumerate() {
+                if scratch.col_touched[c] == 0 {
+                    let x_mid = 0.5 * (cx0 + cx1);
+                    if point_in_part(spatial, part, x_mid, y_mid, interior_opts) {
+                        scratch.part_frac[c] = 1.0;
+                    }
+                }
+            }
+        } else {
+            scratch.crossings.clear();
+            for ring in spatial.part_rings(part) {
+                if ring.bbox.max_lat < y_mid || ring.bbox.min_lat > y_mid {
+                    continue;
+                }
+                let (r_lons, r_lats) = spatial.ring_clip_coords(ring);
+                let nv = r_lons.len();
+                for i in 0..nv {
+                    let j = if i + 1 == nv { 0 } else { i + 1 };
+                    let y0 = r_lats[i];
+                    let y1 = r_lats[j];
+                    if (y0 < y_mid) != (y1 < y_mid) {
+                        let x0 = r_lons[i];
+                        let x1 = r_lons[j];
+                        let x_int = if x0 == x1 {
+                            x0
+                        } else {
+                            x0 + (y_mid - y0) * (x1 - x0) / (y1 - y0)
+                        };
+                        scratch.crossings.push(x_int);
+                    }
+                }
+            }
+            if !scratch.crossings.is_empty() {
+                scratch.crossings.sort_unstable_by(f64::total_cmp);
+                for k in shifts.clone() {
+                    let delta = (k as f64) * 360.0;
+                    for &[x_left, x_right] in scratch.crossings.as_chunks::<2>().0 {
+                        let (c0, c1) = overlapping_cell_range(
+                            lon_edges,
+                            x_left + delta,
+                            x_right + delta,
+                            lon_asc,
+                        );
+                        for c in c0..c1 {
+                            if scratch.col_touched[c] == 0 {
+                                let (cx0, cx1) = lon_edges[c];
+                                let x_mid = 0.5 * (cx0 + cx1);
+                                if x_mid > x_left + delta && x_mid <= x_right + delta {
+                                    scratch.part_frac[c] = 1.0;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        eval_part_row_frac_sutherland_hodgman_step3(
+            spatial,
+            part,
+            cy0,
+            cy1,
+            lon_edges,
+            lon_asc,
+            shifts,
+            opts.area_mode,
+            scratch,
+        );
+
+        for c in 0..n_lon {
+            let pf = scratch.part_frac[c].clamp(0.0, 1.0);
+            if pf > 0.0 {
+                scratch.region_frac[c] = (scratch.region_frac[c] + pf).clamp(0.0, 1.0);
+            }
+        }
+    }
+
+    fn make_ring(
+        cx: f64,
+        cy: f64,
+        rx: f64,
+        ry: f64,
+        n: usize,
+        cw: bool,
+        wave: f64,
+    ) -> (Vec<f64>, Vec<f64>) {
+        let mut xs = Vec::with_capacity(n);
+        let mut ys = Vec::with_capacity(n);
+        for i in 0..n {
+            let frac = (i as f64) / (n as f64);
+            let theta = if cw {
+                -2.0 * PI * frac
+            } else {
+                2.0 * PI * frac
+            };
+            let mod_r = 1.0 + wave * (5.0 * theta).sin();
+            xs.push(cx + rx * mod_r * theta.cos());
+            ys.push(cy + ry * mod_r * theta.sin());
+        }
+        (xs, ys)
+    }
+
+    fn assert_part_row_parity(
+        regions: &PreparedRegions,
+        lon: &[f64],
+        lat: &[f64],
+        opts: MaskOptions,
+        label: &str,
+    ) {
+        let (lon_edges, lat_edges) = resolve_rectilinear_edges(lon, lat, None, None).unwrap();
+        let lon_asc = lon.len() < 2 || lon[0] <= lon[lon.len() - 1];
+        let mut grid_lon_min = f64::INFINITY;
+        let mut grid_lon_max = f64::NEG_INFINITY;
+        for &(lo, hi) in &lon_edges {
+            grid_lon_min = grid_lon_min.min(lo);
+            grid_lon_max = grid_lon_max.max(hi);
+        }
+        let n_lon = lon_edges.len();
+        let mut scratch_fast = FracScratch::default();
+        let mut scratch_ref = FracScratch::default();
+        scratch_fast.region_frac.resize(n_lon, 0.0);
+        scratch_ref.region_frac.resize(n_lon, 0.0);
+
+        let mut max_diff = 0.0_f64;
+        for (r, &(cy0, cy1)) in lat_edges.iter().enumerate() {
+            for part in regions.spatial_index().parts() {
+                scratch_fast.region_frac.fill(0.0);
+                scratch_ref.region_frac.fill(0.0);
+                eval_part_row_frac(
+                    regions,
+                    part,
+                    cy0,
+                    cy1,
+                    &lon_edges,
+                    lon_asc,
+                    grid_lon_min,
+                    grid_lon_max,
+                    opts,
+                    &mut scratch_fast,
+                );
+                eval_part_row_frac_sutherland_hodgman_ref(
+                    regions,
+                    part,
+                    cy0,
+                    cy1,
+                    &lon_edges,
+                    lon_asc,
+                    grid_lon_min,
+                    grid_lon_max,
+                    opts,
+                    &mut scratch_ref,
+                );
+                for c in 0..n_lon {
+                    let d = (scratch_fast.region_frac[c] - scratch_ref.region_frac[c]).abs();
+                    if d > max_diff {
+                        max_diff = d;
+                    }
+                    assert!(
+                        d <= 1e-12,
+                        "{label}: row={r} [{cy0}, {cy1}] col={c} fast={} ref={} diff={d}",
+                        scratch_fast.region_frac[c],
+                        scratch_ref.region_frac[c]
+                    );
+                }
+            }
+        }
+        assert!(max_diff <= 1e-12, "{label}: max_diff={max_diff}");
+    }
+
+    #[test]
+    fn test_eval_part_row_frac_yslab_parity_planar_spherical_holes_cw_ccw_antimeridian_polar() {
+        let mut builder = RegionArenaBuilder::new();
+
+        // Region 0: High-vertex CCW wavy polygon with a CW hole and a CCW hole (slab_count > 0).
+        let (ext0_x, ext0_y) = make_ring(10.0, 20.0, 18.0, 14.0, 160, false, 0.15);
+        let (h0a_x, h0a_y) = make_ring(4.0, 18.0, 5.0, 4.5, 64, true, 0.1);
+        let (h0b_x, h0b_y) = make_ring(17.0, 22.0, 4.0, 3.5, 64, false, 0.08);
+        builder
+            .push_region(
+                0,
+                "CCW_With_Holes",
+                "CWH",
+                None,
+                &[(
+                    &ext0_x,
+                    &ext0_y,
+                    vec![(&h0a_x[..], &h0a_y[..]), (&h0b_x[..], &h0b_y[..])],
+                )],
+            )
+            .unwrap();
+
+        // Region 1: High-vertex CW exterior with a CW hole and flat horizontal segments on integer latitudes.
+        let mut ext1_x = Vec::new();
+        let mut ext1_y = Vec::new();
+        for i in 0..40 {
+            ext1_x.push(-40.0 + (i as f64) * 0.5);
+            ext1_y.push(10.0);
+        }
+        ext1_x.push(-15.0);
+        ext1_y.push(-10.0);
+        for i in 0..40 {
+            ext1_x.push(-20.0 - (i as f64) * 0.5);
+            ext1_y.push(-10.0);
+        }
+        ext1_x.push(-45.0);
+        ext1_y.push(10.0);
+        let (h1_x, h1_y) = make_ring(-30.0, 0.0, 4.0, 5.0, 48, true, 0.0);
+        builder
+            .push_region(
+                1,
+                "CW_Flat_And_Long_Edges",
+                "CWF",
+                None,
+                &[(&ext1_x, &ext1_y, vec![(&h1_x[..], &h1_y[..])])],
+            )
+            .unwrap();
+
+        // Region 2: Antimeridian-crossing high-vertex polygon with hole.
+        let (ext2_x, ext2_y) = make_ring(179.0, -25.0, 12.0, 10.0, 128, false, 0.12);
+        let ext2_x_wrapped: Vec<f64> = ext2_x
+            .iter()
+            .map(|&x| if x > 180.0 { x - 360.0 } else { x })
+            .collect();
+        let (h2_x, h2_y) = make_ring(179.5, -25.0, 3.5, 3.0, 48, true, 0.05);
+        let h2_x_wrapped: Vec<f64> = h2_x
+            .iter()
+            .map(|&x| if x > 180.0 { x - 360.0 } else { x })
+            .collect();
+        builder
+            .push_region(
+                2,
+                "Antimeridian_HighV",
+                "ANT",
+                None,
+                &[(
+                    &ext2_x_wrapped,
+                    &ext2_y,
+                    vec![(&h2_x_wrapped[..], &h2_y[..])],
+                )],
+            )
+            .unwrap();
+
+        // Region 3: Polar cap (stays on Sutherland–Hodgman fallback).
+        let n_p = 96;
+        let mut p_x = Vec::with_capacity(n_p);
+        let mut p_y = Vec::with_capacity(n_p);
+        for i in 0..n_p {
+            let lon = -180.0 + (i as f64) * (360.0 / (n_p as f64));
+            p_x.push(lon);
+            p_y.push(-72.0 + 3.0 * (2.0 * PI * (i as f64) / (n_p as f64)).sin());
+        }
+        builder
+            .push_region(3, "SouthPole", "SP", None, &[(&p_x, &p_y, vec![])])
+            .unwrap();
+
+        let regions = PreparedRegions::new(builder.build()).unwrap();
+        let parts = regions.spatial_index().parts();
+        assert!(parts[0].slab_count > 0);
+        assert!(parts[1].slab_count > 0);
+        assert!(parts[2].slab_count > 0);
+        assert_ne!(parts[3].pole_mode, PoleMode::None);
+
+        let lon_180: Vec<f64> = (-179..=179).step_by(2).map(|v| v as f64).collect();
+        let lon_360: Vec<f64> = (1..=359).step_by(2).map(|v| v as f64).collect();
+        let lon_desc: Vec<f64> = lon_180.iter().copied().rev().collect();
+        let lat: Vec<f64> = (-89..=45).step_by(2).map(|v| v as f64).collect();
+
+        for area_mode in [AreaMode::Planar, AreaMode::Spherical] {
+            let opts = MaskOptions {
+                area_mode,
+                wrap_lon: true,
+                ..Default::default()
+            };
+            assert_part_row_parity(
+                &regions,
+                &lon_180,
+                &lat,
+                opts,
+                &format!("{area_mode:?}_lon180"),
+            );
+            assert_part_row_parity(
+                &regions,
+                &lon_360,
+                &lat,
+                opts,
+                &format!("{area_mode:?}_lon360"),
+            );
+            assert_part_row_parity(
+                &regions,
+                &lon_desc,
+                &lat,
+                opts,
+                &format!("{area_mode:?}_londesc"),
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "manual performance benchmark; run with --release -- --ignored --nocapture"]
+    fn bench_yslab_vs_sutherland_hodgman_high_res() {
+        use std::time::Instant;
+
+        let mut builder = RegionArenaBuilder::new();
+        // 4 high-vertex polygons (> 5,000 vertices each, with holes)
+        let centers = [(-90.0, 35.0), (15.0, 48.0), (105.0, 25.0), (-60.0, -20.0)];
+        for (idx, &(cx, cy)) in centers.iter().enumerate() {
+            let (ex, ey) = make_ring(cx, cy, 24.0, 18.0, 6000, idx % 2 == 1, 0.12);
+            let (hx, hy) = make_ring(cx + 3.0, cy - 2.0, 6.0, 5.0, 1000, true, 0.08);
+            builder
+                .push_region(
+                    idx as i32,
+                    &format!("R{idx}"),
+                    &format!("R{idx}"),
+                    None,
+                    &[(&ex, &ey, vec![(&hx[..], &hy[..])])],
+                )
+                .unwrap();
+        }
+        let regions = PreparedRegions::new(builder.build()).unwrap();
+
+        for (n_lat, n_lon) in [(720_usize, 1440_usize), (1800_usize, 3600_usize)] {
+            let lon: Vec<f64> = (0..n_lon)
+                .map(|i| -180.0 + ((i as f64) + 0.5) * (360.0 / (n_lon as f64)))
+                .collect();
+            let lat: Vec<f64> = (0..n_lat)
+                .map(|j| -90.0 + ((j as f64) + 0.5) * (180.0 / (n_lat as f64)))
+                .collect();
+            let (lon_edges, lat_edges) = resolve_rectilinear_edges(&lon, &lat, None, None).unwrap();
+            let grid_lon_min = lon_edges.first().map_or(-180.0, |e| e.0);
+            let grid_lon_max = lon_edges.last().map_or(180.0, |e| e.1);
+
+            let opts = MaskOptions {
+                area_mode: AreaMode::Spherical,
+                wrap_lon: true,
+                parallel: false,
+                ..Default::default()
+            };
+
+            let mut scratch_ref = FracScratch::default();
+            scratch_ref.region_frac.resize(n_lon, 0.0);
+            let t0 = Instant::now();
+            for &(cy0, cy1) in &lat_edges {
+                for part in regions.spatial_index().parts() {
+                    scratch_ref.region_frac.fill(0.0);
+                    eval_part_row_frac_sutherland_hodgman_ref(
+                        &regions,
+                        part,
+                        cy0,
+                        cy1,
+                        &lon_edges,
+                        true,
+                        grid_lon_min,
+                        grid_lon_max,
+                        opts,
+                        &mut scratch_ref,
+                    );
+                }
+            }
+            let ref_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+            let mut scratch_fast = FracScratch::default();
+            scratch_fast.region_frac.resize(n_lon, 0.0);
+            let t1 = Instant::now();
+            for &(cy0, cy1) in &lat_edges {
+                for part in regions.spatial_index().parts() {
+                    scratch_fast.region_frac.fill(0.0);
+                    eval_part_row_frac(
+                        &regions,
+                        part,
+                        cy0,
+                        cy1,
+                        &lon_edges,
+                        true,
+                        grid_lon_min,
+                        grid_lon_max,
+                        opts,
+                        &mut scratch_fast,
+                    );
+                }
+            }
+            let fast_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+            let par_opts = MaskOptions {
+                parallel: true,
+                ..opts
+            };
+            let t2 = Instant::now();
+            let _frac3d = regions
+                .mask_rectilinear_3d_frac(&lon, &lat, par_opts)
+                .unwrap();
+            let mask_3d_frac_ms = t2.elapsed().as_secs_f64() * 1e3;
+
+            let t3 = Instant::now();
+            let _plan = crate::ReductionPlan::build_rectilinear_with_bounds(
+                &regions, &lon, &lat, None, None, None, true, false, par_opts,
+            )
+            .unwrap();
+            let compile_reducer_ms = t3.elapsed().as_secs_f64() * 1e3;
+
+            eprintln!(
+                "grid={n_lat}x{n_lon} (4 parts x 7000 verts): ref={ref_ms:.2}ms fast={fast_ms:.2}ms speedup={:.1}x | mask_3D_frac={mask_3d_frac_ms:.2}ms compile_reducer={compile_reducer_ms:.2}ms",
+                ref_ms / fast_ms.max(1e-6)
+            );
+        }
+    }
 }

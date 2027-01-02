@@ -369,3 +369,61 @@ def test_hygiene_and_rust_quality_commands_match_ci() -> None:
     assert any("cargo fmt --all -- --check" in cmd for cmd in rust_cmds)
     assert any("cargo doc --workspace --exclude regionmaskx-py --no-deps" in cmd for cmd in rust_cmds)
     assert any("cargo clippy --workspace --all-features --lib --bins" in cmd for cmd in rust_cmds)
+
+
+@pytest.mark.parametrize(
+    ("changed_path", "expect_contrast", "expect_tier"),
+    [
+        ("docs/tokens.css", True, "docs"),
+        ("docs/index.html", True, "docs"),
+        ("tools/check_contrast.py", True, "docs"),
+        ("tools/check_wcag_contrast.py", True, "L1"),
+        ("src/regionmaskx/core/__init__.py", True, "L1"),
+        ("src/regionmaskx/defined.py", True, "L1"),
+        ("tools/fast_verify.py", True, "L2"),
+        ("README.md", False, "docs"),
+        ("src/regionmaskx/__init__.py", False, "L1"),
+        ("rust/regionmaskx-core/src/lib.rs", False, "L2"),
+    ],
+)
+def test_contrast_check_routing_and_local_commands(
+    changed_path: str,
+    expect_contrast: bool,
+    expect_tier: str,
+) -> None:
+    plan = fast_verify.build_verification_plan(
+        [changed_path],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+        pr_has_full_ci_label=False,
+    )
+    assert plan.tier == expect_tier
+    assert plan.contrast_check is expect_contrast
+    assert plan.to_dict()["contrast_check"] is expect_contrast
+    assert "contrast_check" not in plan.to_github_outputs()
+
+    commands = fast_verify.build_local_commands(
+        plan,
+        base_ref="",
+        skip_rust=True,
+        run_pytest=False,
+    )
+    contrast_cmd = [sys.executable, "-B", "tools/check_contrast.py"]
+    assert (contrast_cmd in commands) is expect_contrast
+    if expect_tier == "docs":
+        assert commands == ([contrast_cmd] if expect_contrast else [])
+
+
+def test_empty_changed_files_fallback_enables_contrast_check() -> None:
+    plan = fast_verify.build_verification_plan(
+        [],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+        pr_has_full_ci_label=False,
+    )
+    assert plan.tier == "L2"
+    assert plan.contrast_check is True
+    commands = fast_verify.build_local_commands(plan, base_ref="", skip_rust=True, run_pytest=False)
+    assert [sys.executable, "-B", "tools/check_contrast.py"] in commands
