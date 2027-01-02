@@ -213,6 +213,7 @@
       'nav.ref': 'API & INSTALL',
       'nav.docs': 'DOCS',
       'nav.atlas': 'ATLAS ↗',
+      'nav.more': 'MORE',
       'eye.hero': '01 / REGIONMASKX',
       'eye.heroMeta': 'PURE RUST · ZERO GDAL/GEOS · V0.1.1',
       'hero.title': 'Spatial masks, <span class="accent">analytical &amp; fused</span> in pure Rust.',
@@ -282,6 +283,7 @@
       'aria.themeToggle': 'Toggle color theme',
       'aria.langSwitch': 'Language switcher',
       'aria.mobileNav': 'Toggle navigation menu',
+      'aria.moreNav': 'More navigation links',
       'aria.codeTabs': 'Code examples',
       'aria.catalogFilters': 'Dataset category filter',
       'aria.datasetSearch': 'Filter offline datasets',
@@ -317,6 +319,7 @@
       'nav.ref': '接口与安装',
       'nav.docs': '文档',
       'nav.atlas': '架构图谱 ↗',
+      'nav.more': '更多',
       'eye.hero': '01 / REGIONMASKX',
       'eye.heroMeta': '纯 RUST 内核 · 零 GDAL/GEOS · V0.1.1',
       'hero.title': '气候空间掩膜，<span class="accent">纯 Rust 解析裁剪</span>。',
@@ -386,6 +389,7 @@
       'aria.themeToggle': '切换深浅色主题',
       'aria.langSwitch': '语言切换',
       'aria.mobileNav': '切换导航菜单',
+      'aria.moreNav': '更多导航链接',
       'aria.codeTabs': '代码示例',
       'aria.catalogFilters': '数据集分类筛选',
       'aria.datasetSearch': '筛选内置离线数据集',
@@ -526,6 +530,9 @@
     if (btn) {
       btn.setAttribute('aria-pressed', isHigh ? 'true' : 'false');
     }
+    if (navOverflowController) {
+      navOverflowController.update();
+    }
   }
 
   function renderCatalog() {
@@ -647,6 +654,9 @@
     renderCodeTab(state.tab);
     renderCatalog();
     updateRulerLabelsLanguage();
+    if (navOverflowController) {
+      navOverflowController.update();
+    }
   }
 
   function renderCodeTab(tabName) {
@@ -1310,6 +1320,192 @@
     }
   }
 
+  var navOverflowController = null;
+
+  function initTopbarOverflow(primaryNav) {
+    var overflowWrap = document.getElementById('nav-overflow');
+    var moreBtn = document.getElementById('nav-more-btn');
+    var morePanel = document.getElementById('nav-more-panel');
+    if (!primaryNav || !overflowWrap || !moreBtn || !morePanel) {
+      return null;
+    }
+
+    var allLinks = Array.prototype.slice.call(primaryNav.querySelectorAll('.nav-link'));
+    if (!allLinks.length) {
+      return null;
+    }
+
+    var topbarInner = primaryNav.closest ? primaryNav.closest('.topbar-inner') : null;
+    var brandCell = topbarInner ? topbarInner.querySelector('.brand-cell') : null;
+    var topbarRight = topbarInner ? topbarInner.querySelector('.topbar-right') : null;
+    var desktopMq = window.matchMedia ? window.matchMedia('(min-width: 961px)') : null;
+    var rafId = 0;
+
+    primaryNav.classList.add('is-overflow-ready');
+
+    function setOpen(open) {
+      morePanel.hidden = !open;
+      moreBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    }
+
+    function restoreAllLinks() {
+      for (var i = 0; i < allLinks.length; i++) {
+        if (allLinks[i].parentNode !== primaryNav) {
+          primaryNav.insertBefore(allLinks[i], overflowWrap);
+        }
+      }
+    }
+
+    function update() {
+      if (rafId) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+
+      var activeEl = document.activeElement;
+      var activeWasInNav = !!(activeEl && primaryNav.contains(activeEl));
+
+      if (desktopMq && !desktopMq.matches) {
+        setOpen(false);
+        overflowWrap.hidden = true;
+        restoreAllLinks();
+        if (activeWasInNav && document.activeElement !== activeEl && activeEl.focus) {
+          activeEl.focus({ preventScroll: true });
+        }
+        return;
+      }
+
+      var wasOpen = !morePanel.hidden;
+      var prevHidden = overflowWrap.hidden;
+
+      restoreAllLinks();
+      overflowWrap.hidden = false;
+      overflowWrap.style.visibility = 'hidden';
+
+      var navStyle = window.getComputedStyle(primaryNav);
+      var padL = parseFloat(navStyle.paddingLeft) || 0;
+      var padR = parseFloat(navStyle.paddingRight) || 0;
+      var gap = parseFloat(navStyle.columnGap || navStyle.gap) || 0;
+      var innerBudget = primaryNav.clientWidth;
+      if (topbarInner && brandCell && topbarRight) {
+        var computedBudget = topbarInner.clientWidth - brandCell.offsetWidth - topbarRight.offsetWidth;
+        if (computedBudget > 0 && computedBudget < innerBudget) {
+          innerBudget = computedBudget;
+        }
+      }
+      var avail = Math.max(0, innerBudget - padL - padR - 4);
+
+      var widths = [];
+      var totalAll = 0;
+      for (var i = 0; i < allLinks.length; i++) {
+        var w = Math.ceil(allLinks[i].getBoundingClientRect().width);
+        widths.push(w);
+        totalAll += w + (i > 0 ? gap : 0);
+      }
+
+      var moreStyle = window.getComputedStyle(overflowWrap);
+      var moreMarginL = parseFloat(moreStyle.marginLeft) || 0;
+      var moreW = Math.ceil(moreBtn.getBoundingClientRect().width) + moreMarginL;
+
+      overflowWrap.style.visibility = '';
+
+      var splitIdx = allLinks.length;
+      if (totalAll > avail) {
+        var budget = avail - moreW - gap;
+        var used = 0;
+        splitIdx = 0;
+        for (var j = 0; j < allLinks.length; j++) {
+          var nextUsed = j === 0 ? widths[j] : used + gap + widths[j];
+          if (nextUsed <= budget) {
+            used = nextUsed;
+            splitIdx = j + 1;
+          } else {
+            break;
+          }
+        }
+      }
+
+      if (splitIdx < allLinks.length) {
+        for (var k = splitIdx; k < allLinks.length; k++) {
+          morePanel.appendChild(allLinks[k]);
+        }
+        overflowWrap.hidden = false;
+        setOpen(wasOpen && !prevHidden);
+      } else {
+        setOpen(false);
+        overflowWrap.hidden = true;
+      }
+
+      if (activeWasInNav && activeEl) {
+        var inClosedPanel = morePanel.hidden && morePanel.contains(activeEl);
+        if (inClosedPanel) {
+          if (!overflowWrap.hidden) {
+            moreBtn.focus({ preventScroll: true });
+          }
+        } else if (document.activeElement !== activeEl && activeEl.focus) {
+          activeEl.focus({ preventScroll: true });
+        }
+      }
+    }
+
+    function scheduleUpdate() {
+      if (rafId) {
+        return;
+      }
+      rafId = window.requestAnimationFrame(function () {
+        rafId = 0;
+        update();
+      });
+    }
+
+    moreBtn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      setOpen(morePanel.hidden);
+    });
+
+    morePanel.addEventListener('click', function (e) {
+      if (e.target && e.target.closest && e.target.closest('a')) {
+        setOpen(false);
+      }
+    });
+
+    document.addEventListener('click', function (e) {
+      if (!morePanel.hidden && !overflowWrap.contains(e.target)) {
+        setOpen(false);
+      }
+    });
+
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && !morePanel.hidden) {
+        setOpen(false);
+        moreBtn.focus();
+      }
+    });
+
+    overflowWrap.addEventListener('focusout', function (e) {
+      if (morePanel.hidden) {
+        return;
+      }
+      var next = e.relatedTarget;
+      if (next && !overflowWrap.contains(next)) {
+        setOpen(false);
+      }
+    });
+
+    if (typeof window.ResizeObserver === 'function') {
+      var ro = new window.ResizeObserver(scheduleUpdate);
+      ro.observe(topbarInner || primaryNav);
+    }
+
+    window.addEventListener('resize', scheduleUpdate, { passive: true });
+    if (document.fonts && document.fonts.ready && typeof document.fonts.ready.then === 'function') {
+      document.fonts.ready.then(scheduleUpdate);
+    }
+
+    update();
+    return { update: update, scheduleUpdate: scheduleUpdate, setOpen: setOpen };
+  }
+
   function init() {
     collectSections();
     ensureRulerFrost();
@@ -1363,10 +1559,13 @@
         }
       });
       if (window.matchMedia) {
-        var desktopNavMq = window.matchMedia('(min-width: 681px)');
+        var desktopNavMq = window.matchMedia('(min-width: 961px)');
         var closeOnDesktop = function (e) {
           if (e.matches && primaryNav.classList.contains('is-open')) {
             setMobileNav(false);
+          }
+          if (navOverflowController) {
+            navOverflowController.update();
           }
         };
         if (desktopNavMq.addEventListener) {
@@ -1376,6 +1575,8 @@
         }
       }
     }
+
+    navOverflowController = initTopbarOverflow(primaryNav);
 
     var enBtn = document.getElementById('lang-en');
     var zhBtn = document.getElementById('lang-zh');
