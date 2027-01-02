@@ -208,6 +208,131 @@ struct FracScratch {
     col_touched: Vec<u8>,
     part_frac: Vec<f64>,
     region_frac: Vec<f64>,
+    part_lon_spans: Vec<(usize, usize)>,
+    row_spans: Vec<(usize, usize)>,
+    region_lon_spans: Vec<(usize, usize)>,
+}
+
+/// Sorts and merges half-open index intervals `[start, end)` in-place into disjoint,
+/// strictly ascending non-empty spans.
+#[inline]
+fn merge_index_spans(spans: &mut Vec<(usize, usize)>) {
+    if spans.len() <= 1 {
+        return;
+    }
+    spans.sort_unstable_by_key(|&(start, _)| start);
+    let mut write = 0usize;
+    for read in 1..spans.len() {
+        let (s, e) = spans[read];
+        if s <= spans[write].1 {
+            if e > spans[write].1 {
+                spans[write].1 = e;
+            }
+        } else {
+            write += 1;
+            spans[write] = (s, e);
+        }
+    }
+    spans.truncate(write + 1);
+}
+
+/// Appends active longitude column spans for `part` across periodic `shifts`.
+/// Falls back to `0..n_lon` for polar parts and seam-crossing holes when wrapped.
+#[inline]
+fn push_part_lon_spans(
+    part: &PreparedPart,
+    lon_edges: &[(f64, f64)],
+    lon_asc: bool,
+    shifts: std::ops::RangeInclusive<i32>,
+    wrap: bool,
+    out: &mut Vec<(usize, usize)>,
+) {
+    let n_lon = lon_edges.len();
+    if n_lon == 0 || shifts.is_empty() {
+        return;
+    }
+    if part.pole_mode != PoleMode::None || (wrap && part.has_seam_crossing_hole) {
+        out.push((0, n_lon));
+        return;
+    }
+    for k in shifts {
+        let delta = (k as f64) * 360.0;
+        let (c0, c1) = overlapping_cell_range(
+            lon_edges,
+            part.bbox.min_lon + delta,
+            part.bbox.max_lon + delta,
+            lon_asc,
+        );
+        if c0 < c1 {
+            out.push((c0, c1));
+        }
+    }
+}
+
+#[cfg(test)]
+mod test_scan_stats {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(super) struct ScanStats {
+        pub(super) regions_evaluated: usize,
+        pub(super) rows_evaluated: usize,
+        pub(super) region_cols_scanned: usize,
+        pub(super) part_cols_scanned: usize,
+    }
+
+    thread_local! {
+        static STATS: Cell<ScanStats> = const { Cell::new(ScanStats {
+            regions_evaluated: 0,
+            rows_evaluated: 0,
+            region_cols_scanned: 0,
+            part_cols_scanned: 0,
+        }) };
+    }
+
+    pub(super) fn reset() {
+        STATS.with(|s| s.set(ScanStats::default()));
+    }
+
+    pub(super) fn snapshot() -> ScanStats {
+        STATS.with(Cell::get)
+    }
+
+    #[inline]
+    pub(super) fn record_region() {
+        STATS.with(|s| {
+            let mut v = s.get();
+            v.regions_evaluated += 1;
+            s.set(v);
+        });
+    }
+
+    #[inline]
+    pub(super) fn record_row() {
+        STATS.with(|s| {
+            let mut v = s.get();
+            v.rows_evaluated += 1;
+            s.set(v);
+        });
+    }
+
+    #[inline]
+    pub(super) fn record_region_cols(n: usize) {
+        STATS.with(|s| {
+            let mut v = s.get();
+            v.region_cols_scanned += n;
+            s.set(v);
+        });
+    }
+
+    #[inline]
+    pub(super) fn record_part_cols(n: usize) {
+        STATS.with(|s| {
+            let mut v = s.get();
+            v.part_cols_scanned += n;
+            s.set(v);
+        });
+    }
 }
 
 /// Clips polygon `input` against a single half-plane and writes the result into `output`
@@ -739,15 +864,18 @@ fn eval_part_row_frac_slabs_step3(
         }
     }
 
-    // 3. Convert accumulated boundary-cell areas into fractions.
-    for (c, &(cx0, cx1)) in lon_edges.iter().enumerate() {
-        if scratch.col_touched[c] != 0 {
-            let c_area = (cx1 - cx0) * top_factor;
-            scratch.part_frac[c] = if c_area > 0.0 {
-                scratch.part_frac[c] / c_area
-            } else {
-                0.0
-            };
+    // 3. Convert accumulated boundary-cell areas into fractions over active column spans.
+    for &(s0, s1) in &scratch.part_lon_spans {
+        for c in s0..s1 {
+            if scratch.col_touched[c] != 0 {
+                let (cx0, cx1) = lon_edges[c];
+                let c_area = (cx1 - cx0) * top_factor;
+                scratch.part_frac[c] = if c_area > 0.0 {
+                    scratch.part_frac[c] / c_area
+                } else {
+                    0.0
+                };
+            }
         }
     }
 }
@@ -788,12 +916,29 @@ fn eval_part_row_frac(
         return;
     }
 
+    scratch.part_lon_spans.clear();
+    push_part_lon_spans(
+        part,
+        lon_edges,
+        lon_asc,
+        shifts.clone(),
+        wrap,
+        &mut scratch.part_lon_spans,
+    );
+    merge_index_spans(&mut scratch.part_lon_spans);
+    if scratch.part_lon_spans.is_empty() {
+        return;
+    }
+
     // Step 1: Mark columns touched by ANY ring edge overlapping (cy0, cy1).
     // Any untouched column cannot intersect ∂(part), so its fraction is strictly 0.0 or 1.0!
-    scratch.col_touched.resize(n_lon, 0);
-    scratch.col_touched.fill(0);
-    scratch.part_frac.resize(n_lon, 0.0);
-    scratch.part_frac.fill(0.0);
+    // `col_touched` and `part_frac` are kept strictly zeroed outside active spans between calls.
+    if scratch.col_touched.len() < n_lon {
+        scratch.col_touched.resize(n_lon, 0);
+    }
+    if scratch.part_frac.len() < n_lon {
+        scratch.part_frac.resize(n_lon, 0.0);
+    }
 
     let slab_range = if part.pole_mode == PoleMode::None {
         spatial.slab_range_for_lat_band(part, cy0, cy1)
@@ -815,8 +960,8 @@ fn eval_part_row_frac(
                 } else {
                     let t_lo = ((cy0 - e.y0) / (e.y1 - e.y0)).clamp(0.0, 1.0);
                     let t_hi = ((cy1 - e.y0) / (e.y1 - e.y0)).clamp(0.0, 1.0);
-                    let xa = e.x0 + t_lo * (e.x1 - e.x0);
-                    let xb = e.x0 + t_hi * (e.x1 - e.x0);
+                    let xa = (e.x0 + t_lo * (e.x1 - e.x0)).clamp(e.x_min, e.x_max);
+                    let xb = (e.x0 + t_hi * (e.x1 - e.x0)).clamp(e.x_min, e.x_max);
                     if xa <= xb {
                         (xa, xb)
                     } else {
@@ -855,17 +1000,14 @@ fn eval_part_row_frac(
                     continue;
                 }
                 // Compute x-interval of segment clamped to [cy0, cy1].
+                let (ex_min, ex_max) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
                 let (sx_min, sx_max) = if y0 == y1 {
-                    if x0 <= x1 {
-                        (x0, x1)
-                    } else {
-                        (x1, x0)
-                    }
+                    (ex_min, ex_max)
                 } else {
                     let t_lo = ((cy0 - y0) / (y1 - y0)).clamp(0.0, 1.0);
                     let t_hi = ((cy1 - y0) / (y1 - y0)).clamp(0.0, 1.0);
-                    let xa = x0 + t_lo * (x1 - x0);
-                    let xb = x0 + t_hi * (x1 - x0);
+                    let xa = (x0 + t_lo * (x1 - x0)).clamp(ex_min, ex_max);
+                    let xb = (x0 + t_hi * (x1 - x0)).clamp(ex_min, ex_max);
                     if xa <= xb {
                         (xa, xb)
                     } else {
@@ -966,10 +1108,15 @@ fn eval_part_row_frac(
 
     // Interior-only or empty row: no boundary cells need Step 3.
     if !any_touched {
-        for c in 0..n_lon {
-            let pf = scratch.part_frac[c];
-            if pf > 0.0 {
-                scratch.region_frac[c] = (scratch.region_frac[c] + pf).clamp(0.0, 1.0);
+        for &(s0, s1) in &scratch.part_lon_spans {
+            #[cfg(test)]
+            test_scan_stats::record_part_cols(s1 - s0);
+            for c in s0..s1 {
+                let pf = scratch.part_frac[c];
+                if pf > 0.0 {
+                    scratch.region_frac[c] = (scratch.region_frac[c] + pf).clamp(0.0, 1.0);
+                }
+                scratch.part_frac[c] = 0.0;
             }
         }
         return;
@@ -1017,10 +1164,16 @@ fn eval_part_row_frac(
         );
     }
 
-    for c in 0..n_lon {
-        let pf = scratch.part_frac[c].clamp(0.0, 1.0);
-        if pf > 0.0 {
-            scratch.region_frac[c] = (scratch.region_frac[c] + pf).clamp(0.0, 1.0);
+    for &(s0, s1) in &scratch.part_lon_spans {
+        #[cfg(test)]
+        test_scan_stats::record_part_cols(s1 - s0);
+        for c in s0..s1 {
+            let pf = scratch.part_frac[c].clamp(0.0, 1.0);
+            if pf > 0.0 {
+                scratch.region_frac[c] = (scratch.region_frac[c] + pf).clamp(0.0, 1.0);
+            }
+            scratch.part_frac[c] = 0.0;
+            scratch.col_touched[c] = 0;
         }
     }
 }
@@ -2208,53 +2361,137 @@ fn mask_rectilinear_3d_sparse_frac_inner(
     }
 
     let lon_asc = n_lon < 2 || lon_edges[1].0 >= lon_edges[0].0;
+    let lat_asc = n_lat < 2 || lat_edges[1].0 >= lat_edges[0].0;
     let (grid_lon_min, grid_lon_max) = if lon_asc {
         (lon_edges[0].0, lon_edges[n_lon - 1].1)
     } else {
         (lon_edges[n_lon - 1].0, lon_edges[0].1)
+    };
+    let (grid_lat_min, grid_lat_max) = if lat_asc {
+        (lat_edges[0].0, lat_edges[n_lat - 1].1)
+    } else {
+        (lat_edges[n_lat - 1].0, lat_edges[0].1)
     };
 
     let spatial = regions.spatial_index();
     let arena = regions.arena();
 
     let compute_region = |reg_idx: usize, scratch: &mut FracScratch| -> (Vec<u32>, Vec<f32>) {
+        if !region_may_intersect_grid(
+            regions,
+            reg_idx,
+            grid_lon_min,
+            grid_lon_max,
+            grid_lat_min,
+            grid_lat_max,
+            opts.wrap_lon,
+        ) {
+            return (Vec::new(), Vec::new());
+        }
+
         let rec = &arena.regions[reg_idx];
         let p_start = rec.part_start as usize;
         let p_end = p_start + rec.part_count as usize;
+
+        scratch.row_spans.clear();
+        scratch.region_lon_spans.clear();
+        for p_idx in p_start..p_end {
+            let part = &spatial.parts()[p_idx];
+            let (r0, r1) =
+                overlapping_cell_range(&lat_edges, part.bbox.min_lat, part.bbox.max_lat, lat_asc);
+            if r0 >= r1 {
+                continue;
+            }
+            let wrap = opts.wrap_lon || part.pole_mode != PoleMode::None;
+            let shifts = lon_wrap_shift_range(
+                part.bbox.min_lon,
+                part.bbox.max_lon,
+                grid_lon_min,
+                grid_lon_max,
+                wrap,
+            );
+            if shifts.is_empty() {
+                continue;
+            }
+            let before_lon = scratch.region_lon_spans.len();
+            push_part_lon_spans(
+                part,
+                &lon_edges,
+                lon_asc,
+                shifts,
+                wrap,
+                &mut scratch.region_lon_spans,
+            );
+            if scratch.region_lon_spans.len() > before_lon {
+                scratch.row_spans.push((r0, r1));
+            }
+        }
+        merge_index_spans(&mut scratch.row_spans);
+        merge_index_spans(&mut scratch.region_lon_spans);
+        if scratch.row_spans.is_empty() || scratch.region_lon_spans.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+
+        #[cfg(test)]
+        test_scan_stats::record_region();
+
+        if scratch.region_frac.len() < n_lon {
+            scratch.region_frac.resize(n_lon, 0.0);
+        }
+
         let mut cells = Vec::new();
         let mut weights = Vec::new();
 
-        for (row_idx, &(cy0, cy1)) in lat_edges.iter().enumerate() {
-            scratch.region_frac.resize(n_lon, 0.0);
-            scratch.region_frac.fill(0.0);
-            for p_idx in p_start..p_end {
-                let part = &spatial.parts()[p_idx];
-                eval_part_row_frac(
-                    regions,
-                    part,
-                    cy0,
-                    cy1,
-                    &lon_edges,
-                    lon_asc,
-                    grid_lon_min,
-                    grid_lon_max,
-                    opts,
-                    scratch,
-                );
-            }
-            let row_base = row_idx * n_lon;
-            if let Some(mf) = min_frac {
-                for (c, &w) in scratch.region_frac.iter().enumerate() {
-                    if min_frac_passes(w, mf) {
-                        cells.push((row_base + c) as u32);
+        for r_span_idx in 0..scratch.row_spans.len() {
+            let (r0, r1) = scratch.row_spans[r_span_idx];
+            for row_idx in r0..r1 {
+                let (cy0, cy1) = lat_edges[row_idx];
+                #[cfg(test)]
+                test_scan_stats::record_row();
+                for p_idx in p_start..p_end {
+                    let part = &spatial.parts()[p_idx];
+                    if part.bbox.max_lat < cy0 || part.bbox.min_lat > cy1 {
+                        continue;
                     }
+                    eval_part_row_frac(
+                        regions,
+                        part,
+                        cy0,
+                        cy1,
+                        &lon_edges,
+                        lon_asc,
+                        grid_lon_min,
+                        grid_lon_max,
+                        opts,
+                        scratch,
+                    );
                 }
-            } else {
-                for (c, &w) in scratch.region_frac.iter().enumerate() {
-                    let wf = w as f32;
-                    if wf > 0.0 {
-                        cells.push((row_base + c) as u32);
-                        weights.push(wf);
+                let row_base = row_idx * n_lon;
+                if let Some(mf) = min_frac {
+                    for &(c0, c1) in &scratch.region_lon_spans {
+                        #[cfg(test)]
+                        test_scan_stats::record_region_cols(c1 - c0);
+                        for c in c0..c1 {
+                            let w = scratch.region_frac[c];
+                            scratch.region_frac[c] = 0.0;
+                            if min_frac_passes(w, mf) {
+                                cells.push((row_base + c) as u32);
+                            }
+                        }
+                    }
+                } else {
+                    for &(c0, c1) in &scratch.region_lon_spans {
+                        #[cfg(test)]
+                        test_scan_stats::record_region_cols(c1 - c0);
+                        for c in c0..c1 {
+                            let w = scratch.region_frac[c];
+                            scratch.region_frac[c] = 0.0;
+                            let wf = w as f32;
+                            if wf > 0.0 {
+                                cells.push((row_base + c) as u32);
+                                weights.push(wf);
+                            }
+                        }
                     }
                 }
             }
@@ -4634,6 +4871,129 @@ mod tests {
             eprintln!(
                 "grid={n_lat}x{n_lon} (4 parts x 7000 verts): ref={ref_ms:.2}ms fast={fast_ms:.2}ms speedup={:.1}x | mask_3D_frac={mask_3d_frac_ms:.2}ms compile_reducer={compile_reducer_ms:.2}ms",
                 ref_ms / fast_ms.max(1e-6)
+            );
+        }
+    }
+
+    #[test]
+    fn test_sparse_frac_bounded_scans_skip_off_grid_and_gap_rows_and_cols() {
+        let n_lat = 1000usize;
+        let n_lon = 2000usize;
+        let lon: Vec<f64> = (0..n_lon)
+            .map(|i| -180.0 + ((i as f64) + 0.5) * (360.0 / (n_lon as f64)))
+            .collect();
+        let lat: Vec<f64> = (0..n_lat)
+            .map(|j| -80.0 + ((j as f64) + 0.5) * (160.0 / (n_lat as f64)))
+            .collect();
+        let opts = MaskOptions {
+            area_mode: AreaMode::Spherical,
+            wrap_lon: true,
+            parallel: false,
+            ..Default::default()
+        };
+
+        // 1. Off-grid regions incur zero row or column scans.
+        let mut off_builder = crate::RegionArenaBuilder::new();
+        for i in 0..100i32 {
+            let x0 = -100.0 + (i as f64);
+            let xs = [x0, x0 + 0.5, x0 + 0.5, x0];
+            let ys = [85.0, 85.0, 86.0, 86.0];
+            off_builder
+                .push_region(
+                    i,
+                    &format!("OFF{i}"),
+                    &format!("OFF{i}"),
+                    None,
+                    &[(&xs, &ys, vec![])],
+                )
+                .unwrap();
+        }
+        let off_regions = PreparedRegions::new(off_builder.build()).unwrap();
+        test_scan_stats::reset();
+        let off_sparse = mask_rectilinear_3d_sparse_frac(&off_regions, &lon, &lat, opts).unwrap();
+        let off_stats = test_scan_stats::snapshot();
+        assert!(off_sparse.cell_indices.is_empty());
+        assert_eq!(off_stats.regions_evaluated, 0);
+        assert_eq!(off_stats.rows_evaluated, 0);
+        assert_eq!(off_stats.region_cols_scanned, 0);
+        assert_eq!(off_stats.part_cols_scanned, 0);
+
+        // 2. Disjoint multi-part region skips gap rows and non-overlapping columns.
+        let mut mp_builder = crate::RegionArenaBuilder::new();
+        let p0x = [-150.0, -149.0, -149.0, -150.0];
+        let p0y = [-60.0, -60.0, -59.0, -59.0];
+        let p1x = [140.0, 141.0, 141.0, 140.0];
+        let p1y = [50.0, 50.0, 51.0, 51.0];
+        mp_builder
+            .push_region(
+                0,
+                "Disjoint",
+                "DJ",
+                None,
+                &[(&p0x, &p0y, vec![]), (&p1x, &p1y, vec![])],
+            )
+            .unwrap();
+        let mp_regions = PreparedRegions::new(mp_builder.build()).unwrap();
+        test_scan_stats::reset();
+        let mp_sparse = mask_rectilinear_3d_sparse_frac(&mp_regions, &lon, &lat, opts).unwrap();
+        let mp_stats = test_scan_stats::snapshot();
+        assert_eq!(mp_stats.regions_evaluated, 1);
+        assert!(
+            mp_stats.rows_evaluated > 0 && mp_stats.rows_evaluated <= 20,
+            "expected bounded rows_evaluated (gap rows skipped), got {}",
+            mp_stats.rows_evaluated
+        );
+        assert!(
+            mp_stats.region_cols_scanned <= mp_stats.rows_evaluated * 24,
+            "expected bounded region_cols_scanned, got {} for {} rows",
+            mp_stats.region_cols_scanned,
+            mp_stats.rows_evaluated
+        );
+        assert!(
+            mp_stats.part_cols_scanned <= mp_stats.rows_evaluated * 16,
+            "expected bounded part_cols_scanned, got {} for {} rows",
+            mp_stats.part_cols_scanned,
+            mp_stats.rows_evaluated
+        );
+        // Verify CSR indices are strictly ascending.
+        for w in mp_sparse.cell_indices.windows(2) {
+            assert!(
+                w[0] < w[1],
+                "CSR cell_indices not strictly ascending: {w:?}"
+            );
+        }
+
+        // 3. Direct eval_part_row_frac keeps col_touched and part_frac zeroed outside active spans.
+        let (lon_edges, lat_edges) = resolve_rectilinear_edges(&lon, &lat, None, None).unwrap();
+        let grid_lon_min = lon_edges[0].0;
+        let grid_lon_max = lon_edges[n_lon - 1].1;
+        let part = &mp_regions.spatial_index().parts()[0];
+        let mut scratch = FracScratch::default();
+        scratch.region_frac.resize(n_lon, 0.0);
+        let (r0, r1) =
+            overlapping_cell_range(&lat_edges, part.bbox.min_lat, part.bbox.max_lat, true);
+        assert!(r0 < r1);
+        for row_idx in r0..r1 {
+            let (cy0, cy1) = lat_edges[row_idx];
+            eval_part_row_frac(
+                &mp_regions,
+                part,
+                cy0,
+                cy1,
+                &lon_edges,
+                true,
+                grid_lon_min,
+                grid_lon_max,
+                opts,
+                &mut scratch,
+            );
+            assert!(
+                scratch.col_touched.iter().all(|&v| v == 0),
+                "col_touched must be strictly zeroed after eval_part_row_frac"
+            );
+            assert!(
+                scratch.part_frac.iter().all(|&v| v == 0.0),
+                "part_frac must be strictly zeroed after eval_part_row_frac"
             );
         }
     }
