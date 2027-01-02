@@ -260,7 +260,8 @@ jobs:
             PROFILE="release"
           fi
           if [ "${{ runner.os }}" = "Linux" ]; then
-            CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_DIST_STRIP=none \
+            RUSTFLAGS="${RUSTFLAGS:-} -C strip=none" \
+            CARGO_PROFILE_RELEASE_STRIP=false CARGO_PROFILE_DIST_STRIP=false \
               maturin build --profile "$PROFILE" --out "$RUNNER_TEMP/wheels" -i "$(command -v python)"
             WHL=$(find "$RUNNER_TEMP/wheels" -name 'regionmaskx-*.whl' | head -n 1)
             test -n "$WHL"

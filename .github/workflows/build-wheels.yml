@@ -190,8 +190,10 @@ jobs:
                   exit 1
                 fi
               done
-              CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_DIST_STRIP=none \
+              RUSTFLAGS="${RUSTFLAGS:-} -C strip=none" \
+              CARGO_PROFILE_RELEASE_STRIP=false CARGO_PROFILE_DIST_STRIP=false \
                 /opt/python/cp312-cp312/bin/maturin build --profile "$PROFILE" --out dist --compatibility manylinux2014 -i "${INTERPS[@]}"
+              chown -R "${HOST_UID}:${HOST_GID}" dist
               chmod -R a+rX dist
             '
 
