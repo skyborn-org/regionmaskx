@@ -694,13 +694,9 @@ fn build_part_into(
             .iter()
             .all(|e| e.x0 == e.x1 || e.y0 == e.y1);
 
-    // Detect non-polar geographic parts with a hole extending beyond the exterior
-    // ring's unwrapped longitude bounds (e.g. seam-crossing hole in a full-360° band).
-    let has_seam_crossing_hole = if !arena_is_projected
-        && effective_pole == PoleMode::None
-        && hole_count > 0
-        && ext_ring_count > 0
-    {
+    // Detect geographic parts (including polar caps) with a hole extending beyond the
+    // exterior ring's unwrapped longitude bounds (e.g. antimeridian-crossing holes).
+    let has_seam_crossing_hole = if !arena_is_projected && hole_count > 0 && ext_ring_count > 0 {
         let part_rings_slice = &buf.rings[(p_ring_start as usize)..];
         let mut ext_min = f64::INFINITY;
         let mut ext_max = f64::NEG_INFINITY;
